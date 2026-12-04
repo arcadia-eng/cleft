@@ -1,0 +1,157 @@
+.TH CLEFT 1 "" "cleft" "User Commands"
+.SH NAME
+cleft, git\-cleft \- create Git worktrees with copy-on-write files
+.SH SYNOPSIS
+.B cleft
+.RB [ \-C " " \fIdirectory\fR "]..."
+.I command
+.RI [ argument ...]
+.br
+.B git cleft
+.RI [ option ...]
+.I command
+.RI [ argument ...]
+.SH DESCRIPTION
+.B cleft add
+creates a linked Git worktree. Where possible it clones clean files from
+the source worktree without copying their data blocks. Editing a file in
+one worktree does not change the file in another.
+Git must be on the executable search path.
+.SH GLOBAL OPTIONS
+.TP
+.BI \-C " directory"
+Change directory before running the command. Repeat to resolve each
+directory relative to the preceding one.
+.TP
+.BR \-h ", " \-\-help ", " help
+Print command help.
+.TP
+.BR \-V ", " \-\-version ", " version
+Print the version.
+.SH COMMANDS
+.TP
+.BI "add " "[options] path [commit-ish]"
+Create a worktree at the given path. Branch selection follows
+.BR git-worktree (1).
+.TP
+.BI "list " "[options]"
+List registered worktrees.
+.TP
+.BI "lock " "[\-\-reason text] worktree"
+Protect the worktree from pruning, moving or removal.
+.TP
+.BI "unlock " worktree
+Release the worktree lock.
+.TP
+.BI "move " "[options] worktree new-path"
+Move the worktree.
+.TP
+.BI "remove " "[options] worktree"
+Remove the worktree and its registration.
+.TP
+.BI "repair " "[options] [path ...]"
+Restore worktree administrative links.
+.TP
+.BI "prune " "[options]"
+Remove stale worktree administrative records.
+.TP
+.BI "include " "[\-\-json] path"
+Apply the current worktree's include file to an existing destination.
+.TP
+.B doctor \fR[\fB\-\-json\fR]
+Probe the worktree filesystem, or the current directory outside a worktree.
+An unsupported filesystem is a probe result, not a command failure.
+.PP
+List, lock, unlock, move, remove, repair and prune pass their arguments
+to Git. See
+.BR git-worktree (1)
+for their options and version requirements.
+.SH ADD OPTIONS
+.TP
+.B \-\-require-cow
+Require the copy-on-write path instead of falling back to Git.
+.TP
+.B \-\-verify=stat|hash
+Check donor files by index stat data (default), or also verify their
+content hash before reuse.
+.TP
+.BR \-\-include ", " \-\-no-include
+Enable or disable the include file, overriding the configuration.
+.TP
+.B \-\-index-version=2|3|4
+Select the format of the index written by cleft.
+.TP
+.B \-\-json
+Write a machine-readable result. Also accepted by include and doctor.
+.TP
+.BI \-b " branch" "\fR,\fP \-B " branch
+Create a branch, or create or reset it, respectively.
+.TP
+.BR \-d ", " \-\-detach
+Detach HEAD.
+.TP
+.BR \-f ", " \-\-force
+Override Git worktree safeguards. Some operations require force twice.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress progress feedback.
+Short flags can be combined, for example \fB\-qd\fR.
+.TP
+.BR \-\-checkout ", " \-\-no-checkout
+Populate the worktree or leave it unpopulated.
+.TP
+.B \-\-lock \fR[\fB\-\-reason \fItext\fR]
+Lock the new worktree with an optional explanation.
+.TP
+.B \-\-orphan
+Create an unborn branch.
+.TP
+.BR \-\-track ", " \-\-no-track
+Set or suppress upstream tracking when creating a branch.
+.TP
+.BR \-\-guess-remote ", " \-\-no-guess-remote
+Enable or disable Git's remote branch guessing.
+.TP
+.BR \-\-relative-paths ", " \-\-no-relative-paths
+Use relative or absolute worktree administrative links.
+.TP
+.B \-\-
+End option parsing before the path.
+.SH FILES AND CONFIGURATION
+.B .cleftinclude
+in the source worktree lists paths or patterns, one per line, for local
+files such as ignored build caches. Blank lines and lines beginning with
+a hash are ignored. If this file cannot be read, cleft tries
+.BR .worktreeinclude .
+By default add applies the file if present. Only matching Git-ignored
+paths are eligible; matches must stay within the worktree.
+Use
+.B \-\-no-include
+for one addition, or
+.B git config cleft.autoInclude false
+to disable automatic includes.
+.B \-\-include
+overrides the configuration for one addition.
+.SH FILESYSTEMS
+The source and destination need compatible clone support on the same
+filesystem: APFS on macOS, or a reflink-capable filesystem such as
+Btrfs or XFS with reflinks enabled on Linux. By default, cleft delegates
+unsupported worktree additions to Git.
+.SH ENVIRONMENT
+.TP
+.B PATH
+Used to locate Git.
+.TP
+.BR HOME ", " XDG_CONFIG_HOME
+Used to locate user Git configuration.
+.TP
+.B CLEFT_ALLOW_COPY_FALLBACK
+Setting this to 1 enables a copy-based path for testing without reflinks.
+.SH EXIT STATUS
+Zero indicates success. Nonzero indicates an error. Usage errors may
+return 1 or 129; fatal repository errors return 128. Delegated commands
+return Git's status. Failure to execute Git may return 127.
+.SH SEE ALSO
+.BR git (1),
+.BR git-config (1),
+.BR git-worktree (1)

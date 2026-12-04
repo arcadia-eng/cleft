@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-x86_64
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 tests/check_hygiene.py
+      - run: make test
+      - name: Build and verify archive
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          make dist
+          version=$(./cleft --version)
+          test "$GITHUB_REF_NAME" = "v${version#cleft }"
+          test -s "dist/cleft-${version#cleft }-$PLATFORM.tar.gz"
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare source archive, stable formula and checksums
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          src="cleft-$version.tar.gz"
+          git archive --prefix="cleft-$version/" --format=tar HEAD | gzip -n > "dist/$src"
+          cd dist
+          digest=$(sha256sum "$src" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$src"
+          awk -v url="$url" -v hash="$digest" '/^  (url|sha256) / { next } /^  license / {
+            printf "  url \"%s\"\n  sha256 \"%s\"\n", url, hash
+          } {print}' ../Formula/cleft.rb > cleft.rb
+          ruby -c cleft.rb
+          sha256sum *.tar.gz cleft.rb > SHA256SUMS
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true

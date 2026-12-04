@@ -1,0 +1,33 @@
+#compdef cleft git-cleft
+
+local i=2
+while (( i < CURRENT )) && [[ $words[i] == -C ]]; do
+    (( i += 2 ))
+done
+if (( i > CURRENT )); then
+    _directories
+elif (( i == CURRENT )); then
+    compadd -- -C -h --help -V --version add list lock unlock move remove repair prune include doctor help version
+else
+    case $words[CURRENT-1] in
+        --verify) compadd stat hash; return ;;
+        --index-version) compadd 2 3 4; return ;;
+    esac
+    if compset -P '--verify='; then compadd stat hash
+    elif compset -P '--index-version='; then compadd 2 3 4
+    elif [[ $PREFIX == -* ]]; then
+        case $words[i] in
+            add) compadd -- -b -B -f -ff --force -d --detach -q --quiet --checkout --no-checkout --lock --reason --orphan --track --no-track --guess-remote --no-guess-remote --relative-paths --no-relative-paths --include --no-include --json --verify --index-version --require-cow ;;
+            list) compadd -- --porcelain -z -v --verbose --expire ;;
+            lock) compadd -- --reason ;;
+            move) compadd -- -f --force ;;
+            remove) compadd -- -f --force ;;
+            prune) compadd -- -n --dry-run -v --verbose --expire ;;
+            doctor) compadd -- --json ;;
+            include) compadd -- --json ;;
+            repair) compadd -- --relative-paths --no-relative-paths ;;
+        esac
+    else
+        _files
+    fi
+fi

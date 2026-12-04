@@ -1,0 +1,46 @@
+_cleft_complete() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" i=1 options prefix=
+    COMPREPLY=()
+    while (( i < COMP_CWORD )) && [[ "${COMP_WORDS[i]}" == -C ]]; do
+        (( i += 2 ))
+    done
+    if (( i > COMP_CWORD )); then
+        local dir
+        while IFS= read -r dir; do
+            COMPREPLY+=("$dir/")
+        done < <(compgen -d -- "$cur")
+        return 0
+    elif (( i == COMP_CWORD )); then
+        options='-C -h --help -V --version add list lock unlock move remove repair prune include doctor help version'
+    else
+        case "$prev" in
+            --verify) options='stat hash' ;;
+            --index-version) options='2 3 4' ;;
+            =) case "${COMP_WORDS[COMP_CWORD-2]}" in
+                   --verify) options='stat hash' ;;
+                   --index-version) options='2 3 4' ;;
+               esac ;;
+            *) case "$cur" in
+                   --verify=*) prefix=--verify=; options='stat hash' ;;
+                   --index-version=*) prefix=--index-version=; options='2 3 4' ;;
+                   -*) case "${COMP_WORDS[i]}" in
+                           add) options='-b -B -f -ff --force -d --detach -q --quiet --checkout --no-checkout --lock --reason --orphan --track --no-track --guess-remote --no-guess-remote --relative-paths --no-relative-paths --include --no-include --json --verify --index-version --require-cow' ;;
+                           list) options='--porcelain -z -v --verbose --expire' ;;
+                           lock) options='--reason' ;;
+                           move) options='-f --force' ;;
+                           remove) options='-f --force' ;;
+                           prune) options='-n --dry-run -v --verbose --expire' ;;
+                           doctor) options='--json' ;;
+                           include) options='--json' ;;
+                           repair) options='--relative-paths --no-relative-paths' ;;
+                       esac ;;
+               esac ;;
+        esac
+    fi
+    local candidate
+    for candidate in $options; do
+        [[ $prefix$candidate == "$cur"* ]] && COMPREPLY+=("$prefix$candidate")
+    done
+    return 0
+}
+complete -o default -F _cleft_complete cleft git-cleft

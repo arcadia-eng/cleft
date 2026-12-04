@@ -1,0 +1,129 @@
+CC ?= cc
+PREFIX ?= /usr/local
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+DIST_OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
+SIZE_LIMIT := 153600
+
+WARN_FLAGS := -std=c17 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wdouble-promotion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wvla
+OPT_FLAGS ?= -O2
+ARCH_FLAGS ?=
+EXTRA_CFLAGS ?=
+LDFLAGS ?=
+STRIP_BINARY ?= yes
+
+ifeq ($(UNAME_S),Linux)
+  LDLIBS := -lpthread
+  STRIP_FLAGS := --strip-unneeded
+else ifeq ($(UNAME_S),Darwin)
+  LDLIBS :=
+  STRIP_FLAGS := -x
+endif
+
+ifneq ($(strip $(CLEFT_USE_SYS_ZLIB)),)
+  EXTRA_CFLAGS += -DCLEFT_USE_SYS_ZLIB
+  LDLIBS += -lz
+endif
+
+CFLAGS := $(WARN_FLAGS) $(OPT_FLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
+
+CORE_SRCS := \
+  src/util.c \
+  src/hash.c \
+  src/inflate.c \
+  src/config.c \
+  src/odb.c \
+  src/refs.c \
+  src/index.c \
+  src/tree.c \
+  src/cow_linux.c \
+  src/cow_darwin.c \
+  src/worktree.c
+
+SRCS := $(CORE_SRCS) src/main.c
+OBJS := $(SRCS:.c=.o)
+CORE_OBJS := $(CORE_SRCS:.c=.o)
+
+TARGET := cleft
+UNIT_BIN := tests/test_unit
+
+.PHONY: all clean test test-unit test-parity bench debug asan size install uninstall dist
+
+all: $(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+ifeq ($(STRIP_BINARY),yes)
+	strip $(STRIP_FLAGS) $@
+endif
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+debug:
+	$(MAKE) clean
+	$(MAKE) STRIP_BINARY=no OPT_FLAGS="-O0 -g" $(TARGET)
+
+asan:
+	$(MAKE) clean
+	$(MAKE) STRIP_BINARY=no OPT_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-fsanitize=address,undefined" $(TARGET) $(UNIT_BIN)
+
+$(UNIT_BIN): tests/test_unit.c $(CORE_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_unit.c $(CORE_OBJS) $(LDLIBS)
+
+test-unit: $(UNIT_BIN)
+	./$(UNIT_BIN)
+
+test-parity: $(TARGET)
+	bash tests/test_parity.sh ./$(TARGET)
+
+test: test-unit test-parity
+
+bench: $(TARGET)
+	python3 bench/bench.py --cleft ./$(TARGET)
+
+size: $(TARGET)
+	@bytes=$$(wc -c < $(TARGET)); \
+	printf '%d bytes (limit: < %d bytes)\n' "$$bytes" "$(SIZE_LIMIT)"; \
+	test "$$bytes" -lt "$(SIZE_LIMIT)"
+
+install: $(TARGET)
+	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 0755 $(TARGET) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
+	strip $(STRIP_FLAGS) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
+	ln -sf $(TARGET) "$(DESTDIR)$(PREFIX)/bin/git-$(TARGET)"
+	install -d "$(DESTDIR)$(PREFIX)/share/man/man1"
+	install -m 0644 man/cleft.1 "$(DESTDIR)$(PREFIX)/share/man/man1/cleft.1"
+	ln -sf cleft.1 "$(DESTDIR)$(PREFIX)/share/man/man1/git-cleft.1"
+	install -d "$(DESTDIR)$(PREFIX)/share/bash-completion/completions"
+	install -m 0644 completions/cleft.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/cleft"
+	ln -sf cleft "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-cleft"
+	install -d "$(DESTDIR)$(PREFIX)/share/zsh/site-functions"
+	install -m 0644 completions/_cleft "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_cleft"
+	install -d "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d"
+	install -m 0644 completions/cleft.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/cleft.fish"
+	ln -sf cleft.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-cleft.fish"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/$(TARGET)" "$(DESTDIR)$(PREFIX)/bin/git-$(TARGET)"
+	rm -f "$(DESTDIR)$(PREFIX)/share/man/man1/cleft.1" "$(DESTDIR)$(PREFIX)/share/man/man1/git-cleft.1"
+	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/cleft" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-cleft"
+	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_cleft"
+	rm -f "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/cleft.fish" "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-cleft.fish"
+
+dist:
+	$(MAKE) clean
+	$(MAKE) OPT_FLAGS=-O2 ARCH_FLAGS= EXTRA_CFLAGS= LDFLAGS= CLEFT_USE_SYS_ZLIB= STRIP_BINARY=yes size
+	@set -e; \
+	version=$$(./$(TARGET) --version); \
+	archive=$(TARGET)-$${version#$(TARGET) }-$(DIST_OS)-$(UNAME_M).tar.gz; \
+	mkdir -p dist; \
+	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" $(TARGET) LICENSE README.md man/cleft.1 completions/; \
+	cd dist; \
+	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$$archive"; \
+	else shasum -a 256 "$$archive"; fi > SHA256SUMS; \
+	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
+
+clean:
+	rm -f $(OBJS) $(TARGET) $(UNIT_BIN)
+	rm -rf *.dSYM src/*.dSYM tests/test_unit.dSYM dist/

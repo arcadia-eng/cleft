@@ -1,0 +1,6 @@
+*.o
+*.dSYM/
+/cleft
+/tests/test_unit
+/dist/
+.DS_Store

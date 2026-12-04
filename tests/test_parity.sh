@@ -1,0 +1,889 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLEFT_BIN="${1:-./cleft}"
+CLEFT_BIN="$(cd "$(dirname "$CLEFT_BIN")" && pwd)/$(basename "$CLEFT_BIN")"
+
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+TMP_ROOT="$(mktemp -d "$TMP_BASE/cleft-parity-XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+PASSED=0
+FAILED=0
+
+pass() {
+    PASSED=$((PASSED + 1))
+    printf "  PASS: %s\n" "$1"
+}
+
+fail() {
+    FAILED=$((FAILED + 1))
+    printf "  FAIL: %s\n" "$1" >&2
+    exit 1
+}
+
+assert_eq() {
+    if [ "$1" != "$2" ]; then
+        fail "$3 (got '$1', want '$2')"
+    fi
+}
+
+assert_clean_worktree() {
+    local wt="$1"
+    local label="$2"
+    local st
+    st="$(git -C "$wt" status --porcelain)"
+    if [ -n "$st" ]; then
+        printf "Unexpected git status in %s:\n%s\n" "$wt" "$st" >&2
+        fail "$label: dirty git status"
+    fi
+    local diff_out
+    diff_out="$(git -C "$wt" diff)"
+    if [ -n "$diff_out" ]; then
+        fail "$label: non-empty git diff"
+    fi
+    git -C "$wt" fsck --no-progress >/dev/null 2>&1 || fail "$label: git fsck failed"
+}
+
+assert_trees_equal() {
+    local wt_a="$1"
+    local wt_b="$2"
+    local label="$3"
+    python3 - "$wt_a" "$wt_b" "$label" <<'PY'
+import os, sys, stat
+a, b, label = sys.argv[1], sys.argv[2], sys.argv[3]
+def snap(root):
+    out = {}
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = sorted([d for d in dirs if d != '.git'])
+        rel_dir = os.path.relpath(cur, root)
+        for d in dirs:
+            p = os.path.join(cur, d)
+            rel = d if rel_dir == '.' else os.path.join(rel_dir, d)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ('lnk', os.readlink(p))
+            else:
+                out[rel] = ('dir',)
+        for f in sorted(files):
+            if rel_dir == '.' and f == '.git':
+                continue
+            p = os.path.join(cur, f)
+            rel = f if rel_dir == '.' else os.path.join(rel_dir, f)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ('lnk', os.readlink(p))
+            else:
+                with open(p, 'rb') as fp:
+                    data = fp.read()
+                out[rel] = ('reg', bool(st.st_mode & 0o100), data)
+    return out
+sa, sb = snap(a), snap(b)
+if sa != sb:
+    ka, kb = set(sa.keys()), set(sb.keys())
+    if ka != kb:
+        print(f"{label}: path mismatch only_a={sorted(ka-kb)[:10]} only_b={sorted(kb-ka)[:10]}", file=sys.stderr)
+    for k in sorted(ka & kb):
+        if sa[k] != sb[k]:
+            print(f"{label}: entry mismatch at {k}: {sa[k][0]} vs {sb[k][0]}", file=sys.stderr)
+            break
+    sys.exit(1)
+PY
+}
+
+DOCTOR_JSON="$(cd "$TMP_ROOT" && "$CLEFT_BIN" doctor --json)"
+COW_SUPPORTED="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["cow_supported"] else "0")' "$DOCTOR_JSON")"
+FS_TYPE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["filesystem"])' "$DOCTOR_JSON")"
+printf "Running cleft parity suite on filesystem=%s cow_supported=%s\n" "$FS_TYPE" "$COW_SUPPORTED"
+
+if [ "$COW_SUPPORTED" = "0" ]; then
+    export CLEFT_ALLOW_COPY_FALLBACK=1
+fi
+
+export GIT_AUTHOR_NAME="Test Author"
+export GIT_AUTHOR_EMAIL="test@example.invalid"
+export GIT_COMMITTER_NAME="Test Author"
+export GIT_COMMITTER_EMAIL="test@example.invalid"
+
+REPO="$TMP_ROOT/repo"
+mkdir -p "$REPO"
+git -C "$REPO" init -b main -q
+
+mkdir -p "$REPO/src/core" "$REPO/docs/guides" "$REPO/scripts" "$REPO/deep/a/b/c"
+printf "hello world\n" > "$REPO/README.md"
+printf "int main(void) { return 0; }\n" > "$REPO/src/core/main.c"
+printf "guide v1\n" > "$REPO/docs/guides/intro.md"
+printf "#!/bin/sh\necho ok\n" > "$REPO/scripts/run.sh"
+chmod +x "$REPO/scripts/run.sh"
+: > "$REPO/empty.txt"
+ln -s "src/core/main.c" "$REPO/main_link.c"
+printf "duplicate payload for oid dedup\n" > "$REPO/deep/a/b/c/dup1.txt"
+printf "duplicate payload for oid dedup\n" > "$REPO/deep/a/b/c/dup2.txt"
+printf "rename me payload 1234567890\n" > "$REPO/old_name.txt"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "commit 1"
+
+printf "guide v2 changed\n" > "$REPO/docs/guides/intro.md"
+printf "unique delta blob payload alpha\n" > "$REPO/delta_dup_a.txt"
+printf "unique delta blob payload alpha\n" > "$REPO/delta_dup_b.txt"
+git -C "$REPO" mv old_name.txt renamed_name.txt
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "commit 2"
+
+rm -f "$REPO/delta_dup_a.txt" "$REPO/delta_dup_b.txt"
+printf "final main v3\n" > "$REPO/src/core/main.c"
+printf "added in c3\n" > "$REPO/c3.txt"
+printf "node_modules/\n" > "$REPO/.gitignore"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m "commit 3"
+
+git -C "$REPO" gc --quiet
+git -C "$REPO" multi-pack-index write
+
+sleep 1
+touch "$REPO/.git/index"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q "$TMP_ROOT/wt_head")
+assert_clean_worktree "$TMP_ROOT/wt_head" "HEAD default"
+assert_eq "$(git -C "$TMP_ROOT/wt_head" rev-parse --abbrev-ref HEAD)" "wt_head" "HEAD default branch name"
+assert_eq "$(git -C "$TMP_ROOT/wt_head" update-index --show-index-version)" "4" "default index v4"
+assert_eq "$(git -C "$TMP_ROOT/wt_head" write-tree)" "$(git -C "$REPO" rev-parse HEAD^{tree})" "HEAD write-tree"
+git -C "$REPO" worktree add -q -b ref_head "$TMP_ROOT/ref_head"
+assert_trees_equal "$TMP_ROOT/wt_head" "$TMP_ROOT/ref_head" "HEAD tree equality"
+pass "01 HEAD default checkout, Index v4, TREE cache-tree, exact parity"
+
+JSON_PREV="$(cd "$REPO" && "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_prev" HEAD~1)"
+python3 - "$JSON_PREV" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True
+assert d["backend"] == "cleft", d
+assert d["detached"] is True
+assert d["dedup_cloned_files"] >= 1, d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_prev" "HEAD~1"
+git -C "$REPO" worktree add -q --detach "$TMP_ROOT/ref_prev" HEAD~1
+assert_trees_equal "$TMP_ROOT/wt_prev" "$TMP_ROOT/ref_prev" "HEAD~1 tree equality"
+pass "02 HEAD~1 cross-commit tree diff + intra-worktree delta dedup + JSON"
+
+JSON_PREV2="$(cd "$REPO" && "$CLEFT_BIN" add --json -b feat-prev2 "$TMP_ROOT/wt_prev2" HEAD~2)"
+python3 - "$JSON_PREV2" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True
+assert d["backend"] == "cleft"
+assert d["branch"] == "feat-prev2"
+assert d["oid_donor_matches"] >= 1, d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_prev2" "HEAD~2 rename OID match"
+assert_eq "$(cat "$TMP_ROOT/wt_prev2/old_name.txt")" "rename me payload 1234567890" "renamed blob content"
+pass "03 HEAD~2 -b branch + content-addressed OID donor match on renamed file"
+
+if (cd "$REPO" && "$CLEFT_BIN" add -b feat-prev2 "$TMP_ROOT/wt_dup_branch" HEAD 2>/dev/null); then
+    fail "04 duplicate -b should fail"
+fi
+pass "04 -b refuses existing branch"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q -B feat-reset "$TMP_ROOT/wt_reset1" HEAD~2)
+git -C "$REPO" worktree remove --force "$TMP_ROOT/wt_reset1"
+(cd "$REPO" && "$CLEFT_BIN" add -q -B feat-reset "$TMP_ROOT/wt_reset2" HEAD)
+assert_eq "$(git -C "$TMP_ROOT/wt_reset2" rev-parse HEAD)" "$(git -C "$REPO" rev-parse HEAD)" "-B reset target"
+assert_clean_worktree "$TMP_ROOT/wt_reset2" "-B reset"
+pass "05 -B force-resets existing branch"
+
+if (cd "$REPO" && "$CLEFT_BIN" add "$TMP_ROOT/wt_main_fail" main 2>/dev/null); then
+    fail "06 checking out already-used branch without -f should fail"
+fi
+(cd "$REPO" && "$CLEFT_BIN" add -q -f "$TMP_ROOT/wt_main_force" main)
+assert_clean_worktree "$TMP_ROOT/wt_main_force" "-f checked-out branch"
+pass "06 checked-out branch guard and -f override"
+
+printf "DIRTY UNCOMMITTED SECRET\n" > "$REPO/README.md"
+printf "untracked leak test\n" > "$REPO/untracked.tmp"
+mkdir -p "$REPO/node_modules/pkg"
+printf "module.exports = 42;\n" > "$REPO/node_modules/pkg/index.js"
+printf "node_modules/\n" > "$REPO/.gitignore"
+printf "staged edit\n" > "$REPO/c3.txt"
+git -C "$REPO" add c3.txt
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_dirty_iso" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_dirty_iso" "dirty isolation"
+assert_eq "$(cat "$TMP_ROOT/wt_dirty_iso/README.md")" "hello world" "dirty tracked file did not leak"
+assert_eq "$(cat "$TMP_ROOT/wt_dirty_iso/c3.txt")" "added in c3" "staged edit did not leak"
+[ ! -e "$TMP_ROOT/wt_dirty_iso/untracked.tmp" ] || fail "untracked file leaked"
+[ ! -e "$TMP_ROOT/wt_dirty_iso/node_modules" ] || fail "ignored dir leaked without --include"
+git -C "$REPO" reset -q HEAD c3.txt
+git -C "$REPO" checkout -q -- README.md c3.txt
+rm -f "$REPO/untracked.tmp"
+pass "07 dirty tracked, staged, untracked, and ignored donor isolation"
+
+touch -r "$REPO/.git/index" "$REPO/README.md"
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_racy" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_racy" "racy-clean file"
+assert_eq "$(cat "$TMP_ROOT/wt_racy/README.md")" "hello world" "racy-clean content"
+pass "08 racy-git entry (mtime == index_mtime) handled fail-closed"
+
+[ -L "$TMP_ROOT/wt_head/main_link.c" ] || fail "symlink missing"
+assert_eq "$(readlink "$TMP_ROOT/wt_head/main_link.c")" "src/core/main.c" "symlink target"
+[ -x "$TMP_ROOT/wt_head/scripts/run.sh" ] || fail "executable bit lost"
+[ -f "$TMP_ROOT/wt_head/empty.txt" ] && [ ! -s "$TMP_ROOT/wt_head/empty.txt" ] || fail "0-byte file mismatch"
+pass "09 symlinks, executable mode bits, and 0-byte files"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --verify=hash "$TMP_ROOT/wt_hash_verify" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_hash_verify" "--verify=hash"
+pass "10 --verify=hash cryptographic SHA1-DC verification"
+
+printf "node_modules/\n" > "$REPO/.worktreeinclude"
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_inc_auto" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_inc_auto" "default auto-include worktree"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_auto/node_modules/pkg/index.js")" "module.exports = 42;" "default auto-include cloned cache"
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --no-include "$TMP_ROOT/wt_inc_no" HEAD)
+[ ! -e "$TMP_ROOT/wt_inc_no/node_modules" ] || fail "--no-include should disable auto-include"
+git -C "$REPO" config cleft.autoInclude false
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_inc_cfg_off" HEAD)
+[ ! -e "$TMP_ROOT/wt_inc_cfg_off/node_modules" ] || fail "cleft.autoInclude=false should disable auto-include"
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --include "$TMP_ROOT/wt_inc_override" HEAD)
+assert_eq "$(cat "$TMP_ROOT/wt_inc_override/node_modules/pkg/index.js")" "module.exports = 42;" "--include overrides cleft.autoInclude=false"
+(cd "$REPO" && "$CLEFT_BIN" include "$TMP_ROOT/wt_inc_cfg_off" >/dev/null)
+assert_eq "$(cat "$TMP_ROOT/wt_inc_cfg_off/node_modules/pkg/index.js")" "module.exports = 42;" "cleft include subcommand"
+git -C "$REPO" config --unset cleft.autoInclude
+rm -rf "$REPO/node_modules" "$REPO/.worktreeinclude"
+pass "11 default-on .worktreeinclude, --no-include, cleft.autoInclude=false, --include override, cleft include"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --lock --reason "swarm slot 7" "$TMP_ROOT/wt_locked" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_locked" "--lock"
+git -C "$REPO" worktree list --porcelain | grep -q "locked swarm slot 7" || fail "lock reason missing"
+pass "12 --lock --reason parity"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --no-checkout "$TMP_ROOT/wt_noco" HEAD)
+[ ! -e "$TMP_ROOT/wt_noco/README.md" ] || fail "--no-checkout should not checkout files"
+(cd "$REPO" && "$CLEFT_BIN" add -q --orphan -b orphan-br "$TMP_ROOT/wt_orphan")
+assert_eq "$(git -C "$TMP_ROOT/wt_orphan" symbolic-ref --short HEAD)" "orphan-br" "--orphan branch"
+git -C "$REPO" worktree remove --force "$TMP_ROOT/wt_orphan"
+pass "13 --no-checkout and --orphan parity"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --index-version=2 "$TMP_ROOT/wt_v2" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_v2" "--index-version=2"
+assert_eq "$(git -C "$TMP_ROOT/wt_v2" update-index --show-index-version)" "2" "--index-version=2"
+git -C "$REPO" config index.version 2
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_cfg_v2" HEAD)
+assert_eq "$(git -C "$TMP_ROOT/wt_cfg_v2" update-index --show-index-version)" "2" "config index.version=2"
+git -C "$REPO" config --unset index.version
+pass "14 --index-version=2 override and index.version config respect"
+
+(cd "$REPO" && "$CLEFT_BIN" add -q -d --relative-paths "$TMP_ROOT/wt_rel" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_rel" "--relative-paths"
+grep -q "^gitdir: \.\." "$TMP_ROOT/wt_rel/.git" || fail "relative .git pointer expected"
+pass "15 --relative-paths parity"
+
+mkdir -p "$REPO/.custom-hooks"
+HOOK_LOG="$TMP_ROOT/hook.log"
+cat > "$REPO/.custom-hooks/post-checkout" <<EOF
+#!/bin/sh
+printf "%s %s %s %s\n" "\$1" "\$2" "\$3" "\$(pwd)" > "$HOOK_LOG"
+EOF
+chmod +x "$REPO/.custom-hooks/post-checkout"
+git -C "$REPO" config core.hooksPath .custom-hooks
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_hook" HEAD)
+[ -f "$HOOK_LOG" ] || fail "post-checkout hook did not run"
+grep -q "$(git -C "$REPO" rev-parse HEAD) 1" "$HOOK_LOG" || fail "post-checkout hook args mismatch"
+git -C "$REPO" config --unset core.hooksPath
+rm -rf "$REPO/.custom-hooks"
+pass "16 post-checkout hook with relative core.hooksPath"
+
+SUB_REPO="$TMP_ROOT/submod_src"
+mkdir -p "$SUB_REPO"
+git -C "$SUB_REPO" init -b main -q
+printf "sub content\n" > "$SUB_REPO/sub.txt"
+git -C "$SUB_REPO" add sub.txt
+git -C "$SUB_REPO" commit -q -m "sub init"
+REPO_SUB="$TMP_ROOT/repo_sub"
+mkdir -p "$REPO_SUB"
+git -C "$REPO_SUB" init -b main -q
+printf "root file\n" > "$REPO_SUB/root.txt"
+git -C "$REPO_SUB" -c protocol.file.allow=always submodule add -q "$SUB_REPO" libs/sub
+git -C "$REPO_SUB" commit -q -m "add submodule"
+sleep 1
+touch "$REPO_SUB/.git/index"
+(cd "$REPO_SUB" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sub" HEAD)
+[ -d "$TMP_ROOT/wt_sub/libs/sub" ] || fail "submodule directory not created"
+assert_clean_worktree "$TMP_ROOT/wt_sub" "submodule worktree"
+git -C "$REPO_SUB" worktree add -q -d "$TMP_ROOT/ref_sub" HEAD
+assert_trees_equal "$TMP_ROOT/ref_sub" "$TMP_ROOT/wt_sub" "uninitialized nested gitlink"
+assert_eq "$(git -C "$TMP_ROOT/wt_sub" ls-files -s libs/sub)" "$(git -C "$TMP_ROOT/ref_sub" ls-files -s libs/sub)" "gitlink index mode and oid"
+pass "17 submodules (160000 gitlink) parity"
+
+REPO_SPARSE="$TMP_ROOT/repo_sparse"
+mkdir -p "$REPO_SPARSE/a/sub" "$REPO_SPARSE/b/sub"
+git -C "$REPO_SPARSE" init -b main -q
+printf "top\n" > "$REPO_SPARSE/top.txt"
+printf "a1\n" > "$REPO_SPARSE/a/sub/f1.txt"
+printf "b1\n" > "$REPO_SPARSE/b/sub/f2.txt"
+git -C "$REPO_SPARSE" add -A
+git -C "$REPO_SPARSE" commit -q -m "sparse init"
+git -C "$REPO_SPARSE" sparse-checkout init --cone
+git -C "$REPO_SPARSE" sparse-checkout set a
+sleep 1
+touch "$REPO_SPARSE/.git/index"
+(cd "$REPO_SPARSE" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sparse_cone" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_sparse_cone" "sparse cone"
+[ -f "$TMP_ROOT/wt_sparse_cone/top.txt" ] || fail "sparse cone missing top.txt"
+[ -f "$TMP_ROOT/wt_sparse_cone/a/sub/f1.txt" ] || fail "sparse cone missing a/sub/f1.txt"
+[ ! -e "$TMP_ROOT/wt_sparse_cone/b/sub/f2.txt" ] || fail "sparse cone leaked b/sub/f2.txt"
+git -C "$TMP_ROOT/wt_sparse_cone" ls-files -v | grep -q "^S b/sub/f2.txt$" || fail "sparse skip-worktree flag missing"
+pass "18 sparse-checkout cone mode parity"
+
+REPO_SPARSE_NC="$TMP_ROOT/repo_sparse_nc"
+mkdir -p "$REPO_SPARSE_NC/dir1" "$REPO_SPARSE_NC/dir2"
+git -C "$REPO_SPARSE_NC" init -b main -q
+printf "keep\n" > "$REPO_SPARSE_NC/dir1/keep.c"
+printf "drop\n" > "$REPO_SPARSE_NC/dir1/drop.txt"
+printf "keep2\n" > "$REPO_SPARSE_NC/dir2/keep2.c"
+git -C "$REPO_SPARSE_NC" add -A
+git -C "$REPO_SPARSE_NC" commit -q -m "sparse nc init"
+git -C "$REPO_SPARSE_NC" sparse-checkout init --no-cone
+git -C "$REPO_SPARSE_NC" sparse-checkout set "*.c"
+sleep 1
+touch "$REPO_SPARSE_NC/.git/index"
+(cd "$REPO_SPARSE_NC" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sparse_nc" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_sparse_nc" "sparse non-cone"
+[ -f "$TMP_ROOT/wt_sparse_nc/dir1/keep.c" ] || fail "sparse non-cone missing keep.c"
+[ -f "$TMP_ROOT/wt_sparse_nc/dir2/keep2.c" ] || fail "sparse non-cone missing keep2.c"
+[ ! -e "$TMP_ROOT/wt_sparse_nc/dir1/drop.txt" ] || fail "sparse non-cone leaked drop.txt"
+pass "18b sparse-checkout non-cone mode parity"
+
+REPO_ATTR="$TMP_ROOT/repo_attr"
+mkdir -p "$REPO_ATTR"
+git -C "$REPO_ATTR" init -b main -q
+git -C "$REPO_ATTR" config filter.upper.smudge "tr a-z A-Z"
+git -C "$REPO_ATTR" config filter.upper.clean "tr A-Z a-z"
+printf "*.up filter=upper\n*.crlf text eol=crlf\n" > "$REPO_ATTR/.gitattributes"
+printf "hello filter\n" > "$REPO_ATTR/msg.up"
+printf "line1\nline2\n" > "$REPO_ATTR/win.crlf"
+printf "plain untouched\n" > "$REPO_ATTR/plain.txt"
+git -C "$REPO_ATTR" add -A
+git -C "$REPO_ATTR" commit -q -m "attr init"
+sleep 1
+touch "$REPO_ATTR/.git/index"
+(cd "$REPO_ATTR" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_attr" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_attr" "gitattributes filter/crlf"
+assert_eq "$(cat "$TMP_ROOT/wt_attr/msg.up")" "HELLO FILTER" "smudge filter applied"
+python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); assert b"line1\r\nline2\r\n" == d, repr(d)' "$TMP_ROOT/wt_attr/win.crlf"
+pass "19 .gitattributes smudge filter + eol=crlf per-file hybrid parity"
+
+REPO_WTCFG="$TMP_ROOT/repo_wtcfg"
+mkdir -p "$REPO_WTCFG"
+git -C "$REPO_WTCFG" init -b main -q
+git -C "$REPO_WTCFG" config extensions.worktreeConfig true
+printf "[custom]\n\tflag = yes\n" > "$REPO_WTCFG/.git/config.worktree"
+printf "cfg\n" > "$REPO_WTCFG/f.txt"
+git -C "$REPO_WTCFG" add f.txt
+git -C "$REPO_WTCFG" commit -q -m "wtcfg"
+sleep 1
+touch "$REPO_WTCFG/.git/index"
+(cd "$REPO_WTCFG" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_wtcfg" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_wtcfg" "extensions.worktreeConfig"
+assert_eq "$(git -C "$TMP_ROOT/wt_wtcfg" config custom.flag)" "yes" "config.worktree copied"
+pass "20 extensions.worktreeConfig parity"
+
+REPO_SHA256="$TMP_ROOT/repo_sha256"
+mkdir -p "$REPO_SHA256"
+git -C "$REPO_SHA256" init --object-format=sha256 -b main -q
+printf "sha256 content\n" > "$REPO_SHA256/s.txt"
+git -C "$REPO_SHA256" add s.txt
+git -C "$REPO_SHA256" commit -q -m "sha256 init"
+sleep 1
+touch "$REPO_SHA256/.git/index"
+(cd "$REPO_SHA256" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sha256" HEAD)
+assert_clean_worktree "$TMP_ROOT/wt_sha256" "SHA-256 repo"
+assert_eq "$(cat "$TMP_ROOT/wt_sha256/s.txt")" "sha256 content" "SHA-256 file content"
+pass "21 SHA-256 object format repository parity"
+
+(cd "$REPO" && "$CLEFT_BIN" list >/dev/null)
+(cd "$REPO" && "$CLEFT_BIN" unlock "$TMP_ROOT/wt_locked")
+(cd "$REPO" && "$CLEFT_BIN" lock "$TMP_ROOT/wt_locked")
+(cd "$REPO" && "$CLEFT_BIN" unlock "$TMP_ROOT/wt_locked")
+(cd "$REPO" && "$CLEFT_BIN" move "$TMP_ROOT/wt_locked" "$TMP_ROOT/wt_moved")
+[ -d "$TMP_ROOT/wt_moved" ] || fail "cleft move failed"
+(cd "$REPO" && "$CLEFT_BIN" remove --force "$TMP_ROOT/wt_moved")
+(cd "$REPO" && "$CLEFT_BIN" prune)
+pass "22 passthrough subcommands (list, lock, unlock, move, remove, prune)"
+
+if [ "$COW_SUPPORTED" = "0" ]; then
+    JSON_FALLBACK="$(cd "$REPO" && env -u CLEFT_ALLOW_COPY_FALLBACK "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_ext4_fb" HEAD)"
+    python3 - "$JSON_FALLBACK" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["backend"] == "git", d
+assert d["fallback_reason"] is not None, d
+PY
+    assert_clean_worktree "$TMP_ROOT/wt_ext4_fb" "ext4 non-CoW fallback"
+    pass "23 non-CoW ext4 transparent fallback to native git worktree add"
+else
+    pass "23 native CoW filesystem active (no fallback required)"
+fi
+
+EDGE="$TMP_ROOT/edge"
+git clone -q --no-local "$REPO" "$EDGE"
+(
+    cd "$EDGE"
+    printf '*.bin %1050s filter=upper\n' '' > .gitattributes
+    git config filter.upper.clean 'tr A-Z a-z'
+    git config filter.upper.smudge 'tr a-z A-Z'
+    echo lower > file.bin
+    git add .gitattributes file.bin
+    git commit -qm filter
+    "$CLEFT_BIN" add -q -d ../filtered HEAD
+    assert_eq "$(cat ../filtered/file.bin)" LOWER "filter after long whitespace"
+    assert_clean_worktree ../filtered filter
+)
+pass "24 long target attribute rule"
+
+(
+    cd "$EDGE"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    printf '*.lfs filter=lfs\n' > .gitattributes
+    printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 0\n' 0 > bare.lfs
+    git add .gitattributes bare.lfs
+    git commit -qm pointer
+    "$CLEFT_BIN" add -q -d ../no-driver HEAD
+    cmp bare.lfs ../no-driver/bare.lfs
+    assert_clean_worktree ../no-driver no-driver
+    git rm -q bare.lfs
+    git commit -qm remove-pointer
+)
+pass "25a LFS pointer without any filter driver"
+
+if git lfs version >/dev/null 2>&1; then
+    (
+        cd "$EDGE"
+        git lfs install --local >/dev/null
+        git lfs track '*.lfs' >/dev/null
+        echo 'offline lfs payload' > asset.lfs
+        git add .gitattributes asset.lfs
+        git commit -qm lfs
+        git branch filtered-tip
+        git rm -q .gitattributes
+        git commit -qm unfiltered
+        git checkout -q filtered-tip
+        git show HEAD:asset.lfs > ../expected-pointer
+        "$CLEFT_BIN" add -q -d ../unfiltered main
+        cmp ../expected-pointer ../unfiltered/asset.lfs
+        for donor in smudged pointer dirty; do
+            case "$donor" in
+                pointer) git show HEAD:asset.lfs > asset.lfs ;;
+                dirty) echo modified > asset.lfs ;;
+            esac
+            "$CLEFT_BIN" add -q -d "../lfs-$donor" HEAD
+            assert_eq "$(cat "../lfs-$donor/asset.lfs")" 'offline lfs payload' "LFS $donor donor"
+            assert_clean_worktree "../lfs-$donor" "LFS $donor donor"
+        done
+        GIT_LFS_SKIP_SMUDGE=1 "$CLEFT_BIN" add -q -d ../skip-smudge HEAD
+        git show HEAD:asset.lfs | cmp - ../skip-smudge/asset.lfs
+        assert_clean_worktree ../skip-smudge skip-smudge
+    )
+    pass "25 real local git-lfs process filter and skip-smudge"
+else
+    printf '  SKIP: real LFS process filter (git-lfs not installed)\n'
+fi
+
+PART="$TMP_ROOT/partial"
+git -C "$REPO" config uploadpack.allowFilter true
+git clone -q --filter=blob:none --no-checkout "file://$REPO" "$PART"
+(
+    cd "$PART"
+    missing=$(git rev-list --objects --missing=print HEAD)
+    grep -q '^?' <<< "$missing" || fail "expected promised blobs"
+    assert_promisor() {
+        "$CLEFT_BIN" add --json -d "../promised-$1" HEAD |
+            python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["backend"]=="git" and d["fallback_reason"]=="promisor_repo", d'
+        assert_clean_worktree "../promised-$1" "promisor $1"
+    }
+    assert_promisor lazy
+    git rev-list --objects --all --no-object-names | git cat-file --batch >/dev/null
+    git config --remove-section remote.origin
+    git config --unset-all extensions.partialclone || :
+    assert_promisor pack
+    rm .git/objects/pack/*.promisor
+    git config remote.local.promisor true
+    assert_promisor remote
+    git config --remove-section remote.local
+    git config extensions.partialclone origin
+    assert_promisor extension
+)
+pass "26 promisor config, pack marker and lazy blob fetch"
+
+(
+    cd "$TMP_ROOT/wt_rel/src"
+    git checkout -q --detach HEAD~1
+    assert_eq "$(git config --bool extensions.relativeWorktrees)" true "relative registration extension"
+    mkdir -p "$TMP_ROOT/physical/child" "$TMP_ROOT/empty-dir"
+    ln -s "$TMP_ROOT/physical/child" "$TMP_ROOT/alias"
+    ln -s "$TMP_ROOT/empty-dir" "$TMP_ROOT/leaf"
+    for dest in ../../alias/../physical-wt ../../alias/child-wt ../../leaf; do
+        git worktree add -q -d "$dest" HEAD~1
+        git worktree list --porcelain > "$TMP_ROOT/expected-list"
+        git worktree remove "$dest"
+        mkdir -p "$TMP_ROOT/empty-dir"
+        "$CLEFT_BIN" add -q -d "$dest" HEAD~1
+        git worktree list --porcelain | cmp - "$TMP_ROOT/expected-list"
+        assert_eq "$(git -C "$dest" rev-parse --path-format=absolute --git-common-dir)" "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)" "linked common directory"
+        assert_clean_worktree "$dest" "linked caller $dest"
+        git worktree remove "$dest"
+    done
+)
+pass "27 relative linked caller, symlink parent, symlink/.. and leaf"
+
+(
+    cd "$TMP_ROOT"
+    git clone -q "$REPO" swarm
+    cd swarm
+    for i in {1..16}; do
+        git worktree add -qb "branch-$i" "../worker-$i/shared" HEAD
+    done
+    git worktree list --porcelain > ../native-list
+    for i in {1..16}; do
+        git worktree remove "../worker-$i/shared"
+        git branch -D "branch-$i" >/dev/null
+    done
+    pids=()
+    for i in {1..16}; do
+        "$CLEFT_BIN" add -q -b "branch-$i" "../worker-$i/shared" HEAD &
+        pids+=("$!")
+    done
+    for pid in "${pids[@]}"; do wait "$pid"; done
+    git worktree list --porcelain | cmp - ../native-list
+    for i in {1..16}; do
+        assert_clean_worktree "../worker-$i/shared" "worker $i"
+    done
+)
+pass "28 sixteen branch adds with colliding admin basenames"
+
+# 29. Standalone -C <dir> (repeatable, -C<dir>, passthrough, invalid dir)
+JSON_C1="$("$CLEFT_BIN" -C "$REPO" add --json -d ../wt_cap_c1 HEAD)"
+python3 - "$JSON_C1" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_cap_c1" "-C add relative dest"
+"$CLEFT_BIN" -C"$TMP_ROOT" -C repo add -q -d ../wt_cap_c2 HEAD
+assert_clean_worktree "$TMP_ROOT/wt_cap_c2" "repeatable -C<dir> -C <dir>"
+"$CLEFT_BIN" -C "$REPO" list | grep -q "wt_cap_c2" || fail "-C list passthrough missing wt_cap_c2"
+"$CLEFT_BIN" -C "$REPO" move ../wt_cap_c2 ../wt_cap_c2_moved
+[ -d "$TMP_ROOT/wt_cap_c2_moved" ] || fail "-C move passthrough failed"
+"$CLEFT_BIN" -C "$REPO" remove --force ../wt_cap_c2_moved
+[ ! -e "$TMP_ROOT/wt_cap_c2_moved" ] || fail "-C remove passthrough failed"
+DOC_C="$("$CLEFT_BIN" -C "$REPO" doctor --json)"
+python3 - "$DOC_C" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["in_git_repo"] is True, d
+PY
+set +e
+"$CLEFT_BIN" -C "$TMP_ROOT/does-not-exist-dir" list >/dev/null 2>&1
+RC_BAD_C=$?
+set -e
+assert_eq "$RC_BAD_C" "128" "invalid -C directory exit 128"
+pass "29 standalone repeatable -C <dir> / -C<dir> and invalid dir exit 128"
+
+# 30. Combined short flags in add without bypassing CoW
+for pair in "-qd:wt_cf_qd" "-dq:wt_cf_dq" "-fd:wt_cf_fd" "-qdf:wt_cf_qdf"; do
+    flags="${pair%%:*}"
+    name="${pair#*:}"
+    J_CF="$("$CLEFT_BIN" -C "$REPO" add --json "$flags" "$TMP_ROOT/$name" HEAD)"
+    python3 - "$J_CF" "$flags" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["detached"] is True, (sys.argv[2], d)
+PY
+    assert_clean_worktree "$TMP_ROOT/$name" "combined $flags"
+done
+J_FQ="$("$CLEFT_BIN" -C "$REPO" add --json -fq "$TMP_ROOT/wt_cf_fq" main)"
+python3 - "$J_FQ" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "main", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_cf_fq" "combined -fq"
+"$CLEFT_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_fq"
+
+J_QB="$("$CLEFT_BIN" -C "$REPO" add --json -qb cf-br1 "$TMP_ROOT/wt_cf_qb" HEAD~1)"
+python3 - "$J_QB" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "cf-br1", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_cf_qb" "combined -qb <branch>"
+"$CLEFT_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_qb"
+
+J_QBF="$("$CLEFT_BIN" -C "$REPO" add --json -qB cf-br1 "$TMP_ROOT/wt_cf_qB" HEAD)"
+python3 - "$J_QBF" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "cf-br1", d
+PY
+assert_eq "$(git -C "$TMP_ROOT/wt_cf_qB" rev-parse HEAD)" "$(git -C "$REPO" rev-parse HEAD)" "-qB reset"
+assert_clean_worktree "$TMP_ROOT/wt_cf_qB" "combined -qB <branch>"
+
+J_ATT="$("$CLEFT_BIN" -C "$REPO" add --json -battached-br "$TMP_ROOT/wt_cf_b_att" HEAD)"
+python3 - "$J_ATT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "attached-br", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_cf_b_att" "-b<name>"
+"$CLEFT_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_b_att"
+
+J_BATT="$("$CLEFT_BIN" -C "$REPO" add --json -Battached-br "$TMP_ROOT/wt_cf_B_att" HEAD~1)"
+python3 - "$J_BATT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "attached-br", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_cf_B_att" "-B<name>"
+
+mkdir -p "$TMP_ROOT/dash_parent"
+J_DASH="$(cd "$TMP_ROOT/dash_parent" && "$CLEFT_BIN" -C "$REPO" add --json -qd -- "$TMP_ROOT/dash_parent/-dash-wt" HEAD)"
+python3 - "$J_DASH" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["detached"] is True, d
+PY
+assert_clean_worktree "$TMP_ROOT/dash_parent/-dash-wt" "-- end-of-options with leading dash path"
+pass "30 combined short flags (-qd, -dq, -fq, -qb, -qB, -fd, -qdf, -b<n>, -B<n>, --) stay on cleft backend"
+
+# 31. Git environment variable guard
+J_ENV_GD="$(cd "$TMP_ROOT" && GIT_DIR="$REPO/.git" "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_env_gd" HEAD)"
+python3 - "$J_ENV_GD" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_env_gd" "GIT_DIR override"
+
+J_ENV_WT="$(cd "$REPO" && GIT_DIR="$REPO/.git" GIT_WORK_TREE="$REPO" "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_env_wt" HEAD)"
+python3 - "$J_ENV_WT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
+PY
+
+J_ENV_IDX="$(cd "$REPO" && GIT_INDEX_FILE="$REPO/.git/index" "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_env_idx" HEAD)"
+python3 - "$J_ENV_IDX" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
+PY
+
+J_ENV_CD="$(cd "$REPO" && GIT_DIR="$REPO/.git" GIT_COMMON_DIR="$REPO/.git" "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_env_cd" HEAD)"
+python3 - "$J_ENV_CD" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
+PY
+
+J_ENV_EMPTY="$(cd "$REPO" && GIT_DIR="" "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_env_empty" HEAD)"
+python3 - "$J_ENV_EMPTY" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft", d
+PY
+pass "31 GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR env guard"
+
+# 32. --require-cow refuses fallback cleanly with zero partial worktrees
+set +e
+REQ_FLAG_JSON="$("$CLEFT_BIN" -C "$REPO" add --require-cow --json --no-checkout -d "$TMP_ROOT/req_no_parent/wt_flag" HEAD)"
+RC_REQ_FLAG=$?
+set -e
+[ "$RC_REQ_FLAG" -ne 0 ] || fail "--require-cow --no-checkout must exit non-zero"
+[ ! -e "$TMP_ROOT/req_no_parent" ] || fail "--require-cow left parent dir behind"
+python3 - "$REQ_FLAG_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and d["backend"] == "cleft" and d["fallback_reason"] == "flag_delegated", d
+assert "--require-cow" in d["error"], d
+PY
+
+set +e
+REQ_ENV_ERR="$(cd "$REPO" && GIT_DIR="$REPO/.git" "$CLEFT_BIN" add --require-cow -d "$TMP_ROOT/wt_req_env" HEAD 2>&1)"
+RC_REQ_ENV=$?
+set -e
+[ "$RC_REQ_ENV" -ne 0 ] || fail "--require-cow with GIT_DIR must exit non-zero"
+[ ! -e "$TMP_ROOT/wt_req_env" ] || fail "--require-cow with GIT_DIR left worktree behind"
+printf "%s" "$REQ_ENV_ERR" | grep -q -- "--require-cow" || fail "--require-cow stderr missing reason"
+
+if [ "$COW_SUPPORTED" = "0" ]; then
+    set +e
+    REQ_EXT4_JSON="$("$CLEFT_BIN" -C "$REPO" add --require-cow --json -d "$TMP_ROOT/req_ext4_parent/wt_ext4" HEAD)"
+    RC_REQ_EXT4=$?
+    set -e
+    [ "$RC_REQ_EXT4" -ne 0 ] || fail "--require-cow on non-CoW ext4 must exit non-zero even with CLEFT_ALLOW_COPY_FALLBACK=1"
+    [ ! -e "$TMP_ROOT/req_ext4_parent" ] || fail "--require-cow on ext4 left directory behind"
+    python3 - "$REQ_EXT4_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and d["backend"] == "cleft" and d["fallback_reason"], d
+PY
+    set +e
+    REQ_EXT4_ERR="$(env -u CLEFT_ALLOW_COPY_FALLBACK "$CLEFT_BIN" -C "$REPO" add --require-cow -d "$TMP_ROOT/wt_req_ext4_txt" HEAD 2>&1)"
+    RC_REQ_EXT4_TXT=$?
+    set -e
+    [ "$RC_REQ_EXT4_TXT" -ne 0 ] || fail "--require-cow text mode on ext4 must exit non-zero"
+    [ ! -e "$TMP_ROOT/wt_req_ext4_txt" ] || fail "--require-cow text mode left worktree behind"
+    printf "%s" "$REQ_EXT4_ERR" | grep -q -- "--require-cow" || fail "--require-cow text stderr missing message"
+fi
+pass "32 --require-cow refuses fallback (stderr and JSON) with zero partial worktrees"
+
+# 33. Bare-repo donor selection
+BARE="$TMP_ROOT/bare.git"
+git clone -q --bare "$REPO" "$BARE"
+
+set +e
+BARE_REQ_JSON="$("$CLEFT_BIN" -C "$BARE" add --require-cow --json -d "$TMP_ROOT/wt_bare_req" HEAD)"
+RC_BARE_REQ=$?
+set -e
+[ "$RC_BARE_REQ" -ne 0 ] || fail "bare repo without donor + --require-cow must exit non-zero"
+[ ! -e "$TMP_ROOT/wt_bare_req" ] || fail "bare repo --require-cow left partial worktree"
+python3 - "$BARE_REQ_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and d["fallback_reason"] == "bare_repo_no_donor", d
+PY
+
+J_BARE_ND="$("$CLEFT_BIN" -C "$BARE" add --json -d "$TMP_ROOT/wt_bare_nodonor" HEAD)"
+python3 - "$J_BARE_ND" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "bare_repo_no_donor", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_bare_nodonor" "bare no-donor fallback"
+
+# Now wt_bare_nodonor exists as a clean linked worktree on the same filesystem!
+# Also verify bare repo does NOT read .worktreeinclude from the linked donor.
+printf "node_modules/\n" > "$TMP_ROOT/wt_bare_nodonor/.worktreeinclude"
+mkdir -p "$TMP_ROOT/wt_bare_nodonor/node_modules/pkg"
+printf "donor-only\n" > "$TMP_ROOT/wt_bare_nodonor/node_modules/pkg/a.js"
+sleep 1
+touch "$BARE/worktrees/wt_bare_nodonor/index"
+
+J_BARE_COW="$("$CLEFT_BIN" -C "$BARE" add --json -d "$TMP_ROOT/wt_bare_cow" HEAD)"
+python3 - "$J_BARE_COW" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft", d
+assert d["fallback_reason"] is None, d
+assert d["cloned_files"] >= 1, d
+assert d["included_entries"] == 0, d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_bare_cow" "bare CoW from linked donor"
+[ ! -e "$TMP_ROOT/wt_bare_cow/node_modules" ] || fail "bare repo must never read .worktreeinclude from linked donor"
+assert_trees_equal "$TMP_ROOT/wt_head" "$TMP_ROOT/wt_bare_cow" "bare CoW tree equality"
+
+J_BARE_MAIN="$("$CLEFT_BIN" -C "$BARE" add --json "$TMP_ROOT/wt_bare_main" main)"
+python3 - "$J_BARE_MAIN" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "main", d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_bare_main" "bare repo checkout main"
+
+if "$CLEFT_BIN" -C "$BARE" add "$TMP_ROOT/wt_bare_main_dup" main 2>/dev/null; then
+    fail "bare repo must refuse checking out branch already used by linked worktree"
+fi
+pass "33 bare-repo donor selection (bare_repo_no_donor fallback + CoW from linked worktree + branch guard)"
+
+# 34. Hardened recursive .worktreeinclude / .cleftinclude
+REPO_INC="$TMP_ROOT/repo_inc"
+mkdir -p "$REPO_INC/packages/web" "$REPO_INC/packages/secret" "$REPO_INC/packages/deep/sub"
+git -C "$REPO_INC" init -b main -q
+cat > "$REPO_INC/.gitignore" <<'EOF'
+node_modules/
+**/.env.local
+cache/
+EOF
+printf "tracked in c1\n" > "$REPO_INC/tracked_only_c1.env.local"
+printf "tracked everywhere\n" > "$REPO_INC/README.md"
+printf "tracked in pkg\n" > "$REPO_INC/packages/web/index.ts"
+git -C "$REPO_INC" add -f .gitignore tracked_only_c1.env.local README.md packages/web/index.ts
+git -C "$REPO_INC" commit -q -m "inc c1"
+
+git -C "$REPO_INC" rm -q tracked_only_c1.env.local
+printf "tracked_only_c1.env.local\n" >> "$REPO_INC/.gitignore"
+cat > "$REPO_INC/.worktreeinclude" <<'EOF'
+# comments and negation
+node_modules/
+packages/*/node_modules
+**/.env.local
+!packages/secret/.env.local
+!node_modules/skip.txt
+cache/
+tracked_only_c1.env.local
+README.md
+untracked_not_ignored.txt
+.git
+EOF
+git -C "$REPO_INC" add .gitignore .worktreeinclude
+git -C "$REPO_INC" commit -q -m "inc c2"
+
+mkdir -p "$REPO_INC/node_modules/pkg" "$REPO_INC/packages/web/node_modules/dep" "$REPO_INC/packages/a/b/node_modules/deepdep"
+mkdir -p "$REPO_INC/cache/nested_repo/.git" "$REPO_INC/cache/nested_wt"
+printf "root nm\n" > "$REPO_INC/node_modules/pkg/a.js"
+printf "skip me\n" > "$REPO_INC/node_modules/skip.txt"
+printf "web nm\n" > "$REPO_INC/packages/web/node_modules/dep/b.js"
+printf "too deep nm\n" > "$REPO_INC/packages/a/b/node_modules/deepdep/c.js"
+printf "root env\n" > "$REPO_INC/.env.local"
+printf "deep env\n" > "$REPO_INC/packages/deep/sub/.env.local"
+printf "secret env\n" > "$REPO_INC/packages/secret/.env.local"
+printf "ignored in c2\n" > "$REPO_INC/tracked_only_c1.env.local"
+printf "not ignored\n" > "$REPO_INC/untracked_not_ignored.txt"
+printf "nested git content\n" > "$REPO_INC/cache/nested_repo/inside.txt"
+printf "gitdir: /tmp/fake\n" > "$REPO_INC/cache/nested_wt/.git"
+printf "nested wt content\n" > "$REPO_INC/cache/nested_wt/inside.txt"
+printf "cache ok\n" > "$REPO_INC/cache/ok.txt"
+ln -s "../pkg/a.js" "$REPO_INC/node_modules/pkg/good_link"
+ln -s "/etc/passwd" "$REPO_INC/cache/bad_abs_link"
+ln -s "../../../etc/passwd" "$REPO_INC/cache/bad_rel_link"
+mkfifo "$REPO_INC/cache/test_fifo"
+python3 - "$REPO_INC/cache/test_sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(sys.argv[1])
+s.close()
+PY
+
+sleep 1
+touch "$REPO_INC/.git/index"
+
+J_INC_H="$("$CLEFT_BIN" -C "$REPO_INC" add --json -d "$TMP_ROOT/wt_inc_hard" HEAD)"
+python3 - "$J_INC_H" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft" and d["included_entries"] >= 5, d
+PY
+assert_clean_worktree "$TMP_ROOT/wt_inc_hard" "hardened recursive include"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_hard/node_modules/pkg/a.js")" "root nm" "root node_modules cloned"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_hard/packages/web/node_modules/dep/b.js")" "web nm" "packages/*/node_modules cloned"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_hard/packages/a/b/node_modules/deepdep/c.js")" "too deep nm" "recursive node_modules/ cloned"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_hard/.env.local")" "root env" "root **/.env.local cloned"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_hard/packages/deep/sub/.env.local")" "deep env" "nested **/.env.local with missing parent dirs cloned"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_hard/cache/ok.txt")" "cache ok" "cache/ normal file cloned"
+[ -L "$TMP_ROOT/wt_inc_hard/node_modules/pkg/good_link" ] || fail "safe in-tree symlink should be cloned"
+[ ! -e "$TMP_ROOT/wt_inc_hard/node_modules/skip.txt" ] || fail "!node_modules/skip.txt negation violated"
+[ ! -e "$TMP_ROOT/wt_inc_hard/packages/secret/.env.local" ] || fail "!packages/secret/.env.local negation violated"
+[ ! -e "$TMP_ROOT/wt_inc_hard/untracked_not_ignored.txt" ] || fail "non-ignored untracked file must not be cloned"
+[ ! -e "$TMP_ROOT/wt_inc_hard/cache/nested_repo" ] || fail "nested git repo must be skipped"
+[ ! -e "$TMP_ROOT/wt_inc_hard/cache/nested_wt" ] || fail "nested worktree must be skipped"
+[ ! -L "$TMP_ROOT/wt_inc_hard/cache/bad_abs_link" ] && [ ! -e "$TMP_ROOT/wt_inc_hard/cache/bad_abs_link" ] || fail "absolute escaping symlink must be blocked"
+[ ! -L "$TMP_ROOT/wt_inc_hard/cache/bad_rel_link" ] && [ ! -e "$TMP_ROOT/wt_inc_hard/cache/bad_rel_link" ] || fail "relative escaping symlink must be blocked"
+[ ! -e "$TMP_ROOT/wt_inc_hard/cache/test_fifo" ] || fail "FIFO must be skipped"
+[ ! -e "$TMP_ROOT/wt_inc_hard/cache/test_sock" ] || fail "socket must be skipped"
+
+# Verify destination-tracked file is never overwritten when checking out older commit
+"$CLEFT_BIN" -C "$REPO_INC" add -q -d "$TMP_ROOT/wt_inc_c1" HEAD~1
+assert_clean_worktree "$TMP_ROOT/wt_inc_c1" "include does not overwrite dest-tracked file"
+assert_eq "$(cat "$TMP_ROOT/wt_inc_c1/tracked_only_c1.env.local")" "tracked in c1" "dest tracked file preserved"
+pass "34 hardened recursive .worktreeinclude (globs, negation, missing parents, tracked/untracked/nested-git/symlink/fifo/socket guards)"
+
+printf "\nAll %d parity test groups passed!\n" "$PASSED"

@@ -1,0 +1,137 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+env:
+  UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 tests/check_hygiene.py
+
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Release build and tests
+        run: |
+          make
+          make size
+          make test
+      - name: Sanitizer build and tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+        run: |
+          make asan
+          ./tests/test_unit
+          bash tests/test_parity.sh ./cleft
+
+  linux-reflink:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        filesystem: [xfs, btrfs]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and install filesystem tools
+        run: |
+          make
+          sudo apt-get update
+          sudo apt-get install -y xfsprogs btrfs-progs e2fsprogs
+      - name: Verify native reflinks and run parity tests
+        env:
+          FILESYSTEM: ${{ matrix.filesystem }}
+        run: |
+          cleft="$PWD/cleft"
+          parity="$PWD/tests/test_parity.sh"
+          scratch="$(mktemp -d)"
+          mountpoint="$scratch/mount"
+          image="$scratch/disk"
+          cleanup() {
+            cd "$scratch"
+            if mountpoint -q "$mountpoint"; then
+              sudo umount "$mountpoint" || return
+            fi
+            rm -rf "$scratch"
+          }
+          trap cleanup EXIT
+          mkdir "$mountpoint"
+          truncate -s 256M "$image"
+          if [[ "$FILESYSTEM" == xfs ]]; then
+            sudo env TEST_DIR="$mountpoint" TEST_DEV="$image" QA_CHECK_FS=1 \
+              mkfs.xfs -m reflink=1 -d agcount=4 -l size=16m "$image"
+          else
+            sudo mkfs.btrfs "$image"
+          fi
+          sudo mount -o loop -t "$FILESYSTEM" "$image" "$mountpoint"
+          sudo chown "$(id -u):$(id -g)" "$mountpoint"
+          cd "$mountpoint"
+          unset CLEFT_ALLOW_COPY_FALLBACK
+          "$cleft" doctor --json | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          print(d)
+          assert d["filesystem"] == sys.argv[1] and d["cow_supported"] and d["extent_shared_verified"], d
+          ' "$FILESYSTEM"
+          git init -q -b main donor
+          dd if=/dev/urandom of=donor/payload bs=64K count=4 status=none
+          git -C donor add payload
+          git -C donor -c user.name="Test Author" -c user.email=test@example.invalid commit -qm fixture
+          sleep 1
+          touch donor/.git/index
+          (cd donor && "$cleft" add --json -d ../clone HEAD) | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          print(d)
+          assert d["backend"] == "cleft" and d["cloned_files"] == 1, d
+          '
+          cmp donor/payload clone/payload
+          LC_ALL=C filefrag -sv clone/payload | tee "$scratch/extents"
+          grep -Eq '(^|[ ,])shared([ ,]|$)' "$scratch/extents"
+          TMPDIR="$mountpoint" bash "$parity" "$cleft"
+          cd "$scratch"
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Release build and APFS tests
+        run: |
+          test "$(uname -m)" = arm64
+          make
+          make size
+          ./cleft doctor
+          ./cleft doctor --json | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["filesystem"] == "apfs" and d["cow_supported"], d
+          '
+          make test
+      - name: Sanitizer build and tests
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          make asan
+          ./tests/test_unit
+          bash tests/test_parity.sh ./cleft

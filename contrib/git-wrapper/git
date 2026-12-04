@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+
+find_git() {
+    rest=${PATH-}:
+    first=
+    seen_self=no
+    while [ -n "$rest" ]; do
+        dir=${rest%%:*}
+        rest=${rest#*:}
+        candidate=${dir:-.}/git
+        case $candidate in
+            /*) ;;
+            *) candidate=./$candidate ;;
+        esac
+        if [ "$candidate" -ef "$0" ]; then
+            seen_self=yes
+        elif [ -f "$candidate" ] && [ -x "$candidate" ] && ! command -p cmp -s "$candidate" "$0"; then
+            if [ "$seen_self" = yes ]; then
+                printf '%s\n' "$candidate"
+                return
+            fi
+            if [ -z "$first" ]; then
+                first=$candidate
+            fi
+        fi
+    done
+    if [ "$seen_self" = no ] && [ -n "$first" ]; then
+        printf '%s\n' "$first"
+        return
+    fi
+    return 1
+}
+
+real_git=$(find_git) || {
+    printf '%s\n' 'cleft wrapper: no next git executable on PATH' >&2
+    exit 127
+}
+
+if [ "${1-}" = worktree ] && [ "${2-}" = add ] &&
+    [ "${CLEFT_GIT_WRAPPER_ACTIVE-}" != 1 ] && command -v cleft >/dev/null 2>&1; then
+    shift 2
+    CLEFT_GIT_WRAPPER_ACTIVE=1
+    export CLEFT_GIT_WRAPPER_ACTIVE
+    exec cleft add "$@"
+fi
+exec "$real_git" "$@"

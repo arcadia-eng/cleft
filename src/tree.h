@@ -1,0 +1,69 @@
+#ifndef CLEFT_TREE_H
+#define CLEFT_TREE_H
+
+#include "cleft.h"
+#include "index.h"
+#include "odb.h"
+
+typedef enum {
+    CLEFT_ACT_CLONE_PATH = 0,
+    CLEFT_ACT_CLONE_OID = 1,
+    CLEFT_ACT_MATERIALIZE = 2,
+    CLEFT_ACT_SYMLINK = 3,
+    CLEFT_ACT_GITLINK = 4,
+    CLEFT_ACT_ATTR_CHECKOUT = 5,
+    CLEFT_ACT_SKIP_SPARSE = 6
+} cleft_entry_action;
+
+typedef struct {
+    char root_dir[CLEFT_PATH_MAX];
+    char index_path[CLEFT_PATH_MAX];
+    dev_t dev;
+    cleft_index index;
+    bool loaded;
+} cleft_donor_wt;
+
+typedef struct {
+    const char *path;
+    uint32_t path_len;
+    uint32_t dir_len;
+    uint32_t mode;
+    cleft_oid oid;
+    cleft_entry_action action;
+    uint16_t donor_wt_idx;
+    const cleft_index_entry *donor_entry;
+    bool case_collision;
+    bool has_stat;
+    bool materialized;
+    struct stat out_stat;
+} cleft_target_entry;
+
+typedef struct {
+    cleft_target_entry *entries;
+    size_t count;
+    size_t cap;
+    cleft_arena arena;
+    bool has_gitattributes;
+    bool has_submodules;
+    bool has_case_collisions;
+    size_t attr_checkout_count;
+} cleft_plan;
+
+int cleft_plan_build(
+    const cleft_config *cfg,
+    cleft_odb *odb,
+    const char *common_dir,
+    const char *src_git_dir,
+    const char *src_wt_dir,
+    const cleft_oid *head_tree_oid,
+    const cleft_oid *target_commit_oid,
+    const cleft_oid *target_tree_oid,
+    const cleft_donor_wt *donors,
+    size_t donor_count,
+    cleft_plan *plan
+);
+
+void cleft_plan_free(cleft_plan *plan);
+int cleft_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t blen);
+
+#endif

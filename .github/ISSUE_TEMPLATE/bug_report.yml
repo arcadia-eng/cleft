@@ -1,0 +1,33 @@
+name: Bug report
+description: Report incorrect Git parity, clone errors, or platform issues
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe the actual behavior and what you expected compared to git worktree.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        cleft add -b test ../test HEAD
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of cleft doctor --json and git --version
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, architecture, and filesystem
+      placeholder: macOS 15 arm64 (APFS) or Ubuntu 24.04 x86_64 (XFS reflink=1)
+    validations:
+      required: true
