@@ -8,7 +8,6 @@
 #include "util.h"
 
 #include <ctype.h>
-#include <fnmatch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -405,36 +404,75 @@ static const cleft_index_entry *match_sorted_path(
 
 typedef struct {
     char *pat;
+    size_t pat_len;
     bool negated;
     bool dir_only;
     bool anchored;
+    bool has_meta;
 } sparse_rule;
+
+static bool pattern_has_meta(const char *p, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] == '*' || p[i] == '?' || p[i] == '[' || p[i] == '\\') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sparse_rule_matches_path(const char *path, const sparse_rule *r) {
+    char dir_buf[CLEFT_PATH_MAX];
+    const char *slash = strchr(path, '/');
+    while (slash != NULL) {
+        size_t dlen = (size_t)(slash - path);
+        if (dlen > 0 && dlen < sizeof(dir_buf)) {
+            memcpy(dir_buf, path, dlen);
+            dir_buf[dlen] = '\0';
+            if (cleft_gitignore_match_path(r->pat, dir_buf, r->anchored, true, r->dir_only)) {
+                return true;
+            }
+        }
+        slash = strchr(slash + 1, '/');
+    }
+    if (r->dir_only) {
+        return false;
+    }
+    return cleft_gitignore_match_path(r->pat, path, r->anchored, false, false);
+}
 
 static bool sparse_match_cone(const char *path, const sparse_rule *rules, size_t nrules) {
     bool included = false;
     bool is_top_level = strchr(path, '/') == NULL;
     for (size_t i = 0; i < nrules; i++) {
         const sparse_rule *r = &rules[i];
-        if (strcmp(r->pat, "/*") == 0 && !r->negated) {
-            included = true;
-            continue;
+        if (r->anchored && r->pat_len == 1 && r->pat[0] == '*') {
+            if (!r->dir_only && !r->negated) {
+                included = true;
+                continue;
+            }
+            if (r->dir_only && r->negated) {
+                if (!is_top_level) {
+                    included = false;
+                }
+                continue;
+            }
         }
-        if (strcmp(r->pat, "/*/") == 0 && r->negated) {
-            if (!is_top_level) {
+        if (r->anchored && r->dir_only && r->negated &&
+            r->pat_len >= 2 && r->pat[r->pat_len - 1] == '*' && r->pat[r->pat_len - 2] == '/' &&
+            !pattern_has_meta(r->pat, r->pat_len - 1)) {
+            size_t prefix_len = r->pat_len - 1;
+            if (strncmp(path, r->pat, prefix_len) == 0 && strchr(path + prefix_len, '/') != NULL) {
                 included = false;
             }
             continue;
         }
-        const char *p = r->pat;
-        if (p[0] == '/') {
-            p++;
-        }
-        size_t plen = strlen(p);
-        if (plen > 0 && p[plen - 1] == '/') {
-            if (strncmp(path, p, plen) == 0) {
+        if (r->anchored && r->dir_only && !r->has_meta) {
+            if (strncmp(path, r->pat, r->pat_len) == 0 && path[r->pat_len] == '/') {
                 included = !r->negated;
             }
-        } else if (fnmatch(p, path, FNM_PATHNAME) == 0) {
+            continue;
+        }
+        if (sparse_rule_matches_path(path, r)) {
             included = !r->negated;
         }
     }
@@ -444,55 +482,14 @@ static bool sparse_match_cone(const char *path, const sparse_rule *rules, size_t
 static bool sparse_match_noncone(const char *path, const sparse_rule *rules, size_t nrules) {
     bool included = false;
     for (size_t i = 0; i < nrules; i++) {
-        const sparse_rule *r = &rules[i];
-        const char *p = r->pat;
-        if (p[0] == '/') {
-            p++;
-        }
-        size_t plen = strlen(p);
-        bool hit = false;
-        if (r->dir_only) {
-            if (strncmp(path, p, plen) == 0) {
-                hit = true;
-            }
-        } else if (r->anchored || strchr(p, '/') != NULL) {
-            if (fnmatch(p, path, 0) == 0) {
-                hit = true;
-            } else if (plen > 0 && strncmp(path, p, plen) == 0 && path[plen] == '/') {
-                hit = true;
-            }
-        } else {
-            if (fnmatch(p, path, 0) == 0) {
-                hit = true;
-            } else {
-                const char *slash = strrchr(path, '/');
-                const char *base = slash != NULL ? slash + 1 : path;
-                if (fnmatch(p, base, 0) == 0) {
-                    hit = true;
-                }
-            }
-        }
-        if (hit) {
-            included = !r->negated;
+        if (sparse_rule_matches_path(path, &rules[i])) {
+            included = !rules[i].negated;
         }
     }
     return included;
 }
 
-static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_dir, const char *common_dir, cleft_plan *plan) {
-    if (!cfg->sparse_checkout) {
-        return;
-    }
-    char spath[CLEFT_PATH_MAX];
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (cleft_path_join(spath, sizeof(spath), src_git_dir, "info/sparse-checkout") != CLEFT_OK ||
-        cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
-        if (cleft_path_join(spath, sizeof(spath), common_dir, "info/sparse-checkout") != CLEFT_OK ||
-            cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
-            return;
-        }
-    }
+static size_t parse_sparse_rules(const uint8_t *raw, size_t len, sparse_rule **rules_out) {
     sparse_rule *rules = NULL;
     size_t nrules = 0;
     size_t cap = 0;
@@ -521,6 +518,21 @@ static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_d
         if (l == 0) {
             continue;
         }
+        bool dir_only = raw[start + l - 1] == '/';
+        if (dir_only) {
+            l--;
+        }
+        bool anchored = l > 0 && raw[start] == '/';
+        if (anchored) {
+            start++;
+            l--;
+        }
+        if (l == 0) {
+            continue;
+        }
+        if (!anchored && memchr(raw + start, '/', l) != NULL) {
+            anchored = true;
+        }
         if (nrules == cap) {
             cap = cap == 0 ? 32 : cap * 2;
             sparse_rule *nr = realloc(rules, cap * sizeof(sparse_rule));
@@ -536,14 +548,57 @@ static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_d
         memcpy(pat, raw + start, l);
         pat[l] = '\0';
         rules[nrules].pat = pat;
+        rules[nrules].pat_len = l;
         rules[nrules].negated = neg;
-        rules[nrules].anchored = pat[0] == '/';
-        rules[nrules].dir_only = pat[l - 1] == '/';
+        rules[nrules].anchored = anchored;
+        rules[nrules].dir_only = dir_only;
+        rules[nrules].has_meta = pattern_has_meta(pat, l);
         nrules++;
     }
+    *rules_out = rules;
+    return nrules;
+}
+
+static void free_sparse_rules(sparse_rule *rules, size_t nrules) {
+    for (size_t r = 0; r < nrules; r++) {
+        free(rules[r].pat);
+    }
+    free(rules);
+}
+
+bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, const char *path) {
+    sparse_rule *rules = NULL;
+    size_t nrules = parse_sparse_rules((const uint8_t *)rules_text, rules_len, &rules);
+    if (nrules == 0) {
+        free_sparse_rules(rules, nrules);
+        return true;
+    }
+    bool keep = cone
+        ? sparse_match_cone(path, rules, nrules)
+        : sparse_match_noncone(path, rules, nrules);
+    free_sparse_rules(rules, nrules);
+    return keep;
+}
+
+static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_dir, const char *common_dir, cleft_plan *plan) {
+    if (!cfg->sparse_checkout) {
+        return;
+    }
+    char spath[CLEFT_PATH_MAX];
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    if (cleft_path_join(spath, sizeof(spath), src_git_dir, "info/sparse-checkout") != CLEFT_OK ||
+        cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
+        if (cleft_path_join(spath, sizeof(spath), common_dir, "info/sparse-checkout") != CLEFT_OK ||
+            cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
+            return;
+        }
+    }
+    sparse_rule *rules = NULL;
+    size_t nrules = parse_sparse_rules(raw, len, &rules);
     free(raw);
     if (nrules == 0) {
-        free(rules);
+        free_sparse_rules(rules, nrules);
         return;
     }
     for (size_t k = 0; k < plan->count; k++) {
@@ -555,10 +610,7 @@ static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_d
             te->action = CLEFT_ACT_SKIP_SPARSE;
         }
     }
-    for (size_t r = 0; r < nrules; r++) {
-        free(rules[r].pat);
-    }
-    free(rules);
+    free_sparse_rules(rules, nrules);
 }
 
 static uint64_t fold_path_hash(const char *path, size_t len) {
@@ -648,6 +700,31 @@ static void detect_case_collisions(cleft_plan *plan) {
     free(table);
 }
 
+static bool attr_token_has_checkout_rule(const char *tok, size_t len) {
+    if (len == 0 || tok[0] == '-' || tok[0] == '!') {
+        return false;
+    }
+    if (len >= 7 && memcmp(tok, "filter=", 7) == 0) {
+        return true;
+    }
+    if (len >= 21 && memcmp(tok, "working-tree-encoding", 21) == 0) {
+        return true;
+    }
+    if (len >= 4 && memcmp(tok, "eol=", 4) == 0) {
+        return true;
+    }
+    if (len == 5 && memcmp(tok, "ident", 5) == 0) {
+        return true;
+    }
+    if ((len == 4 && memcmp(tok, "text", 4) == 0) || (len > 5 && memcmp(tok, "text=", 5) == 0)) {
+        return true;
+    }
+    if ((len == 4 && memcmp(tok, "crlf", 4) == 0) || (len > 5 && memcmp(tok, "crlf=", 5) == 0)) {
+        return true;
+    }
+    return false;
+}
+
 static bool attr_blob_has_checkout_rules(const uint8_t *data, size_t len) {
     size_t i = 0;
     while (i < len) {
@@ -659,6 +736,9 @@ static bool attr_blob_has_checkout_rules(const uint8_t *data, size_t len) {
         if (i < len) {
             i++;
         }
+        while (l > 0 && data[start + l - 1] == '\r') {
+            l--;
+        }
         while (l > 0 && (data[start] == ' ' || data[start] == '\t')) {
             start++;
             l--;
@@ -666,20 +746,45 @@ static bool attr_blob_has_checkout_rules(const uint8_t *data, size_t len) {
         if (l == 0 || data[start] == '#') {
             continue;
         }
-        char line[1024];
-        if (l >= sizeof(line)) {
+        if (l >= 6 && memcmp(data + start, "[attr]", 6) == 0) {
             return true;
         }
-        memcpy(line, data + start, l);
-        line[l] = '\0';
-        if (strstr(line, "[attr]") != NULL ||
-            strstr(line, "filter=") != NULL ||
-            strstr(line, "working-tree-encoding") != NULL ||
-            strstr(line, "eol=crlf") != NULL ||
-            strstr(line, " ident") != NULL ||
-            strstr(line, "\tident") != NULL) {
-            return true;
+        size_t pos = 0;
+        while (pos < l && data[start + pos] != ' ' && data[start + pos] != '\t') {
+            if (data[start + pos] == '\\' && pos + 1 < l) {
+                pos += 2;
+            } else {
+                pos++;
+            }
         }
+        while (pos < l) {
+            while (pos < l && (data[start + pos] == ' ' || data[start + pos] == '\t')) {
+                pos++;
+            }
+            size_t tstart = pos;
+            while (pos < l && data[start + pos] != ' ' && data[start + pos] != '\t') {
+                pos++;
+            }
+            if (pos > tstart && attr_token_has_checkout_rule((const char *)(data + start + tstart), pos - tstart)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool global_attributes_path(const cleft_config *cfg, char *out, size_t out_sz) {
+    if (cfg->attributes_file[0] != '\0') {
+        snprintf(out, out_sz, "%s", cfg->attributes_file);
+        return true;
+    }
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg != NULL && xdg[0] != '\0') {
+        return cleft_path_join(out, out_sz, xdg, "git/attributes") == CLEFT_OK;
+    }
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') {
+        return cleft_path_join(out, out_sz, home, ".config/git/attributes") == CLEFT_OK;
     }
     return false;
 }
@@ -705,7 +810,26 @@ static bool attr_oid_has_checkout_rules(cleft_odb *odb, const cleft_oid *oid) {
     return check;
 }
 
-static bool index_may_have_filtered_bytes(cleft_odb *odb, const cleft_index *index) {
+static bool repo_has_external_attr_rules(const cleft_config *cfg, const char *common_dir) {
+    if (cfg->autocrlf || cfg->eol_crlf) {
+        return true;
+    }
+    char attr_path[CLEFT_PATH_MAX];
+    if (cleft_path_join(attr_path, sizeof(attr_path), common_dir, "info/attributes") == CLEFT_OK &&
+        attr_file_has_checkout_rules(attr_path)) {
+        return true;
+    }
+    if (global_attributes_path(cfg, attr_path, sizeof(attr_path)) &&
+        attr_file_has_checkout_rules(attr_path)) {
+        return true;
+    }
+    return false;
+}
+
+static bool index_may_have_filtered_bytes(cleft_odb *odb, const cleft_index *index, bool external_attr_rules) {
+    if (external_attr_rules) {
+        return true;
+    }
     for (size_t i = 0; i < index->count; i++) {
         const cleft_index_entry *e = &index->entries[i];
         if (path_is_gitattributes(e->path, e->path_len) && attr_oid_has_checkout_rules(odb, &e->oid)) {
@@ -723,7 +847,7 @@ static int apply_gitattributes(
     const cleft_oid *target_commit_oid,
     cleft_plan *plan
 ) {
-    bool need_check = cfg->autocrlf || cfg->eol_crlf;
+    bool need_check = repo_has_external_attr_rules(cfg, common_dir);
     if (!need_check && plan->has_gitattributes) {
         for (size_t i = 0; i < plan->count; i++) {
             const cleft_target_entry *te = &plan->entries[i];
@@ -731,16 +855,6 @@ static int apply_gitattributes(
                 need_check = true;
                 break;
             }
-        }
-    }
-    if (!need_check) {
-        char info_attr[CLEFT_PATH_MAX];
-        if (cleft_path_join(info_attr, sizeof(info_attr), common_dir, "info/attributes") == CLEFT_OK &&
-            attr_file_has_checkout_rules(info_attr)) {
-            need_check = true;
-        }
-        if (!need_check && cfg->attributes_file[0] != '\0' && attr_file_has_checkout_rules(cfg->attributes_file)) {
-            need_check = true;
         }
     }
     if (!need_check) {
@@ -920,6 +1034,7 @@ int cleft_plan_build(
     }
     oid_map omap;
     memset(&omap, 0, sizeof(omap));
+    bool external_attr_rules = repo_has_external_attr_rules(cfg, common_dir);
     if (total_donor_entries > 0) {
         if (oid_map_init(&omap, total_donor_entries) != CLEFT_OK) {
             cleft_plan_free(plan);
@@ -930,7 +1045,7 @@ int cleft_plan_build(
                 continue;
             }
             const cleft_index *didx = &donors[d].index;
-            if (index_may_have_filtered_bytes(odb, didx)) {
+            if (index_may_have_filtered_bytes(odb, didx, external_attr_rules)) {
                 continue;
             }
             if (d == 0) {

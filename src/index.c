@@ -275,6 +275,24 @@ static int ts_cmp_u32(uint32_t sec, uint32_t nsec, const struct timespec *ts) {
     return 0;
 }
 
+bool cleft_oid_is_empty_blob(const cleft_oid *oid) {
+    static const uint8_t empty_sha1[CLEFT_OID_SHA1_RAWSZ] = {
+        0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b,
+        0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2, 0xe4, 0x8c, 0x53, 0x91
+    };
+    static const uint8_t empty_sha256[CLEFT_OID_SHA256_RAWSZ] = {
+        0x47, 0x3a, 0x0f, 0x4c, 0x3b, 0xe8, 0xa9, 0x36, 0x81, 0xa2, 0x67, 0xe3, 0xb1, 0xe9, 0xa7, 0xdc,
+        0xda, 0x11, 0x85, 0x43, 0x6f, 0xe1, 0x41, 0xf7, 0x74, 0x91, 0x20, 0xa3, 0x03, 0x72, 0x18, 0x13
+    };
+    if (oid->len == CLEFT_OID_SHA1_RAWSZ) {
+        return memcmp(oid->bytes, empty_sha1, sizeof(empty_sha1)) == 0;
+    }
+    if (oid->len == CLEFT_OID_SHA256_RAWSZ) {
+        return memcmp(oid->bytes, empty_sha256, sizeof(empty_sha256)) == 0;
+    }
+    return false;
+}
+
 bool cleft_index_entry_is_certifiable(const cleft_index_entry *e, const struct timespec *index_mtime) {
     if ((e->flags & CLEFT_CE_STAGEMASK) != 0) {
         return false;
@@ -286,6 +304,14 @@ bool cleft_index_entry_is_certifiable(const cleft_index_entry *e, const struct t
         return false;
     }
     if (e->mode != 0100644u && e->mode != 0100755u && e->mode != 0120000u) {
+        return false;
+    }
+    if (e->ctime_sec == 0 && e->ctime_nsec == 0 &&
+        e->mtime_sec == 0 && e->mtime_nsec == 0 &&
+        e->file_size == 0) {
+        return false;
+    }
+    if (e->file_size == 0 && !cleft_oid_is_empty_blob(&e->oid)) {
         return false;
     }
     if (ts_cmp_u32(e->mtime_sec, e->mtime_nsec, index_mtime) >= 0) {
@@ -316,7 +342,7 @@ bool cleft_index_entry_matches_stat(const cleft_index_entry *e, const struct sta
     } else {
         return false;
     }
-    if ((uint32_t)st->st_size != e->file_size) {
+    if ((uint32_t)st->st_size != e->file_size || (e->file_size == 0 && st->st_size != 0)) {
         return false;
     }
     if ((uint32_t)st->st_ino != e->ino || (uint32_t)st->st_dev != e->dev) {
@@ -336,11 +362,11 @@ bool cleft_index_entry_matches_stat(const cleft_index_entry *e, const struct sta
     uint32_t c_sec = (uint32_t)st->st_ctim.tv_sec;
     uint32_t c_nsec = (uint32_t)st->st_ctim.tv_nsec;
 #endif
-    if (m_sec != e->mtime_sec || (e->mtime_nsec != 0 && m_nsec != e->mtime_nsec)) {
+    if (m_sec != e->mtime_sec || m_nsec != e->mtime_nsec) {
         return false;
     }
     if (trust_ctime) {
-        if (c_sec != e->ctime_sec || (e->ctime_nsec != 0 && c_nsec != e->ctime_nsec)) {
+        if (c_sec != e->ctime_sec || c_nsec != e->ctime_nsec) {
             return false;
         }
     }

@@ -281,11 +281,292 @@ static void test_symlink_containment(void) {
     g_passed += 2;
 }
 
+
+static void test_sha1_dc_collision(void) {
+    static const uint8_t shattered1[320] = {
+        0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x33, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a, 0x0a,
+        0x0a, 0x31, 0x20, 0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x2f, 0x57, 0x69, 0x64, 0x74,
+        0x68, 0x20, 0x32, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x48, 0x65, 0x69, 0x67, 0x68, 0x74, 0x20, 0x33,
+        0x20, 0x30, 0x20, 0x52, 0x2f, 0x54, 0x79, 0x70, 0x65, 0x20, 0x34, 0x20, 0x30, 0x20, 0x52, 0x2f,
+        0x53, 0x75, 0x62, 0x74, 0x79, 0x70, 0x65, 0x20, 0x35, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x46, 0x69,
+        0x6c, 0x74, 0x65, 0x72, 0x20, 0x36, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x43, 0x6f, 0x6c, 0x6f, 0x72,
+        0x53, 0x70, 0x61, 0x63, 0x65, 0x20, 0x37, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x4c, 0x65, 0x6e, 0x67,
+        0x74, 0x68, 0x20, 0x38, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x42, 0x69, 0x74, 0x73, 0x50, 0x65, 0x72,
+        0x43, 0x6f, 0x6d, 0x70, 0x6f, 0x6e, 0x65, 0x6e, 0x74, 0x20, 0x38, 0x3e, 0x3e, 0x0a, 0x73, 0x74,
+        0x72, 0x65, 0x61, 0x6d, 0x0a, 0xff, 0xd8, 0xff, 0xfe, 0x00, 0x24, 0x53, 0x48, 0x41, 0x2d, 0x31,
+        0x20, 0x69, 0x73, 0x20, 0x64, 0x65, 0x61, 0x64, 0x21, 0x21, 0x21, 0x21, 0x21, 0x85, 0x2f, 0xec,
+        0x09, 0x23, 0x39, 0x75, 0x9c, 0x39, 0xb1, 0xa1, 0xc6, 0x3c, 0x4c, 0x97, 0xe1, 0xff, 0xfe, 0x01,
+        0x73, 0x46, 0xdc, 0x91, 0x66, 0xb6, 0x7e, 0x11, 0x8f, 0x02, 0x9a, 0xb6, 0x21, 0xb2, 0x56, 0x0f,
+        0xf9, 0xca, 0x67, 0xcc, 0xa8, 0xc7, 0xf8, 0x5b, 0xa8, 0x4c, 0x79, 0x03, 0x0c, 0x2b, 0x3d, 0xe2,
+        0x18, 0xf8, 0x6d, 0xb3, 0xa9, 0x09, 0x01, 0xd5, 0xdf, 0x45, 0xc1, 0x4f, 0x26, 0xfe, 0xdf, 0xb3,
+        0xdc, 0x38, 0xe9, 0x6a, 0xc2, 0x2f, 0xe7, 0xbd, 0x72, 0x8f, 0x0e, 0x45, 0xbc, 0xe0, 0x46, 0xd2,
+        0x3c, 0x57, 0x0f, 0xeb, 0x14, 0x13, 0x98, 0xbb, 0x55, 0x2e, 0xf5, 0xa0, 0xa8, 0x2b, 0xe3, 0x31,
+        0xfe, 0xa4, 0x80, 0x37, 0xb8, 0xb5, 0xd7, 0x1f, 0x0e, 0x33, 0x2e, 0xdf, 0x93, 0xac, 0x35, 0x00,
+        0xeb, 0x4d, 0xdc, 0x0d, 0xec, 0xc1, 0xa8, 0x64, 0x79, 0x0c, 0x78, 0x2c, 0x76, 0x21, 0x56, 0x60,
+        0xdd, 0x30, 0x97, 0x91, 0xd0, 0x6b, 0xd0, 0xaf, 0x3f, 0x98, 0xcd, 0xa4, 0xbc, 0x46, 0x29, 0xb1
+    };
+    static const uint8_t shattered2[320] = {
+        0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x33, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a, 0x0a,
+        0x0a, 0x31, 0x20, 0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x2f, 0x57, 0x69, 0x64, 0x74,
+        0x68, 0x20, 0x32, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x48, 0x65, 0x69, 0x67, 0x68, 0x74, 0x20, 0x33,
+        0x20, 0x30, 0x20, 0x52, 0x2f, 0x54, 0x79, 0x70, 0x65, 0x20, 0x34, 0x20, 0x30, 0x20, 0x52, 0x2f,
+        0x53, 0x75, 0x62, 0x74, 0x79, 0x70, 0x65, 0x20, 0x35, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x46, 0x69,
+        0x6c, 0x74, 0x65, 0x72, 0x20, 0x36, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x43, 0x6f, 0x6c, 0x6f, 0x72,
+        0x53, 0x70, 0x61, 0x63, 0x65, 0x20, 0x37, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x4c, 0x65, 0x6e, 0x67,
+        0x74, 0x68, 0x20, 0x38, 0x20, 0x30, 0x20, 0x52, 0x2f, 0x42, 0x69, 0x74, 0x73, 0x50, 0x65, 0x72,
+        0x43, 0x6f, 0x6d, 0x70, 0x6f, 0x6e, 0x65, 0x6e, 0x74, 0x20, 0x38, 0x3e, 0x3e, 0x0a, 0x73, 0x74,
+        0x72, 0x65, 0x61, 0x6d, 0x0a, 0xff, 0xd8, 0xff, 0xfe, 0x00, 0x24, 0x53, 0x48, 0x41, 0x2d, 0x31,
+        0x20, 0x69, 0x73, 0x20, 0x64, 0x65, 0x61, 0x64, 0x21, 0x21, 0x21, 0x21, 0x21, 0x85, 0x2f, 0xec,
+        0x09, 0x23, 0x39, 0x75, 0x9c, 0x39, 0xb1, 0xa1, 0xc6, 0x3c, 0x4c, 0x97, 0xe1, 0xff, 0xfe, 0x01,
+        0x7f, 0x46, 0xdc, 0x93, 0xa6, 0xb6, 0x7e, 0x01, 0x3b, 0x02, 0x9a, 0xaa, 0x1d, 0xb2, 0x56, 0x0b,
+        0x45, 0xca, 0x67, 0xd6, 0x88, 0xc7, 0xf8, 0x4b, 0x8c, 0x4c, 0x79, 0x1f, 0xe0, 0x2b, 0x3d, 0xf6,
+        0x14, 0xf8, 0x6d, 0xb1, 0x69, 0x09, 0x01, 0xc5, 0x6b, 0x45, 0xc1, 0x53, 0x0a, 0xfe, 0xdf, 0xb7,
+        0x60, 0x38, 0xe9, 0x72, 0x72, 0x2f, 0xe7, 0xad, 0x72, 0x8f, 0x0e, 0x49, 0x04, 0xe0, 0x46, 0xc2,
+        0x30, 0x57, 0x0f, 0xe9, 0xd4, 0x13, 0x98, 0xab, 0xe1, 0x2e, 0xf5, 0xbc, 0x94, 0x2b, 0xe3, 0x35,
+        0x42, 0xa4, 0x80, 0x2d, 0x98, 0xb5, 0xd7, 0x0f, 0x2a, 0x33, 0x2e, 0xc3, 0x7f, 0xac, 0x35, 0x14,
+        0xe7, 0x4d, 0xdc, 0x0f, 0x2c, 0xc1, 0xa8, 0x74, 0xcd, 0x0c, 0x78, 0x30, 0x5a, 0x21, 0x56, 0x64,
+        0x61, 0x30, 0x97, 0x89, 0x60, 0x6b, 0xd0, 0xbf, 0x3f, 0x98, 0xcd, 0xa8, 0x04, 0x46, 0x29, 0xa1
+    };
+    cleft_oid oid1;
+    cleft_oid oid2;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, shattered1, sizeof(shattered1), &oid1) == CLEFT_OK);
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, shattered2, sizeof(shattered2), &oid2) == CLEFT_OK);
+    check_hex(&oid1, "f92d74e3874587aaf443d1db961d4e26dde13e9c", "shattered1_sha1");
+    check_hex(&oid2, "f92d74e3874587aaf443d1db961d4e26dde13e9c", "shattered2_sha1");
+
+    cleft_hash_ctx ctx;
+    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
+    cleft_hash_update(&ctx, shattered1, sizeof(shattered1));
+    assert(cleft_hash_final(&ctx, &oid1) == CLEFT_ERR_FORMAT);
+
+    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
+    cleft_hash_update(&ctx, shattered2, sizeof(shattered2));
+    assert(cleft_hash_final(&ctx, &oid2) == CLEFT_ERR_FORMAT);
+
+    uint8_t clean[320];
+    memcpy(clean, shattered1, sizeof(clean));
+    clean[319] ^= 0x01u;
+    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
+    cleft_hash_update(&ctx, clean, sizeof(clean));
+    assert(cleft_hash_final(&ctx, &oid1) == CLEFT_OK);
+    g_passed += 3;
+}
+
+static void test_index_certifiable_and_nsec(void) {
+    struct timespec idx_mtime;
+    idx_mtime.tv_sec = 1700000010;
+    idx_mtime.tv_nsec = 0;
+
+    cleft_index_entry e;
+    memset(&e, 0, sizeof(e));
+    e.mode = 0100644u;
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", "", 0, false, &e.oid) == CLEFT_OK);
+    assert(cleft_oid_is_empty_blob(&e.oid));
+    assert(!cleft_index_entry_is_certifiable(&e, &idx_mtime));
+
+    e.mtime_sec = 1700000000u;
+    e.ctime_sec = 1700000000u;
+    assert(cleft_index_entry_is_certifiable(&e, &idx_mtime));
+
+    cleft_oid empty256;
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA256, "blob", "", 0, false, &empty256) == CLEFT_OK);
+    assert(cleft_oid_is_empty_blob(&empty256));
+
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", "nonempty", 8, false, &e.oid) == CLEFT_OK);
+    assert(!cleft_oid_is_empty_blob(&e.oid));
+    e.file_size = 0;
+    assert(!cleft_index_entry_is_certifiable(&e, &idx_mtime));
+
+    e.file_size = 8;
+    e.dev = 7;
+    e.ino = 42;
+    e.uid = 1000;
+    e.gid = 1000;
+    e.mtime_sec = 1700000000u;
+    e.mtime_nsec = 0;
+    e.ctime_sec = 1700000000u;
+    e.ctime_nsec = 0;
+    assert(cleft_index_entry_is_certifiable(&e, &idx_mtime));
+
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    st.st_mode = S_IFREG | 0644u;
+    st.st_size = 8;
+    st.st_dev = 7;
+    st.st_ino = 42;
+    st.st_uid = 1000;
+    st.st_gid = 1000;
+#if defined(__APPLE__)
+    st.st_mtimespec.tv_sec = 1700000000;
+    st.st_mtimespec.tv_nsec = 0;
+    st.st_ctimespec.tv_sec = 1700000000;
+    st.st_ctimespec.tv_nsec = 0;
+#else
+    st.st_mtim.tv_sec = 1700000000;
+    st.st_mtim.tv_nsec = 0;
+    st.st_ctim.tv_sec = 1700000000;
+    st.st_ctim.tv_nsec = 0;
+#endif
+    assert(cleft_index_entry_matches_stat(&e, &st, true, true));
+
+#if defined(__APPLE__)
+    st.st_mtimespec.tv_nsec = 500000000;
+#else
+    st.st_mtim.tv_nsec = 500000000;
+#endif
+    assert(!cleft_index_entry_matches_stat(&e, &st, false, true));
+
+#if defined(__APPLE__)
+    st.st_mtimespec.tv_nsec = 0;
+    st.st_ctimespec.tv_nsec = 123456;
+#else
+    st.st_mtim.tv_nsec = 0;
+    st.st_ctim.tv_nsec = 123456;
+#endif
+    assert(!cleft_index_entry_matches_stat(&e, &st, true, true));
+    assert(cleft_index_entry_matches_stat(&e, &st, false, true));
+    g_passed += 4;
+}
+
+static void test_sparse_rules(void) {
+    const char *cone = "/*\n!/*/\n/src/\n!/src/*/\n/src/a/\n";
+    size_t clen = strlen(cone);
+    assert(cleft_sparse_match_rules(cone, clen, true, "root.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, "src/top.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, "src/a/f.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, "src/a/sub/g.txt"));
+    assert(!cleft_sparse_match_rules(cone, clen, true, "src/b/f.txt"));
+    assert(!cleft_sparse_match_rules(cone, clen, true, "docs/d.txt"));
+
+    const char *noncone = "src/*.c\ndocs/\na/**/m.txt\n";
+    size_t nlen = strlen(noncone);
+    assert(cleft_sparse_match_rules(noncone, nlen, false, "src/x.c"));
+    assert(!cleft_sparse_match_rules(noncone, nlen, false, "src/sub/g.c"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, "docs/f.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, "packages/docs/f.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, "packages/docs/deep/z.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, "a/m.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, "a/b/c/m.txt"));
+    assert(!cleft_sparse_match_rules(noncone, nlen, false, "other.txt"));
+    g_passed += 2;
+}
+
+static void test_inflate_zero_byte(void) {
+    static const uint8_t z_empty[] = {
+        0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01
+    };
+    uint8_t *out = NULL;
+    size_t len = 99;
+    size_t consumed = 0;
+    assert(cleft_zlib_inflate(z_empty, sizeof(z_empty), &out, &len, 0, &consumed) == CLEFT_OK);
+    assert(len == 0);
+    assert(consumed == sizeof(z_empty));
+    free(out);
+    g_passed++;
+}
+
+static void test_odb_replace_alternates_v1_idx(void) {
+    char tmpl[] = "/tmp/cleft-unit-odb-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    char p1[CLEFT_PATH_MAX];
+    char p2[CLEFT_PATH_MAX];
+    char p3[CLEFT_PATH_MAX];
+    assert(cleft_path_join(p1, sizeof(p1), dir, "base /objects/pack") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+
+    static const uint8_t z_hello[] = {
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0xe7, 0x02, 0x00, 0x08, 0x4b, 0x02, 0x1f
+    };
+    uint8_t pack_buf[12 + 1 + sizeof(z_hello) + 20];
+    memcpy(pack_buf, "PACK", 4);
+    cleft_put_be32(pack_buf + 4, 2u);
+    cleft_put_be32(pack_buf + 8, 1u);
+    pack_buf[12] = (uint8_t)((3u << 4) | 6u);
+    memcpy(pack_buf + 13, z_hello, sizeof(z_hello));
+    cleft_oid pack_sum;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, pack_buf, 13 + sizeof(z_hello), &pack_sum) == CLEFT_OK);
+    memcpy(pack_buf + 13 + sizeof(z_hello), pack_sum.bytes, 20);
+
+    cleft_oid hello_oid;
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", "hello\n", 6, false, &hello_oid) == CLEFT_OK);
+
+    uint8_t idx_buf[256 * 4 + 24 + 40];
+    memset(idx_buf, 0, sizeof(idx_buf));
+    for (size_t i = hello_oid.bytes[0]; i < 256; i++) {
+        cleft_put_be32(idx_buf + i * 4, 1u);
+    }
+    cleft_put_be32(idx_buf + 256 * 4, 12u);
+    memcpy(idx_buf + 256 * 4 + 4, hello_oid.bytes, 20);
+    memcpy(idx_buf + 256 * 4 + 24, pack_sum.bytes, 20);
+    cleft_oid idx_sum;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, idx_buf, 256 * 4 + 24 + 20, &idx_sum) == CLEFT_OK);
+    memcpy(idx_buf + 256 * 4 + 24 + 20, idx_sum.bytes, 20);
+
+    assert(cleft_path_join(p2, sizeof(p2), p1, "pack-v1.pack") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p2, pack_buf, sizeof(pack_buf), 0644) == CLEFT_OK);
+    assert(cleft_path_join(p2, sizeof(p2), p1, "pack-v1.idx") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p2, idx_buf, sizeof(idx_buf), 0644) == CLEFT_OK);
+
+    assert(cleft_path_join(p1, sizeof(p1), dir, "mid/objects/info") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p2, sizeof(p2), dir, "base /objects") == CLEFT_OK);
+    char alt_line[CLEFT_PATH_MAX + 8];
+    snprintf(alt_line, sizeof(alt_line), "\"%s\"\n", p2);
+    assert(cleft_path_join(p3, sizeof(p3), p1, "alternates") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p3, alt_line, strlen(alt_line), 0644) == CLEFT_OK);
+
+    assert(cleft_path_join(p1, sizeof(p1), dir, "leaf/objects/info") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p2, sizeof(p2), dir, "mid/objects") == CLEFT_OK);
+    snprintf(alt_line, sizeof(alt_line), "%s\n", p2);
+    assert(cleft_path_join(p3, sizeof(p3), p1, "alternates") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p3, alt_line, strlen(alt_line), 0644) == CLEFT_OK);
+
+    assert(cleft_path_join(p1, sizeof(p1), dir, "leaf") == CLEFT_OK);
+    cleft_odb odb;
+    assert(cleft_odb_open(&odb, p1, CLEFT_HASH_SHA1) == CLEFT_OK);
+    cleft_obj_type otype = CLEFT_OBJ_NONE;
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    assert(cleft_odb_read(&odb, &hello_oid, &otype, &data, &dlen) == CLEFT_OK);
+    assert(otype == CLEFT_OBJ_BLOB);
+    assert(dlen == 6 && memcmp(data, "hello\n", 6) == 0);
+    free(data);
+    cleft_odb_close(&odb);
+
+    assert(cleft_path_join(p2, sizeof(p2), p1, "refs/replace") == CLEFT_OK);
+    assert(cleft_mkdir_p(p2, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p3, sizeof(p3), p2, "0000000000000000000000000000000000000001") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p3, "0000000000000000000000000000000000000002\n", 41, 0644) == CLEFT_OK);
+    assert(cleft_odb_open(&odb, p1, CLEFT_HASH_SHA1) == CLEFT_ERR_UNSUPPORTED);
+
+    assert(setenv("GIT_NO_REPLACE_OBJECTS", "1", 1) == 0);
+    assert(cleft_odb_open(&odb, p1, CLEFT_HASH_SHA1) == CLEFT_OK);
+    cleft_odb_close(&odb);
+    assert(unsetenv("GIT_NO_REPLACE_OBJECTS") == 0);
+
+    (void)unlink(p3);
+    assert(cleft_path_join(p3, sizeof(p3), p1, "packed-refs") == CLEFT_OK);
+    const char *packed = "# pack-refs with: peeled\n0000000000000000000000000000000000000002 refs/replace/0000000000000000000000000000000000000001\n";
+    assert(cleft_write_file_atomic(p3, packed, strlen(packed), 0644) == CLEFT_OK);
+    assert(cleft_odb_open(&odb, p1, CLEFT_HASH_SHA1) == CLEFT_ERR_UNSUPPORTED);
+
+    (void)cleft_rm_rf(dir);
+    g_passed += 4;
+}
+
 int main(void) {
     test_hashes();
+    test_sha1_dc_collision();
     test_inflate();
+    test_inflate_zero_byte();
     test_path_safety();
     test_index_v4_roundtrip();
+    test_index_certifiable_and_nsec();
+    test_sparse_rules();
+    test_odb_replace_alternates_v1_idx();
     test_relpath();
     test_config_auto_include();
     test_gitignore_match();

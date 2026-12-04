@@ -63,7 +63,20 @@ static const uint32_t sha256_k[64] = {
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
 };
 
-static void sha1_compress_scalar(uint32_t state[5], const uint8_t block[64], uint32_t w_out[80]) {
+#define SHA1_DC_MIN_STEP 52
+#define SHA1_DC_MAX_STEP 70
+#define SHA1_DC_STEP_SLOTS (SHA1_DC_MAX_STEP - SHA1_DC_MIN_STEP + 1)
+
+typedef struct {
+    uint32_t v[5];
+} sha1_state5;
+
+static void sha1_compress_scalar(
+    uint32_t state[5],
+    const uint8_t block[64],
+    uint32_t w_out[80],
+    sha1_state5 mid_out[SHA1_DC_STEP_SLOTS]
+) {
     uint32_t w[80];
     for (int i = 0; i < 16; i++) {
         w[i] = cleft_get_be32(block + (size_t)i * 4);
@@ -82,6 +95,13 @@ static void sha1_compress_scalar(uint32_t state[5], const uint8_t block[64], uin
     uint32_t e = state[4];
 
     for (int i = 0; i < 80; i++) {
+        if (mid_out != NULL && i >= SHA1_DC_MIN_STEP && i <= SHA1_DC_MAX_STEP) {
+            mid_out[i - SHA1_DC_MIN_STEP].v[0] = a;
+            mid_out[i - SHA1_DC_MIN_STEP].v[1] = b;
+            mid_out[i - SHA1_DC_MIN_STEP].v[2] = c;
+            mid_out[i - SHA1_DC_MIN_STEP].v[3] = d;
+            mid_out[i - SHA1_DC_MIN_STEP].v[4] = e;
+        }
         uint32_t f;
         uint32_t k;
         if (i < 20) {
@@ -112,50 +132,17 @@ static void sha1_compress_scalar(uint32_t state[5], const uint8_t block[64], uin
     state[4] += e;
 }
 
-typedef struct {
-    int test_t;
-    uint32_t dm[80];
-} sha1_dv_spec;
-
-static bool sha1_check_dv_pair(const uint32_t orig_ihv[5], const uint32_t orig_out[5], const uint32_t w[80], int step_t, const uint32_t dm[80]) {
+static bool sha1_check_dv_pair(
+    const uint32_t orig_out[5],
+    const uint32_t st_t[5],
+    const uint32_t w[80],
+    int step_t,
+    const uint32_t dm[80]
+) {
     uint32_t w2[80];
     for (int i = 0; i < 80; i++) {
         w2[i] = w[i] ^ dm[i];
     }
-    uint32_t a = orig_ihv[0];
-    uint32_t b = orig_ihv[1];
-    uint32_t c = orig_ihv[2];
-    uint32_t d = orig_ihv[3];
-    uint32_t e = orig_ihv[4];
-    uint32_t st_t[5];
-    for (int i = 0; i < step_t; i++) {
-        uint32_t f;
-        uint32_t k;
-        if (i < 20) {
-            f = (b & c) | ((~b) & d);
-            k = 0x5a827999u;
-        } else if (i < 40) {
-            f = b ^ c ^ d;
-            k = 0x6ed9eba1u;
-        } else if (i < 60) {
-            f = (b & c) | (b & d) | (c & d);
-            k = 0x8f1bbcdcu;
-        } else {
-            f = b ^ c ^ d;
-            k = 0xca62c1d6u;
-        }
-        uint32_t tmp = rotl32(a, 5) + f + e + k + w[i];
-        e = d;
-        d = c;
-        c = rotl32(b, 30);
-        b = a;
-        a = tmp;
-    }
-    st_t[0] = a;
-    st_t[1] = b;
-    st_t[2] = c;
-    st_t[3] = d;
-    st_t[4] = e;
 
     uint32_t a2 = st_t[0];
     uint32_t b2 = st_t[1];
@@ -226,26 +213,88 @@ static bool sha1_check_dv_pair(const uint32_t orig_ihv[5], const uint32_t orig_o
            (ihv2[4] + fe == orig_out[4]);
 }
 
-static bool sha1_dc_check_block(const uint32_t ihv_in[5], const uint32_t ihv_out[5], const uint32_t w[80]) {
-    static const uint32_t dv_i52_b0[80] = {
-        0x20000010u, 0x00000000u, 0x80000022u, 0x20000010u, 0x40000002u, 0xa0000020u, 0x60000032u, 0xc0000002u,
-        0x20000000u, 0x40000012u, 0x40000012u, 0xa0000000u, 0x80000012u, 0x40000000u, 0x40000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u
-    };
-    if (((w[52] ^ w[53]) & 1u) == 0) {
-        uint32_t dm[80];
-        memcpy(dm, dv_i52_b0, sizeof(dm));
-        for (int i = 16; i < 80; i++) {
-            dm[i] = rotl32(dm[i - 3] ^ dm[i - 8] ^ dm[i - 14] ^ dm[i - 16], 1);
+static void sha1_dc_make_dm(int type, int k, unsigned b, uint32_t dm[80]) {
+    uint32_t dw[85];
+    memset(dw, 0, sizeof(dw));
+    uint32_t bit = 1u << b;
+    dw[k + 15 + 5] = bit;
+    if (type == 2) {
+        dw[k + 1 + 5] = rotr32(bit, 1);
+        dw[k + 3 + 5] = rotr32(bit, 1);
+    }
+    for (int i = k + 16; i < 80; i++) {
+        dw[i + 5] = rotl32(dw[i + 2] ^ dw[i - 3] ^ dw[i - 9] ^ dw[i - 11], 1);
+    }
+    for (int i = k - 1; i >= -5; i--) {
+        dw[i + 5] = rotr32(dw[i + 21], 1) ^ dw[i + 18] ^ dw[i + 13] ^ dw[i + 7];
+    }
+    for (int i = 0; i < 80; i++) {
+        dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^
+                rotl32(dw[i + 2], 30) ^ rotl32(dw[i + 1], 30) ^ rotl32(dw[i], 30);
+    }
+}
+
+static bool sha1_dc_ubc_pass(int type, int k, unsigned b, const uint32_t w[80]) {
+    int t0 = k + 15;
+    if ((((w[t0] >> b) ^ (w[t0 + 1] >> (b + 5))) & 1u) == 0u) {
+        return false;
+    }
+    int t1 = k + 18;
+    if ((((w[t1] >> (b + 1)) ^ (w[t1 + 1] >> (b + 6))) & 1u) == 0u) {
+        return false;
+    }
+    if (type == 2 && k + 20 < 78) {
+        if ((((w[k + 19] >> b) ^ (w[k + 20] >> (b + 5))) & 1u) == 0u) {
+            return false;
         }
-        if (sha1_check_dv_pair(ihv_in, ihv_out, w, 58, dm)) {
+    }
+    if (k + 22 < 78) {
+        if ((((w[k + 21] >> (b + 2)) ^ (w[k + 22] >> (b + 7))) & 1u) == 0u) {
+            return false;
+        }
+    }
+    if (type == 2 && k + 23 < 78) {
+        if ((((w[k + 22] >> (b + 1)) ^ (w[k + 23] >> (b + 6))) & 1u) == 0u) {
+            return false;
+        }
+    }
+    if (k + 24 < 78) {
+        if ((((w[k + 23] >> (b + 1)) ^ (w[k + 24] >> (b + 6))) & 1u) == 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sha1_dc_check_block(
+    const uint32_t ihv_out[5],
+    const uint32_t w[80],
+    const sha1_state5 mid_states[SHA1_DC_STEP_SLOTS]
+) {
+    static const struct {
+        uint8_t type;
+        uint8_t k;
+        uint8_t b;
+    } dvs[] = {
+        {1, 42, 0}, {1, 43, 0}, {1, 44, 0}, {1, 45, 0}, {1, 46, 0}, {1, 47, 0},
+        {1, 48, 0}, {1, 49, 0}, {1, 50, 0}, {1, 51, 0}, {1, 52, 0},
+        {1, 46, 2}, {1, 47, 2}, {1, 48, 2}, {1, 49, 2}, {1, 50, 2},
+        {2, 45, 0}, {2, 46, 0}, {2, 47, 0}, {2, 48, 0}, {2, 49, 0}, {2, 50, 0},
+        {2, 51, 0}, {2, 52, 0}, {2, 53, 0}, {2, 54, 0}, {2, 55, 0}, {2, 56, 0},
+        {2, 57, 0}, {2, 58, 0},
+        {2, 46, 2}, {2, 49, 2}, {2, 50, 2}, {2, 51, 2}
+    };
+    for (size_t i = 0; i < sizeof(dvs) / sizeof(dvs[0]); i++) {
+        int type = dvs[i].type;
+        int k = dvs[i].k;
+        unsigned b = dvs[i].b;
+        if (!sha1_dc_ubc_pass(type, k, b, w)) {
+            continue;
+        }
+        uint32_t dm[80];
+        sha1_dc_make_dm(type, k, b, dm);
+        int step_t = type == 1 ? (k + 10) : (k + 12);
+        if (sha1_check_dv_pair(ihv_out, mid_states[step_t - SHA1_DC_MIN_STEP].v, w, step_t, dm)) {
             return true;
         }
     }
@@ -520,6 +569,7 @@ static void sha1_compress_x86(uint32_t state[5], const uint8_t block[64]) {
     e1 = _mm_sha1nexte_epu32(e1, m1);
     e0 = abcd;
     abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
+    m3 = _mm_xor_si128(m3, m1);
     m2 = _mm_sha1msg2_epu32(m2, m1);
 
     e0 = _mm_sha1nexte_epu32(e0, m2);
@@ -535,25 +585,13 @@ static void sha1_compress_x86(uint32_t state[5], const uint8_t block[64]) {
     abcd = _mm_add_epi32(abcd, abcd_save);
     abcd = _mm_shuffle_epi32(abcd, 0x1b);
     _mm_storeu_si128((__m128i *)state, abcd);
-    state[4] = (uint32_t)_mm_extract_epi32(e0, 3);
+    state[4] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e0, 12));
 }
 #endif
 
-static bool sha1_needs_schedule(const uint8_t block[64]) {
-    uint32_t words[8];
-    memcpy(words, block, sizeof(words));
-    uint32_t folded = 0;
-    for (size_t i = 0; i < 8; i++) {
-        folded ^= words[i];
-    }
-    uint8_t bytes[4];
-    memcpy(bytes, &folded, sizeof(bytes));
-    return (bytes[2] | bytes[3]) == 0;
-}
-
 #if CLEFT_ARM_RUNTIME || (!CLEFT_HAS_ARM_CRYPTO && !CLEFT_HAS_X86_SHA)
 static void sha1_compress_plain(uint32_t state[5], const uint8_t block[64]) {
-    sha1_compress_scalar(state, block, NULL);
+    sha1_compress_scalar(state, block, NULL, NULL);
 }
 #endif
 
@@ -689,12 +727,11 @@ static compress_fn select_compressor(cleft_hash_alg alg) {
 static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
     compress_fn compress = select_compressor(ctx->alg);
     while (count != 0) {
-        if (ctx->detect_collision && sha1_needs_schedule(p)) {
-            uint32_t ihv_in[5];
+        if (ctx->detect_collision) {
             uint32_t w[80];
-            memcpy(ihv_in, ctx->state, sizeof(ihv_in));
-            sha1_compress_scalar(ctx->state, p, w);
-            if (sha1_dc_check_block(ihv_in, ctx->state, w)) {
+            sha1_state5 mid_states[SHA1_DC_STEP_SLOTS];
+            sha1_compress_scalar(ctx->state, p, w, mid_states);
+            if (sha1_dc_check_block(ctx->state, w, mid_states)) {
                 ctx->collision_found = true;
             }
         } else {
