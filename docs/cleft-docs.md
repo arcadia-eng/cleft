@@ -90,7 +90,7 @@ Manifest application is enabled by default. Review manifests from unfamiliar rep
 
 Tell agents to use `cleft add` in the repository's `AGENTS.md`. Keep `git worktree remove` or `cleft remove` for teardown rather than deleting the directory by hand.
 
-- [Claude Code hooks](https://github.com/arcadia-eng/cleft/tree/main/contrib/claude-code) map `WorktreeCreate` and `WorktreeRemove` to cleft and Git.
+- [Worktree lifecycle hooks](https://github.com/arcadia-eng/cleft/tree/main/contrib/worktree-hooks) map `WorktreeCreate` and `WorktreeRemove` JSON command hooks to cleft and Git.
 - [Optional Git PATH wrapper](https://github.com/arcadia-eng/cleft/tree/main/contrib/git-wrapper) redirects direct `git worktree add` calls. Use the wrapper only in environments that need transparent interception.
 
 ## Troubleshooting

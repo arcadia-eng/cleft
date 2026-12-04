@@ -8,4 +8,4 @@ Initial release.
 - Verify donor files with index stat metadata or content hashing. Write a Git index with cache-tree data on the native path.
 - Reuse ignored caches from `.cleftinclude` or `.worktreeinclude` with configuration and per-command opt-outs.
 - Inspect filesystem support with `cleft doctor` and use standard Git worktree commands for listing, locking, moving and removal.
-- Install through Homebrew, Nix or a verified release tarball, or build from source. Optional Claude Code hooks and a Git PATH wrapper are included in the repository.
+- Install through Homebrew, Nix or a verified release tarball, or build from source. Optional worktree lifecycle hook scripts and a Git PATH wrapper are included in the repository.

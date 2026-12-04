@@ -271,10 +271,14 @@ assert_eq "$(git -C "$TMP_ROOT/wt_cfg_v2" update-index --show-index-version)" "2
 git -C "$REPO" config --unset index.version
 pass "14 --index-version=2 override and index.version config respect"
 
-(cd "$REPO" && "$CLEFT_BIN" add -q -d --relative-paths "$TMP_ROOT/wt_rel" HEAD)
-assert_clean_worktree "$TMP_ROOT/wt_rel" "--relative-paths"
-grep -q "^gitdir: \.\." "$TMP_ROOT/wt_rel/.git" || fail "relative .git pointer expected"
-pass "15 --relative-paths parity"
+if git worktree add -h 2>&1 | grep -q -- "--relative-paths"; then
+    (cd "$REPO" && "$CLEFT_BIN" add -q -d --relative-paths "$TMP_ROOT/wt_rel" HEAD)
+    assert_clean_worktree "$TMP_ROOT/wt_rel" "--relative-paths"
+    grep -q "^gitdir: \.\." "$TMP_ROOT/wt_rel/.git" || fail "relative .git pointer expected"
+    pass "15 --relative-paths parity"
+else
+    printf "  SKIP: 15 --relative-paths (git lacks --relative-paths)\n"
+fi
 
 mkdir -p "$REPO/.custom-hooks"
 HOOK_LOG="$TMP_ROOT/hook.log"
@@ -515,9 +519,15 @@ git clone -q --filter=blob:none --no-checkout "file://$REPO" "$PART"
 pass "26 promisor config, pack marker and lazy blob fetch"
 
 (
-    cd "$TMP_ROOT/wt_rel/src"
-    git checkout -q --detach HEAD~1
-    assert_eq "$(git config --bool extensions.relativeWorktrees)" true "relative registration extension"
+    if [ -d "$TMP_ROOT/wt_rel/src" ]; then
+        cd "$TMP_ROOT/wt_rel/src"
+        git checkout -q --detach HEAD~1
+        assert_eq "$(git config --bool extensions.relativeWorktrees)" true "relative registration extension"
+    else
+        (cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_linked" HEAD)
+        cd "$TMP_ROOT/wt_linked/src"
+        git checkout -q --detach HEAD~1
+    fi
     mkdir -p "$TMP_ROOT/physical/child" "$TMP_ROOT/empty-dir"
     ln -s "$TMP_ROOT/physical/child" "$TMP_ROOT/alias"
     ln -s "$TMP_ROOT/empty-dir" "$TMP_ROOT/leaf"
