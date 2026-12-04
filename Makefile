@@ -1,4 +1,5 @@
 CC ?= cc
+STRIP ?= strip
 PREFIX ?= /usr/local
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -15,17 +16,21 @@ STRIP_BINARY ?= yes
 ifeq ($(UNAME_S),Linux)
   LDLIBS := -lpthread
   STRIP_FLAGS := --strip-unneeded
+  REL_GC_CFLAGS := -ffunction-sections -fdata-sections
+  REL_GC_LDFLAGS := -Wl,--gc-sections
+  COLD_OPT_FLAGS := -Os
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
   STRIP_FLAGS := -x
+  REL_GC_CFLAGS :=
+  REL_GC_LDFLAGS := -Wl,-dead_strip
+  COLD_OPT_FLAGS := -Oz
 endif
 
 ifneq ($(strip $(CLEFT_USE_SYS_ZLIB)),)
   EXTRA_CFLAGS += -DCLEFT_USE_SYS_ZLIB
   LDLIBS += -lz
 endif
-
-CFLAGS := $(WARN_FLAGS) $(OPT_FLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
 
 CORE_SRCS := \
   src/util.c \
@@ -40,9 +45,22 @@ CORE_SRCS := \
   src/cow_darwin.c \
   src/worktree.c
 
+HDRS := $(wildcard src/*.h)
 SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
+COLD_OBJS := src/main.o src/worktree.o src/config.o src/refs.o src/util.o
+
+OBJ_OPT_FLAGS = $(OPT_FLAGS)
+GC_CFLAGS :=
+GC_LDFLAGS :=
+ifeq ($(OPT_FLAGS),-O2)
+  $(COLD_OBJS): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
+  GC_CFLAGS := $(REL_GC_CFLAGS)
+  GC_LDFLAGS := $(REL_GC_LDFLAGS)
+endif
+
+CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
 
 TARGET := cleft
 UNIT_BIN := tests/test_unit
@@ -52,12 +70,12 @@ UNIT_BIN := tests/test_unit
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
-	strip $(STRIP_FLAGS) $@
+	$(STRIP) $(STRIP_FLAGS) $@
 endif
 
-%.o: %.c
+%.o: %.c $(HDRS)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 debug:
@@ -68,7 +86,7 @@ asan:
 	$(MAKE) clean
 	$(MAKE) STRIP_BINARY=no OPT_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-fsanitize=address,undefined" $(TARGET) $(UNIT_BIN)
 
-$(UNIT_BIN): tests/test_unit.c $(CORE_OBJS)
+$(UNIT_BIN): tests/test_unit.c $(CORE_OBJS) $(HDRS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/test_unit.c $(CORE_OBJS) $(LDLIBS)
 
 test-unit: $(UNIT_BIN)
@@ -90,7 +108,9 @@ size: $(TARGET)
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 0755 $(TARGET) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
-	strip $(STRIP_FLAGS) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
+ifeq ($(STRIP_BINARY),yes)
+	$(STRIP) $(STRIP_FLAGS) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
+endif
 	ln -sf $(TARGET) "$(DESTDIR)$(PREFIX)/bin/git-$(TARGET)"
 	install -d "$(DESTDIR)$(PREFIX)/share/man/man1"
 	install -m 0644 man/cleft.1 "$(DESTDIR)$(PREFIX)/share/man/man1/cleft.1"

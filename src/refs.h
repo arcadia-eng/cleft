@@ -18,8 +18,11 @@ int cleft_refs_resolve_commitish(
     size_t resolved_branch_sz
 );
 int cleft_refs_commit_tree(cleft_odb *odb, const cleft_oid *commit_oid, cleft_oid *tree_oid_out, cleft_oid *first_parent_out, bool *has_parent_out);
+bool cleft_refs_is_valid_branch_name(const char *branch);
+bool cleft_refs_has_df_conflict(const char *common_dir, const char *full_ref);
 bool cleft_refs_branch_exists(const char *common_dir, const char *branch);
 int cleft_refs_check_branch_checked_out(const char *common_dir, const char *full_ref, char *holder_out, size_t holder_sz);
+int cleft_refs_check_branch_checked_out_ex(const char *common_dir, const char *full_ref, bool check_main_head, char *holder_out, size_t holder_sz);
 int cleft_refs_write_branch(const char *common_dir, const char *full_ref, const cleft_oid *oid, bool allow_overwrite);
 int cleft_refs_delete_branch(const char *common_dir, const char *full_ref);
 

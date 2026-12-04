@@ -5,7 +5,12 @@
 #include <string.h>
 
 #if defined(CLEFT_USE_SYS_ZLIB)
+#include <limits.h>
 #include <zlib.h>
+
+static uInt zlib_chunk(size_t rem) {
+    return rem > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)rem;
+}
 
 int cleft_zlib_inflate_into(
     const uint8_t *src,
@@ -17,20 +22,47 @@ int cleft_zlib_inflate_into(
 ) {
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
-    strm.next_in = (Bytef *)(uintptr_t)src;
-    strm.avail_in = (uInt)src_len;
-    strm.next_out = (Bytef *)dst;
-    strm.avail_out = (uInt)dst_cap;
     if (inflateInit(&strm) != Z_OK) {
         return CLEFT_ERR_FORMAT;
     }
-    int zrc = inflate(&strm, Z_FINISH);
-    size_t produced = (size_t)strm.total_out;
-    size_t consumed = (size_t)strm.total_in;
-    inflateEnd(&strm);
-    if (zrc != Z_STREAM_END) {
-        return CLEFT_ERR_FORMAT;
+    size_t in_pos = 0;
+    size_t out_pos = 0;
+    int zrc = Z_OK;
+    for (;;) {
+        if (strm.avail_in == 0 && in_pos < src_len) {
+            uInt chunk = zlib_chunk(src_len - in_pos);
+            strm.next_in = (Bytef *)(uintptr_t)(src + in_pos);
+            strm.avail_in = chunk;
+            in_pos += chunk;
+        }
+        if (strm.avail_out == 0 && out_pos < dst_cap) {
+            uInt chunk = zlib_chunk(dst_cap - out_pos);
+            strm.next_out = (Bytef *)(dst + out_pos);
+            strm.avail_out = chunk;
+            out_pos += chunk;
+        }
+        zrc = inflate(&strm, Z_NO_FLUSH);
+        if (zrc == Z_STREAM_END) {
+            break;
+        }
+        if (zrc == Z_BUF_ERROR && strm.avail_in == 0 && in_pos < src_len) {
+            continue;
+        }
+        if (zrc == Z_BUF_ERROR && strm.avail_out == 0 && out_pos < dst_cap) {
+            continue;
+        }
+        if (zrc != Z_OK) {
+            inflateEnd(&strm);
+            return CLEFT_ERR_FORMAT;
+        }
+        if (strm.avail_out == 0 && out_pos == dst_cap) {
+            inflateEnd(&strm);
+            return CLEFT_ERR_FORMAT;
+        }
     }
+    size_t produced = out_pos - strm.avail_out;
+    size_t consumed = in_pos - strm.avail_in;
+    inflateEnd(&strm);
     if (out_len != NULL) {
         *out_len = produced;
     }
@@ -48,22 +80,29 @@ int cleft_zlib_inflate(
     size_t expected_len,
     size_t *consumed_out
 ) {
-    size_t cap = expected_len > 0 ? expected_len : (src_len * 4 + 256);
+    size_t cap = expected_len > 0 ? expected_len : 64;
+    if (cap == SIZE_MAX) {
+        return CLEFT_ERR_NOMEM;
+    }
     uint8_t *buf = malloc(cap + 1);
     if (buf == NULL) {
         return CLEFT_ERR_NOMEM;
     }
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
-    strm.next_in = (Bytef *)(uintptr_t)src;
-    strm.avail_in = (uInt)src_len;
     if (inflateInit(&strm) != Z_OK) {
         free(buf);
         return CLEFT_ERR_FORMAT;
     }
+    size_t in_pos = 0;
     size_t total = 0;
     for (;;) {
         if (total == cap) {
+            if (cap > (SIZE_MAX - 1) / 2) {
+                inflateEnd(&strm);
+                free(buf);
+                return CLEFT_ERR_NOMEM;
+            }
             size_t next_cap = cap * 2;
             uint8_t *nb = realloc(buf, next_cap + 1);
             if (nb == NULL) {
@@ -74,12 +113,22 @@ int cleft_zlib_inflate(
             buf = nb;
             cap = next_cap;
         }
+        if (strm.avail_in == 0 && in_pos < src_len) {
+            uInt chunk = zlib_chunk(src_len - in_pos);
+            strm.next_in = (Bytef *)(uintptr_t)(src + in_pos);
+            strm.avail_in = chunk;
+            in_pos += chunk;
+        }
+        uInt out_chunk = zlib_chunk(cap - total);
         strm.next_out = buf + total;
-        strm.avail_out = (uInt)(cap - total);
+        strm.avail_out = out_chunk;
         int zrc = inflate(&strm, Z_NO_FLUSH);
-        total = (size_t)strm.total_out;
+        total += (size_t)(out_chunk - strm.avail_out);
         if (zrc == Z_STREAM_END) {
             break;
+        }
+        if (zrc == Z_BUF_ERROR && strm.avail_in == 0 && in_pos < src_len) {
+            continue;
         }
         if (zrc != Z_OK) {
             inflateEnd(&strm);
@@ -87,7 +136,7 @@ int cleft_zlib_inflate(
             return CLEFT_ERR_FORMAT;
         }
     }
-    size_t consumed = (size_t)strm.total_in;
+    size_t consumed = in_pos - strm.avail_in;
     inflateEnd(&strm);
     buf[total] = 0;
     *out_buf = buf;
@@ -631,7 +680,10 @@ int cleft_zlib_inflate(
     size_t expected_len,
     size_t *consumed_out
 ) {
-    size_t cap = expected_len > 0 ? expected_len : (src_len * 4 + 256);
+    size_t cap = expected_len > 0 ? expected_len : 64;
+    if (cap == SIZE_MAX) {
+        return CLEFT_ERR_NOMEM;
+    }
     uint8_t *buf = malloc(cap + 1);
     if (buf == NULL) {
         return CLEFT_ERR_NOMEM;

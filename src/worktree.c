@@ -80,7 +80,7 @@ static int resolve_common_dir(const char *git_dir, char *common_out, size_t comm
     return cleft_path_realpath(joined, common_out, common_sz);
 }
 
-int cleft_repo_discover(const char *start_dir, cleft_repo *repo) {
+CLEFT_WT_COLD int cleft_repo_discover(const char *start_dir, cleft_repo *repo) {
     memset(repo, 0, sizeof(*repo));
     char cur[CLEFT_PATH_MAX];
     if (start_dir != NULL && start_dir[0] != '\0') {
@@ -187,7 +187,7 @@ static bool hook_exists_exec(const cleft_config *cfg, const char *common_dir, co
     return false;
 }
 
-static CLEFT_WT_COLD void run_post_checkout_hook(
+static CLEFT_WT_COLD int run_post_checkout_hook(
     const char *hook_path,
     const char *wt_git_dir,
     const char *dest_root,
@@ -203,6 +203,9 @@ static CLEFT_WT_COLD void run_post_checkout_hook(
     cleft_oid_to_hex(new_commit, new_hex);
 
     pid_t pid = fork();
+    if (pid < 0) {
+        return 127;
+    }
     if (pid == 0) {
         if (chdir(dest_root) != 0) {
             _exit(127);
@@ -218,11 +221,16 @@ static CLEFT_WT_COLD void run_post_checkout_hook(
         execv(hook_path, argv);
         _exit(127);
     }
-    if (pid > 0) {
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-        }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
 }
 
 typedef struct {
@@ -265,7 +273,7 @@ static void free_inc_cands(inc_candidate *cands, size_t count) {
     free(cands);
 }
 
-static int parse_include_rules(const uint8_t *raw, size_t len, inc_rule **rules_out, size_t *count_out) {
+static CLEFT_WT_COLD int parse_include_rules(const uint8_t *raw, size_t len, inc_rule **rules_out, size_t *count_out) {
     *rules_out = NULL;
     *count_out = 0;
     inc_rule *rules = NULL;
@@ -456,7 +464,7 @@ static int add_inc_candidate(inc_walk_ctx *ctx, const char *rel, mode_t mode, bo
     return CLEFT_OK;
 }
 
-static int walk_include_dir(
+static CLEFT_WT_COLD int walk_include_dir(
     inc_walk_ctx *ctx,
     int dir_fd,
     const char *rel_prefix,
@@ -471,6 +479,15 @@ static int walk_include_dir(
         struct stat git_st;
         if (fstatat(dir_fd, ".git", &git_st, AT_SYMLINK_NOFOLLOW) == 0) {
             return CLEFT_OK;
+        }
+        if (fstatat(dir_fd, "HEAD", &git_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(git_st.st_mode)) {
+            struct stat obj_st;
+            struct stat ref_st;
+            if (fstatat(dir_fd, "objects", &obj_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(obj_st.st_mode) &&
+                ((fstatat(dir_fd, "refs", &ref_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(ref_st.st_mode)) ||
+                 (fstatat(dir_fd, "reftable", &ref_st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(ref_st.st_mode)))) {
+                return CLEFT_OK;
+            }
         }
     }
     int dup_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
@@ -780,7 +797,7 @@ static bool admin_is_initializing(const char *admin_dir) {
     return init;
 }
 
-static size_t load_donors(
+static CLEFT_WT_COLD size_t load_donors(
     const cleft_repo *repo,
     const cleft_config *cfg,
     dev_t dest_dev,
@@ -836,7 +853,7 @@ static size_t load_donors(
     }
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && count < MAX_DONORS) {
-        if (ent->d_name[0] == '.') {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
         char admin[CLEFT_PATH_MAX];
@@ -1017,38 +1034,67 @@ static void extract_commit_subject(cleft_odb *odb, const cleft_oid *commit_oid, 
     free(data);
 }
 
-static int write_reflog_head(const char *admin_dir, cleft_hash_alg alg, const cleft_oid *commit_oid, const char *branch_desc) {
-    char logs_dir[CLEFT_PATH_MAX];
-    char log_file[CLEFT_PATH_MAX];
-    if (cleft_path_join(logs_dir, sizeof(logs_dir), admin_dir, "logs") != CLEFT_OK ||
-        cleft_path_join(log_file, sizeof(log_file), logs_dir, "HEAD") != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
-    }
-    if (cleft_mkdir_p(logs_dir, 0777) != CLEFT_OK) {
+static CLEFT_WT_COLD int append_reflog_entry(
+    const char *log_file,
+    cleft_hash_alg alg,
+    const cleft_oid *old_oid,
+    const cleft_oid *new_oid,
+    const char *msg,
+    bool atomic_new
+) {
+    char parent[CLEFT_PATH_MAX];
+    if (cleft_path_dirname(log_file, parent, sizeof(parent)) != CLEFT_OK ||
+        cleft_mkdir_p(parent, 0777) != CLEFT_OK) {
         return CLEFT_ERR_IO;
     }
     cleft_oid zero;
     memset(&zero, 0, sizeof(zero));
     zero.len = (uint8_t)cleft_oid_rawsz(alg);
-    char zhex[CLEFT_OID_MAX_HEXSZ + 1];
+    const cleft_oid *oldp = old_oid != NULL ? old_oid : &zero;
+    char ohex[CLEFT_OID_MAX_HEXSZ + 1];
     char nhex[CLEFT_OID_MAX_HEXSZ + 1];
-    cleft_oid_to_hex(&zero, zhex);
-    cleft_oid_to_hex(commit_oid, nhex);
-    char line[512];
+    cleft_oid_to_hex(oldp, ohex);
+    cleft_oid_to_hex(new_oid, nhex);
+    char line[768];
     int n = snprintf(
         line,
         sizeof(line),
-        "%s %s cleft <cleft@localhost> %ld +0000\tcheckout: moving from %s to %s\n",
-        zhex,
+        "%s %s cleft <cleft@localhost> %ld +0000\t%s\n",
+        ohex,
         nhex,
         (long)time(NULL),
-        nhex,
-        branch_desc
+        msg
     );
     if (n < 0 || (size_t)n >= sizeof(line)) {
         return CLEFT_ERR_FORMAT;
     }
-    return cleft_write_file_atomic(log_file, line, (size_t)n, 0666);
+    if (atomic_new) {
+        return cleft_write_file_atomic(log_file, line, (size_t)n, 0666);
+    }
+    int fd = open(log_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        return CLEFT_ERR_IO;
+    }
+    int rc = cleft_write_all(fd, line, (size_t)n);
+    if (close(fd) != 0 && rc == CLEFT_OK) {
+        rc = CLEFT_ERR_IO;
+    }
+    return rc;
+}
+
+static CLEFT_WT_COLD int write_reflog_head(const char *admin_dir, cleft_hash_alg alg, const cleft_oid *commit_oid, const char *branch_desc) {
+    char log_file[CLEFT_PATH_MAX];
+    if (cleft_path_join(log_file, sizeof(log_file), admin_dir, "logs/HEAD") != CLEFT_OK) {
+        return CLEFT_ERR_FORMAT;
+    }
+    char nhex[CLEFT_OID_MAX_HEXSZ + 1];
+    cleft_oid_to_hex(commit_oid, nhex);
+    char msg[512];
+    int n = snprintf(msg, sizeof(msg), "checkout: moving from %s to %s", nhex, branch_desc);
+    if (n < 0 || (size_t)n >= sizeof(msg)) {
+        return CLEFT_ERR_FORMAT;
+    }
+    return append_reflog_entry(log_file, alg, NULL, commit_oid, msg, true);
 }
 
 static CLEFT_WT_COLD int run_attr_checkout_hybrid(
@@ -1199,24 +1245,6 @@ static bool has_git_env_override(void) {
            env_nonempty("GIT_COMMON_DIR");
 }
 
-static bool head_file_matches_ref(const char *head_path, const char *full_ref) {
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (cleft_read_entire_file(head_path, &raw, &len) != CLEFT_OK) {
-        return false;
-    }
-    char line[CLEFT_PATH_MAX];
-    size_t cp = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
-    memcpy(line, raw, cp);
-    line[cp] = '\0';
-    free(raw);
-    trim_ws_end(line);
-    if (strncmp(line, "ref: ", 5) != 0) {
-        return false;
-    }
-    return strcmp(line + 5, full_ref) == 0;
-}
-
 static int check_branch_in_use(
     const cleft_repo *repo,
     const cleft_config *cfg,
@@ -1224,31 +1252,186 @@ static int check_branch_in_use(
     char *holder_out,
     size_t holder_sz
 ) {
-    if (!repo->is_bare && !cfg->is_bare) {
-        return cleft_refs_check_branch_checked_out(repo->common_dir, full_ref, holder_out, holder_sz);
+    return cleft_refs_check_branch_checked_out_ex(
+        repo->common_dir,
+        full_ref,
+        !repo->is_bare && !cfg->is_bare,
+        holder_out,
+        holder_sz
+    );
+}
+
+static CLEFT_WT_COLD bool ci_eq_n(const char *a, size_t alen, const char *b) {
+    size_t blen = strlen(b);
+    if (alen != blen) {
+        return false;
     }
-    char wt_dir[CLEFT_PATH_MAX];
-    if (cleft_path_join(wt_dir, sizeof(wt_dir), repo->common_dir, "worktrees") != CLEFT_OK) {
+    for (size_t i = 0; i < alen; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static CLEFT_WT_COLD void copy_worktree_config_filtered(const char *src_path, const char *dst_path) {
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    if (cleft_read_entire_file(src_path, &raw, &len) != CLEFT_OK) {
+        return;
+    }
+    cleft_buf out;
+    cleft_buf_init(&out);
+    bool in_core = false;
+    bool skip_cont = false;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && raw[i] != '\n') {
+            i++;
+        }
+        if (i < len) {
+            i++;
+        }
+        size_t l = i - start;
+        if (skip_cont) {
+            size_t t = l;
+            while (t > 0 && (raw[start + t - 1] == '\n' || raw[start + t - 1] == '\r')) {
+                t--;
+            }
+            skip_cont = t > 0 && raw[start + t - 1] == '\\';
+            continue;
+        }
+        size_t p = start;
+        while (p < start + l && (raw[p] == ' ' || raw[p] == '\t')) {
+            p++;
+        }
+        if (p < start + l && raw[p] == '[') {
+            p++;
+            size_t s0 = p;
+            while (p < start + l && raw[p] != ']' && raw[p] != ' ' && raw[p] != '\t' && raw[p] != '\n' && raw[p] != '"') {
+                p++;
+            }
+            size_t sl = p - s0;
+            while (p < start + l && (raw[p] == ' ' || raw[p] == '\t')) {
+                p++;
+            }
+            bool has_sub = (p < start + l && raw[p] == '"');
+            in_core = !has_sub && ci_eq_n((const char *)(raw + s0), sl, "core");
+        } else if (in_core && p < start + l && raw[p] != '#' && raw[p] != ';' && raw[p] != '\n' && raw[p] != '\r') {
+            size_t k0 = p;
+            while (p < start + l && raw[p] != '=' && raw[p] != ' ' && raw[p] != '\t' && raw[p] != '\n' && raw[p] != '\r' && raw[p] != '#' && raw[p] != ';') {
+                p++;
+            }
+            size_t kl = p - k0;
+            if (ci_eq_n((const char *)(raw + k0), kl, "worktree") || ci_eq_n((const char *)(raw + k0), kl, "bare")) {
+                size_t t = l;
+                while (t > 0 && (raw[start + t - 1] == '\n' || raw[start + t - 1] == '\r')) {
+                    t--;
+                }
+                skip_cont = t > 0 && raw[start + t - 1] == '\\';
+                continue;
+            }
+        }
+        (void)cleft_buf_append(&out, raw + start, l);
+    }
+    free(raw);
+    if (out.len > 0) {
+        (void)cleft_write_file_atomic(dst_path, out.data, out.len, 0666);
+    }
+    cleft_buf_free(&out);
+}
+
+static CLEFT_WT_COLD void canonicalize_path_best(const char *path, char *out, size_t out_sz) {
+    char cur[CLEFT_PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s", path);
+    size_t clen = strlen(cur);
+    while (clen > 1 && cur[clen - 1] == '/') {
+        cur[--clen] = '\0';
+    }
+    char resolved[CLEFT_PATH_MAX];
+    if (cleft_path_realpath(cur, resolved, sizeof(resolved)) == CLEFT_OK) {
+        snprintf(out, out_sz, "%s", resolved);
+        return;
+    }
+    char prefix[CLEFT_PATH_MAX];
+    snprintf(prefix, sizeof(prefix), "%s", cur);
+    for (;;) {
+        char parent[CLEFT_PATH_MAX];
+        if (cleft_path_dirname(prefix, parent, sizeof(parent)) != CLEFT_OK || strcmp(parent, prefix) == 0) {
+            snprintf(out, out_sz, "%s", cur);
+            return;
+        }
+        if (cleft_path_realpath(parent, resolved, sizeof(resolved)) == CLEFT_OK) {
+            const char *rest = cur + strlen(parent);
+            while (*rest == '/') {
+                rest++;
+            }
+            if (*rest == '\0') {
+                snprintf(out, out_sz, "%s", resolved);
+            } else if (cleft_path_join(out, out_sz, resolved, rest) != CLEFT_OK) {
+                snprintf(out, out_sz, "%s", cur);
+            }
+            return;
+        }
+        snprintf(prefix, sizeof(prefix), "%s", parent);
+    }
+}
+
+static CLEFT_WT_COLD int check_existing_registered_worktree(
+    const char *common_dir,
+    const char *canon_dest,
+    bool *is_locked_out
+) {
+    *is_locked_out = false;
+    char wts_dir[CLEFT_PATH_MAX];
+    if (cleft_path_join(wts_dir, sizeof(wts_dir), common_dir, "worktrees") != CLEFT_OK) {
         return CLEFT_OK;
     }
-    DIR *d = opendir(wt_dir);
+    DIR *d = opendir(wts_dir);
     if (d == NULL) {
         return CLEFT_OK;
     }
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        char sub[CLEFT_PATH_MAX];
-        char head_p[CLEFT_PATH_MAX];
-        if (cleft_path_join(sub, sizeof(sub), wt_dir, ent->d_name) != CLEFT_OK ||
-            cleft_path_join(head_p, sizeof(head_p), sub, "HEAD") != CLEFT_OK) {
+        char admin[CLEFT_PATH_MAX];
+        char gd_file[CLEFT_PATH_MAX];
+        if (cleft_path_join(admin, sizeof(admin), wts_dir, ent->d_name) != CLEFT_OK ||
+            cleft_path_join(gd_file, sizeof(gd_file), admin, "gitdir") != CLEFT_OK) {
             continue;
         }
-        if (head_file_matches_ref(head_p, full_ref)) {
-            if (holder_out != NULL && holder_sz > 0) {
-                snprintf(holder_out, holder_sz, "%s", ent->d_name);
+        uint8_t *raw = NULL;
+        size_t len = 0;
+        if (cleft_read_entire_file(gd_file, &raw, &len) != CLEFT_OK) {
+            continue;
+        }
+        char gd[CLEFT_PATH_MAX];
+        size_t cp = len < sizeof(gd) - 1 ? len : sizeof(gd) - 1;
+        memcpy(gd, raw, cp);
+        gd[cp] = '\0';
+        free(raw);
+        trim_ws_end(gd);
+        char full_gd[CLEFT_PATH_MAX];
+        if (gd[0] == '/') {
+            snprintf(full_gd, sizeof(full_gd), "%s", gd);
+        } else if (cleft_path_join(full_gd, sizeof(full_gd), admin, gd) != CLEFT_OK) {
+            continue;
+        }
+        char wt_root[CLEFT_PATH_MAX];
+        if (cleft_path_dirname(full_gd, wt_root, sizeof(wt_root)) != CLEFT_OK) {
+            continue;
+        }
+        char canon_wt[CLEFT_PATH_MAX];
+        canonicalize_path_best(wt_root, canon_wt, sizeof(canon_wt));
+        if (strcmp(canon_wt, canon_dest) == 0) {
+            char lock_p[CLEFT_PATH_MAX];
+            struct stat lst;
+            if (cleft_path_join(lock_p, sizeof(lock_p), admin, "locked") == CLEFT_OK &&
+                lstat(lock_p, &lst) == 0) {
+                *is_locked_out = true;
             }
             closedir(d);
             return CLEFT_ERR_EXISTS;
@@ -1256,6 +1439,48 @@ static int check_branch_in_use(
     }
     closedir(d);
     return CLEFT_OK;
+}
+
+static CLEFT_WT_COLD int acquire_wt_lock(const char *common_dir, char *lock_path, size_t lock_sz) {
+    if (cleft_path_join(lock_path, lock_sz, common_dir, "cleft-worktree.lock") != CLEFT_OK) {
+        return CLEFT_ERR_FORMAT;
+    }
+    for (int attempt = 0; attempt < 2500; attempt++) {
+        int fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (fd >= 0) {
+            char pbuf[32];
+            int n = snprintf(pbuf, sizeof(pbuf), "%ld\n", (long)getpid());
+            if (n > 0) {
+                (void)cleft_write_all(fd, pbuf, (size_t)n);
+            }
+            close(fd);
+            return CLEFT_OK;
+        }
+        if (errno != EEXIST) {
+            return CLEFT_ERR_IO;
+        }
+        if ((attempt & 31) == 31) {
+            uint8_t *raw = NULL;
+            size_t len = 0;
+            if (cleft_read_entire_file(lock_path, &raw, &len) == CLEFT_OK) {
+                char pbuf[32];
+                size_t cp = len < sizeof(pbuf) - 1 ? len : sizeof(pbuf) - 1;
+                memcpy(pbuf, raw, cp);
+                pbuf[cp] = '\0';
+                free(raw);
+                long holder_pid = strtol(pbuf, NULL, 10);
+                if (holder_pid > 0 && kill((pid_t)holder_pid, 0) < 0 && errno == ESRCH) {
+                    (void)unlink(lock_path);
+                    continue;
+                }
+            }
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 2000000L;
+        nanosleep(&ts, NULL);
+    }
+    return CLEFT_ERR_IO;
 }
 
 static int find_existing_ancestor_dir(const char *path, char *out, size_t out_sz, struct stat *st_out) {
@@ -1364,14 +1589,39 @@ static CLEFT_WT_COLD int delegate_git_worktree_add(const cleft_add_opts *opts, c
     if (cleft_path_realpath(opts->dest_path, dest_abs, sizeof(dest_abs)) != CLEFT_OK) {
         snprintf(dest_abs, sizeof(dest_abs), "%s", opts->dest_path);
     }
-    cleft_oid dummy;
-    memset(&dummy, 0, sizeof(dummy));
-    dummy.len = CLEFT_OID_SHA1_RAWSZ;
-    emit_json_result(dest_abs, &dummy, "", opts->detach, &st, "git");
+    cleft_oid head_oid;
+    memset(&head_oid, 0, sizeof(head_oid));
+    head_oid.len = CLEFT_OID_SHA1_RAWSZ;
+    char branch_name[CLEFT_PATH_MAX] = {0};
+    bool is_detached = opts->detach;
+    cleft_buf rev_out;
+    cleft_buf_init(&rev_out);
+    const char *rev_argv[] = {"rev-parse", "--verify", "-q", "HEAD", NULL};
+    if (cleft_run_git(dest_abs, rev_argv, &rev_out, NULL, NULL, 0) == 0 && rev_out.len > 0) {
+        trim_ws_end(rev_out.data);
+        size_t hlen = strlen(rev_out.data);
+        cleft_hash_alg alg = hlen == CLEFT_OID_MAX_HEXSZ ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
+        if (cleft_oid_from_hex(rev_out.data, hlen, alg, &head_oid) != CLEFT_OK) {
+            head_oid.len = (uint8_t)cleft_oid_rawsz(alg);
+        }
+    }
+    cleft_buf_free(&rev_out);
+    cleft_buf sym_out;
+    cleft_buf_init(&sym_out);
+    const char *sym_argv[] = {"symbolic-ref", "--short", "-q", "HEAD", NULL};
+    if (cleft_run_git(dest_abs, sym_argv, &sym_out, NULL, NULL, 0) == 0 && sym_out.len > 0) {
+        trim_ws_end(sym_out.data);
+        snprintf(branch_name, sizeof(branch_name), "%s", sym_out.data);
+        is_detached = false;
+    } else {
+        is_detached = true;
+    }
+    cleft_buf_free(&sym_out);
+    emit_json_result(dest_abs, &head_oid, branch_name, is_detached, &st, "git");
     return 0;
 }
 
-int cleft_cmd_add(const cleft_add_opts *opts) {
+CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
     double t_start = cleft_now_ms();
     cleft_bump_nofile();
 
@@ -1395,12 +1645,16 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
     const char *repo_cwd = repo.is_bare ? repo.git_dir : repo.top_level;
 
     cleft_config cfg;
-    (void)cleft_config_load(repo.git_dir, repo.common_dir, repo_cwd, &cfg);
+    cleft_config_extra cfg_extra;
+    (void)cleft_config_load_ex(repo.git_dir, repo.common_dir, repo_cwd, NULL, &cfg, &cfg_extra);
     if (cfg.has_promisor) {
         return delegate_git_worktree_add(opts, "promisor_repo", t_start);
     }
     if (cfg.has_config_hooks) {
         return delegate_git_worktree_add(opts, "config_hooks", t_start);
+    }
+    if (cfg.has_reftable) {
+        return delegate_git_worktree_add(opts, "reftable_repo", t_start);
     }
 
     char dest_abs[CLEFT_PATH_MAX];
@@ -1412,6 +1666,21 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
     struct stat dst_st;
     if (lstat(dest_abs, &dst_st) == 0) {
         return delegate_git_worktree_add(opts, "existing_destination", t_start);
+    }
+
+    char canon_check[CLEFT_PATH_MAX];
+    canonicalize_path_best(dest_abs, canon_check, sizeof(canon_check));
+    bool reg_locked = false;
+    if (check_existing_registered_worktree(repo.common_dir, canon_check, &reg_locked) != CLEFT_OK) {
+        if (reg_locked && opts->force < 2) {
+            fprintf(stderr, "fatal: '%s' is a missing but locked worktree;\nuse 'add -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear\n", opts->dest_path);
+            return 128;
+        }
+        if (!reg_locked && opts->force < 1) {
+            fprintf(stderr, "fatal: '%s' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear\n", opts->dest_path);
+            return 128;
+        }
+        return delegate_git_worktree_add(opts, "missing_registered_worktree", t_start);
     }
 
     char dest_parent[CLEFT_PATH_MAX];
@@ -1449,7 +1718,7 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
     }
 
     bool relative = opts->relative_paths_explicit ? opts->relative_paths_value : cfg.relative_worktrees;
-    bool delegate_reg = relative || cfg.has_reftable ||
+    bool delegate_reg = relative ||
                         hook_exists_exec(&cfg, repo.common_dir, repo_cwd, "reference-transaction", NULL, 0) ||
                         hook_exists_exec(&cfg, repo.common_dir, repo_cwd, "post-index-change", NULL, 0);
 
@@ -1478,7 +1747,45 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
         have_head = true;
     }
 
+    bool detach = opts->detach;
+    bool create_new_branch = false;
+    bool overwrite_branch = false;
+    char target_full_ref[CLEFT_PATH_MAX] = {0};
+    char target_short_branch[CLEFT_PATH_MAX] = {0};
+    char spec_buf[CLEFT_PATH_MAX] = {0};
     const char *spec = opts->commit_ish != NULL ? opts->commit_ish : "HEAD";
+
+    if (opts->new_branch != NULL) {
+        detach = false;
+        create_new_branch = true;
+        overwrite_branch = opts->force_branch;
+        snprintf(target_short_branch, sizeof(target_short_branch), "%s", opts->new_branch);
+        snprintf(target_full_ref, sizeof(target_full_ref), "refs/heads/%s", opts->new_branch);
+    } else if (!detach && opts->commit_ish == NULL) {
+        const char *bname = path_basename_ptr(dest_abs);
+        snprintf(target_short_branch, sizeof(target_short_branch), "%s", bname);
+        snprintf(target_full_ref, sizeof(target_full_ref), "refs/heads/%s", bname);
+        if (cleft_refs_branch_exists(repo.common_dir, target_full_ref)) {
+            create_new_branch = false;
+            spec = target_full_ref;
+        } else {
+            create_new_branch = true;
+            spec = "HEAD";
+        }
+    } else if (!detach && opts->commit_ish != NULL &&
+               strncmp(opts->commit_ish, "refs/", 5) != 0 &&
+               cleft_refs_branch_exists(repo.common_dir, opts->commit_ish)) {
+        snprintf(spec_buf, sizeof(spec_buf), "refs/heads/%s", opts->commit_ish);
+        spec = spec_buf;
+    }
+
+    if (create_new_branch && !cleft_refs_is_valid_branch_name(target_short_branch)) {
+        free_donors(donors, donor_count);
+        cleft_odb_close(&odb);
+        fprintf(stderr, "fatal: '%s' is not a valid branch name\n", target_short_branch);
+        return 128;
+    }
+
     cleft_oid target_commit;
     cleft_oid target_tree;
     char resolved_branch_ref[CLEFT_PATH_MAX] = {0};
@@ -1498,47 +1805,49 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
         return 128;
     }
 
-    bool detach = opts->detach;
-    bool create_new_branch = false;
-    bool overwrite_branch = false;
-    char target_full_ref[CLEFT_PATH_MAX] = {0};
-    char target_short_branch[CLEFT_PATH_MAX] = {0};
-
-    if (opts->new_branch != NULL) {
-        detach = false;
-        create_new_branch = true;
-        overwrite_branch = opts->force_branch;
-        snprintf(target_short_branch, sizeof(target_short_branch), "%s", opts->new_branch);
-        snprintf(target_full_ref, sizeof(target_full_ref), "refs/heads/%s", opts->new_branch);
-    } else if (!detach) {
-        if (opts->commit_ish == NULL) {
-            create_new_branch = true;
-            const char *bname = path_basename_ptr(dest_abs);
-            snprintf(target_short_branch, sizeof(target_short_branch), "%s", bname);
-            snprintf(target_full_ref, sizeof(target_full_ref), "refs/heads/%s", bname);
-        } else if (resolved_branch_ref[0] != '\0') {
+    if (opts->new_branch == NULL && !detach && opts->commit_ish != NULL) {
+        if (strncmp(resolved_branch_ref, "refs/heads/", 11) == 0) {
             snprintf(target_full_ref, sizeof(target_full_ref), "%s", resolved_branch_ref);
-            if (strncmp(resolved_branch_ref, "refs/heads/", 11) == 0) {
-                snprintf(target_short_branch, sizeof(target_short_branch), "%s", resolved_branch_ref + 11);
-            }
+            snprintf(target_short_branch, sizeof(target_short_branch), "%s", resolved_branch_ref + 11);
         } else {
             detach = true;
         }
     }
 
-    if (!detach && target_full_ref[0] != '\0') {
-        if (create_new_branch && !overwrite_branch && cleft_refs_branch_exists(repo.common_dir, target_full_ref)) {
+    if (!detach && target_short_branch[0] != '\0' && cfg_extra.has_onbranch_include) {
+        (void)cleft_config_load_ex(repo.git_dir, repo.common_dir, repo_cwd, target_short_branch, &cfg, &cfg_extra);
+        if (cfg.has_promisor || cfg.has_config_hooks || cfg.has_reftable) {
             free_donors(donors, donor_count);
             cleft_odb_close(&odb);
-            fprintf(stderr, "fatal: a branch named '%s' already exists\n", target_short_branch);
-            return 128;
+            return delegate_git_worktree_add(opts, "branch_config_delegated", t_start);
         }
-        if (opts->force == 0) {
+    }
+
+    if (!detach && target_full_ref[0] != '\0') {
+        if (create_new_branch) {
+            if (cleft_refs_has_df_conflict(repo.common_dir, target_full_ref)) {
+                free_donors(donors, donor_count);
+                cleft_odb_close(&odb);
+                fprintf(stderr, "fatal: cannot lock ref '%s': ref conflict\n", target_full_ref);
+                return 128;
+            }
+            if (!overwrite_branch && cleft_refs_branch_exists(repo.common_dir, target_full_ref)) {
+                free_donors(donors, donor_count);
+                cleft_odb_close(&odb);
+                fprintf(stderr, "fatal: a branch named '%s' already exists\n", target_short_branch);
+                return 128;
+            }
+        }
+        if (overwrite_branch || opts->force == 0) {
             char holder[CLEFT_PATH_MAX];
             if (check_branch_in_use(&repo, &cfg, target_full_ref, holder, sizeof(holder)) != CLEFT_OK) {
                 free_donors(donors, donor_count);
                 cleft_odb_close(&odb);
-                fprintf(stderr, "fatal: '%s' is already used by worktree at '%s'\n", target_short_branch, holder);
+                if (overwrite_branch) {
+                    fprintf(stderr, "fatal: cannot force update the branch '%s' used by worktree at '%s'\n", target_short_branch, holder);
+                } else {
+                    fprintf(stderr, "fatal: '%s' is already used by worktree at '%s'\n", target_short_branch, holder);
+                }
                 return 128;
             }
         }
@@ -1598,9 +1907,12 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
     sigaction(SIGHUP, &sa, &old_hup);
 
     char admin_dir[CLEFT_PATH_MAX] = {0};
+    char wt_lock_path[CLEFT_PATH_MAX] = {0};
+    bool wt_lock_held = false;
     bool branch_created = false;
     bool dest_created = false;
     bool admin_created = false;
+    int fail_exit_code = 0;
 
     if (delegate_reg) {
         const char *reg_argv[20];
@@ -1638,16 +1950,57 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
         int grc = cleft_run_git(repo_cwd, reg_argv, NULL, NULL, NULL, 0);
         if (grc != 0) {
             rc = CLEFT_ERR_GENERIC;
+            fail_exit_code = grc;
             goto cleanup_fail;
         }
         dest_created = true;
+        if (create_new_branch && !overwrite_branch) {
+            branch_created = true;
+        }
         cleft_repo new_repo;
         if (cleft_repo_discover(dest_abs, &new_repo) != CLEFT_OK) {
             rc = CLEFT_ERR_IO;
             goto cleanup_fail;
         }
         snprintf(admin_dir, sizeof(admin_dir), "%s", new_repo.git_dir);
+        admin_created = true;
     } else {
+        if (acquire_wt_lock(repo.common_dir, wt_lock_path, sizeof(wt_lock_path)) != CLEFT_OK) {
+            rc = CLEFT_ERR_IO;
+            goto cleanup_fail;
+        }
+        wt_lock_held = true;
+
+        bool locked_now = false;
+        if (check_existing_registered_worktree(repo.common_dir, dest_abs, &locked_now) != CLEFT_OK) {
+            fprintf(stderr, "fatal: '%s' is already registered as a worktree\n", opts->dest_path);
+            fail_exit_code = 128;
+            rc = CLEFT_ERR_EXISTS;
+            goto cleanup_fail;
+        }
+
+        if (!detach && target_full_ref[0] != '\0') {
+            if (create_new_branch && !overwrite_branch && cleft_refs_branch_exists(repo.common_dir, target_full_ref)) {
+                fprintf(stderr, "fatal: a branch named '%s' already exists\n", target_short_branch);
+                fail_exit_code = 128;
+                rc = CLEFT_ERR_EXISTS;
+                goto cleanup_fail;
+            }
+            if (overwrite_branch || opts->force == 0) {
+                char holder[CLEFT_PATH_MAX];
+                if (check_branch_in_use(&repo, &cfg, target_full_ref, holder, sizeof(holder)) != CLEFT_OK) {
+                    if (overwrite_branch) {
+                        fprintf(stderr, "fatal: cannot force update the branch '%s' used by worktree at '%s'\n", target_short_branch, holder);
+                    } else {
+                        fprintf(stderr, "fatal: '%s' is already used by worktree at '%s'\n", target_short_branch, holder);
+                    }
+                    fail_exit_code = 128;
+                    rc = CLEFT_ERR_EXISTS;
+                    goto cleanup_fail;
+                }
+            }
+        }
+
         const char *bname = path_basename_ptr(dest_abs);
         if (create_unique_admin_dir(repo.common_dir, bname, admin_dir, sizeof(admin_dir)) != CLEFT_OK) {
             rc = CLEFT_ERR_IO;
@@ -1698,11 +2051,33 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
         }
 
         if (create_new_branch) {
+            cleft_oid old_branch_oid;
+            bool had_old_branch = overwrite_branch &&
+                cleft_refs_resolve_ref(repo.git_dir, repo.common_dir, cfg.hash_alg, target_full_ref, &old_branch_oid) == CLEFT_OK;
             if (cleft_refs_write_branch(repo.common_dir, target_full_ref, &target_commit, overwrite_branch) != CLEFT_OK) {
+                fprintf(stderr, "fatal: a branch named '%s' already exists\n", target_short_branch);
+                fail_exit_code = 128;
                 rc = CLEFT_ERR_EXISTS;
                 goto cleanup_fail;
             }
-            branch_created = !overwrite_branch;
+            branch_created = !had_old_branch;
+            char branch_log[CLEFT_PATH_MAX];
+            if (cleft_path_join(branch_log, sizeof(branch_log), repo.common_dir, "logs") == CLEFT_OK) {
+                char full_log[CLEFT_PATH_MAX];
+                if (cleft_path_join(full_log, sizeof(full_log), branch_log, target_full_ref) == CLEFT_OK) {
+                    struct stat log_st;
+                    bool log_exists = stat(full_log, &log_st) == 0;
+                    bool want_log = cfg_extra.log_all_ref_updates_explicit
+                        ? cfg_extra.log_all_ref_updates
+                        : ((!repo.is_bare && !cfg.is_bare) || log_exists);
+                    if (want_log) {
+                        char rmsg[512];
+                        const char *from_desc = opts->commit_ish != NULL ? opts->commit_ish : "HEAD";
+                        snprintf(rmsg, sizeof(rmsg), had_old_branch ? "branch: Reset to %s" : "branch: Created from %s", from_desc);
+                        (void)append_reflog_entry(full_log, cfg.hash_alg, had_old_branch ? &old_branch_oid : NULL, &target_commit, rmsg, false);
+                    }
+                }
+            }
         }
 
         char head_content[CLEFT_PATH_MAX + 16];
@@ -1717,19 +2092,30 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
             rc = CLEFT_ERR_IO;
             goto cleanup_fail;
         }
+
+        (void)unlink(wt_lock_path);
+        wt_lock_held = false;
+
+        if (create_new_branch && opts->commit_ish != NULL && !(opts->track_explicit && !opts->track_value)) {
+            bool is_remote = strncmp(resolved_branch_ref, "refs/remotes/", 13) == 0;
+            bool is_local = strncmp(resolved_branch_ref, "refs/heads/", 11) == 0;
+            if ((is_remote && !cfg_extra.auto_setup_merge_disabled) ||
+                (is_local && cfg_extra.auto_setup_merge_always)) {
+                char up_arg[CLEFT_PATH_MAX + 24];
+                snprintf(up_arg, sizeof(up_arg), "--set-upstream-to=%s", resolved_branch_ref);
+                const char *up_argv[] = {"branch", "-q", up_arg, target_short_branch, NULL};
+                (void)cleft_run_git(repo_cwd, up_argv, NULL, NULL, NULL, 0);
+            }
+        }
+
         (void)write_reflog_head(admin_dir, cfg.hash_alg, &target_commit, detach ? "HEAD" : target_short_branch);
 
         if (cfg.worktree_config) {
             char src_wt_cfg[CLEFT_PATH_MAX];
             char dst_wt_cfg[CLEFT_PATH_MAX];
-            uint8_t *cfg_raw = NULL;
-            size_t cfg_len = 0;
             if (cleft_path_join(src_wt_cfg, sizeof(src_wt_cfg), repo.git_dir, "config.worktree") == CLEFT_OK &&
-                cleft_read_entire_file(src_wt_cfg, &cfg_raw, &cfg_len) == CLEFT_OK) {
-                if (cleft_path_join(dst_wt_cfg, sizeof(dst_wt_cfg), admin_dir, "config.worktree") == CLEFT_OK) {
-                    (void)cleft_write_file_atomic(dst_wt_cfg, cfg_raw, cfg_len, 0666);
-                }
-                free(cfg_raw);
+                cleft_path_join(dst_wt_cfg, sizeof(dst_wt_cfg), admin_dir, "config.worktree") == CLEFT_OK) {
+                copy_worktree_config_filtered(src_wt_cfg, dst_wt_cfg);
             }
         }
         if (cfg.sparse_checkout) {
@@ -1807,11 +2193,18 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
         if (cleft_path_join(lock_file, sizeof(lock_file), admin_dir, "locked") == CLEFT_OK) {
             if (opts->lock) {
                 const char *reason = opts->lock_reason != NULL ? opts->lock_reason : "";
-                char lbuf[1024];
-                int n = reason[0] != '\0'
-                    ? snprintf(lbuf, sizeof(lbuf), "%s\n", reason)
-                    : 0;
-                (void)cleft_write_file_atomic(lock_file, lbuf, (size_t)n, 0666);
+                size_t rlen = strlen(reason);
+                if (rlen == 0) {
+                    (void)cleft_write_file_atomic(lock_file, "", 0, 0666);
+                } else {
+                    char *lbuf = malloc(rlen + 2);
+                    if (lbuf != NULL) {
+                        memcpy(lbuf, reason, rlen);
+                        lbuf[rlen] = '\n';
+                        (void)cleft_write_file_atomic(lock_file, lbuf, rlen + 1, 0666);
+                        free(lbuf);
+                    }
+                }
             } else {
                 (void)unlink(lock_file);
             }
@@ -1823,9 +2216,10 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
         (void)apply_include_file(repo.top_level, repo.git_dir, dest_abs, admin_dir, cfg.hash_alg, &stats.included_entries);
     }
 
+    int hook_rc = 0;
     char post_checkout_hook[CLEFT_PATH_MAX];
     if (hook_exists_exec(&cfg, repo.common_dir, repo_cwd, "post-checkout", post_checkout_hook, sizeof(post_checkout_hook))) {
-        run_post_checkout_hook(post_checkout_hook, admin_dir, dest_abs, cfg.hash_alg, &target_commit);
+        hook_rc = run_post_checkout_hook(post_checkout_hook, admin_dir, dest_abs, cfg.hash_alg, &target_commit);
     }
 
     sigaction(SIGINT, &old_int, NULL);
@@ -1857,9 +2251,13 @@ int cleft_cmd_add(const cleft_add_opts *opts) {
     cleft_plan_free(&plan);
     free_donors(donors, donor_count);
     cleft_odb_close(&odb);
-    return 0;
+    return hook_rc;
 
 cleanup_fail:
+    if (wt_lock_held) {
+        (void)unlink(wt_lock_path);
+        wt_lock_held = false;
+    }
     if (dest_created) {
         (void)cleft_rm_rf(dest_abs);
     }
@@ -1868,6 +2266,13 @@ cleanup_fail:
     }
     if (branch_created && target_full_ref[0] != '\0') {
         (void)cleft_refs_delete_branch(repo.common_dir, target_full_ref);
+        char blog[CLEFT_PATH_MAX];
+        if (cleft_path_join(blog, sizeof(blog), repo.common_dir, "logs") == CLEFT_OK) {
+            char full_blog[CLEFT_PATH_MAX];
+            if (cleft_path_join(full_blog, sizeof(full_blog), blog, target_full_ref) == CLEFT_OK) {
+                (void)unlink(full_blog);
+            }
+        }
     }
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
@@ -1881,6 +2286,13 @@ cleanup_fail:
     if (sig_caught != 0) {
         raise(sig_caught);
         return 128 + sig_caught;
+    }
+    if (fail_exit_code != 0) {
+        return fail_exit_code;
+    }
+    if (rc == CLEFT_ERR_NOTFOUND || rc == CLEFT_ERR_FORMAT) {
+        fprintf(stderr, "fatal: failed to materialize worktree\n");
+        return 128;
     }
     return delegate_git_worktree_add(opts, "materialize_fallback", t_start);
 }

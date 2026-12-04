@@ -45,6 +45,7 @@ typedef struct {
 
 int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx);
 void cleft_index_free(cleft_index *idx);
+bool cleft_oid_is_empty_blob(const cleft_oid *oid);
 bool cleft_index_entry_is_certifiable(const cleft_index_entry *e, const struct timespec *index_mtime);
 bool cleft_index_entry_matches_stat(const cleft_index_entry *e, const struct stat *st, bool trust_ctime, bool file_mode);
 void cleft_index_entry_set_stat(cleft_index_entry *e, const struct stat *st);

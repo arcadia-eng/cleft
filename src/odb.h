@@ -23,6 +23,7 @@ typedef struct {
     uint8_t *pack_map;
     size_t pack_len;
     uint32_t obj_count;
+    uint8_t idx_version;
 } cleft_pack;
 
 typedef struct {
@@ -53,8 +54,9 @@ typedef struct {
 typedef struct {
     bool has_promisor_pack;
     char objects_dir[CLEFT_PATH_MAX];
-    char alt_dirs[8][CLEFT_PATH_MAX];
+    char **alt_dirs;
     size_t alt_count;
+    size_t alt_cap;
     cleft_hash_alg hash_alg;
     cleft_pack *packs;
     size_t pack_count;

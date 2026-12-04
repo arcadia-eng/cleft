@@ -65,5 +65,6 @@ int cleft_plan_build(
 
 void cleft_plan_free(cleft_plan *plan);
 int cleft_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t blen);
+bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, const char *path);
 
 #endif
