@@ -21,6 +21,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__clang__)
+#define CLEFT_UTIL_COLD __attribute__((cold, minsize))
+#else
+#define CLEFT_UTIL_COLD __attribute__((cold))
+#endif
+
 void cleft_buf_init(cleft_buf *b) {
     b->data = NULL;
     b->len = 0;
@@ -453,7 +459,7 @@ static size_t split_path_segs(char *buf, char **segs, size_t max_segs) {
     return n;
 }
 
-int cleft_path_relpath(const char *from_dir, const char *to_path, char *out, size_t out_sz) {
+CLEFT_UTIL_COLD int cleft_path_relpath(const char *from_dir, const char *to_path, char *out, size_t out_sz) {
     char a_copy[CLEFT_PATH_MAX];
     char b_copy[CLEFT_PATH_MAX];
     if (cleft_path_make_abs(from_dir, a_copy, sizeof(a_copy)) != CLEFT_OK ||
@@ -520,7 +526,7 @@ int cleft_mkdir_p(const char *path, mode_t mode) {
     return CLEFT_OK;
 }
 
-static int rm_rf_at(int parent_fd, const char *name) {
+static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
     struct stat st;
     if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         return errno == ENOENT ? CLEFT_OK : CLEFT_ERR_IO;
@@ -531,33 +537,36 @@ static int rm_rf_at(int parent_fd, const char *name) {
         }
         return CLEFT_OK;
     }
+    if ((st.st_mode & 0700u) != 0700u) {
+        if (fchmodat(parent_fd, name, (mode_t)((st.st_mode & 0777u) | 0700u), 0) != 0) {
+            return CLEFT_ERR_IO;
+        }
+    }
     int dirfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
-        if (fchmodat(parent_fd, name, 0700, 0) != 0) {
-            return CLEFT_ERR_IO;
-        }
-        dirfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dirfd < 0) {
-            return CLEFT_ERR_IO;
-        }
+        return CLEFT_ERR_IO;
     }
     DIR *d = fdopendir(dirfd);
     if (d == NULL) {
         close(dirfd);
         return CLEFT_ERR_IO;
     }
+    int child_rc = CLEFT_OK;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        (void)rm_rf_at(dirfd, ent->d_name);
+        int r = rm_rf_at(dirfd, ent->d_name);
+        if (r != CLEFT_OK && child_rc == CLEFT_OK) {
+            child_rc = r;
+        }
     }
     closedir(d);
     if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
         return CLEFT_ERR_IO;
     }
-    return CLEFT_OK;
+    return child_rc;
 }
 
 int cleft_rm_rf(const char *path) {
@@ -658,7 +667,7 @@ int cleft_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len
     return CLEFT_OK;
 }
 
-int cleft_run_git(const char *cwd, const char *const *argv, cleft_buf *stdout_buf, cleft_buf *stderr_buf, const void *stdin_data, size_t stdin_len) {
+CLEFT_UTIL_COLD int cleft_run_git(const char *cwd, const char *const *argv, cleft_buf *stdout_buf, cleft_buf *stderr_buf, const void *stdin_data, size_t stdin_len) {
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
@@ -866,7 +875,7 @@ void cleft_exec_git_worktree(int argc, char **argv) {
     _exit(127);
 }
 
-void cleft_json_append_escaped(cleft_buf *out, const char *s) {
+CLEFT_UTIL_COLD void cleft_json_append_escaped(cleft_buf *out, const char *s) {
     (void)cleft_buf_append_ch(out, '"');
     for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
         switch (*p) {
@@ -980,7 +989,7 @@ static bool normalize_abs_lexical(const char *input, char *out, size_t out_sz) {
     return true;
 }
 
-bool cleft_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target) {
+CLEFT_UTIL_COLD bool cleft_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target) {
     if (root_real == NULL || root_real[0] != '/' || rel_path == NULL || link_target == NULL || link_target[0] == '\0') {
         return false;
     }
@@ -1074,7 +1083,7 @@ static bool glob_char_class(const char *p, size_t plen, size_t *pos_io, char ch)
     return neg ? !matched : matched;
 }
 
-static bool glob_seg_match(const char *p, size_t plen, const char *s, size_t slen) {
+static CLEFT_UTIL_COLD bool glob_seg_match(const char *p, size_t plen, const char *s, size_t slen) {
     size_t pi = 0;
     size_t si = 0;
     size_t star_pi = SIZE_MAX;
@@ -1159,7 +1168,7 @@ static bool is_doublestar_slice(const str_slice *sl) {
     return sl->len == 2 && sl->ptr[0] == '*' && sl->ptr[1] == '*';
 }
 
-bool cleft_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only) {
+CLEFT_UTIL_COLD bool cleft_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only) {
     if (dir_only && !is_dir) {
         return false;
     }

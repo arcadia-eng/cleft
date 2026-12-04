@@ -1260,7 +1260,7 @@ static __attribute__((noinline)) void harvest_cloned_entry(
         return;
     }
     if (is_reg) {
-        int fd = openat(fd_base, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = openat(fd_base, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd >= 0) {
             struct stat st;
             cleft_oid got;
@@ -1383,7 +1383,7 @@ static void mark_subtree_cloned(apfs_dir *d) {
     }
 }
 
-static CLEFT_COLD_FN int unlink_hybrid_extras(const char *dest_root, int dst_root_fd, int parent_fd, int depth, int max_depth, apfs_dir *d) {
+static CLEFT_COLD_FN int unlink_hybrid_extras(const char *dest_root, int dst_root_fd, int parent_fd, int depth, int max_depth, apfs_dir *d, mode_t target_dir_mode) {
     if (!d->subtree_has_unlinks || !d->cloned_as_subtree) {
         return CLEFT_OK;
     }
@@ -1391,26 +1391,53 @@ static CLEFT_COLD_FN int unlink_hybrid_extras(const char *dest_root, int dst_roo
     if (dirfd < 0) {
         return CLEFT_ERR_IO;
     }
+    int rc = CLEFT_OK;
+    bool chmodded = false;
     for (size_t i = 0; i < d->unlink_count; i++) {
-        (void)unlinkat(dirfd, d->extra_to_unlink[i], 0);
-    }
-    for (size_t i = 0; i < d->rmdir_count; i++) {
-        char full[CLEFT_PATH_MAX];
-        int fn = snprintf(full, sizeof(full), "%s/%s/%s", dest_root, d->rel_path, d->extra_dirs_to_rm[i]);
-        if (fn > 0 && (size_t)fn < sizeof(full)) {
-            (void)cleft_rm_rf(full);
+        if (unlinkat(dirfd, d->extra_to_unlink[i], 0) != 0 && errno != ENOENT) {
+            if (!chmodded && (errno == EACCES || errno == EPERM)) {
+                struct stat dst_st;
+                if (fstat(dirfd, &dst_st) == 0 && fchmod(dirfd, (mode_t)((dst_st.st_mode & 0777u) | 0700u)) == 0) {
+                    chmodded = true;
+                    if (unlinkat(dirfd, d->extra_to_unlink[i], 0) == 0 || errno == ENOENT) {
+                        continue;
+                    }
+                }
+            }
+            rc = CLEFT_ERR_IO;
+            break;
         }
     }
-    int rc = CLEFT_OK;
-    int child_pfd = (d->child_count > 0 && depth + 1 < max_depth) ? dirfd : -1;
+    for (size_t i = 0; rc == CLEFT_OK && i < d->rmdir_count; i++) {
+        char full[CLEFT_PATH_MAX];
+        int fn = snprintf(full, sizeof(full), "%s/%s/%s", dest_root, d->rel_path, d->extra_dirs_to_rm[i]);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) {
+            rc = CLEFT_ERR_FORMAT;
+            break;
+        }
+        if (cleft_rm_rf(full) != CLEFT_OK) {
+            if (!chmodded) {
+                struct stat dst_st;
+                if (fstat(dirfd, &dst_st) == 0 && fchmod(dirfd, (mode_t)((dst_st.st_mode & 0777u) | 0700u)) == 0) {
+                    chmodded = true;
+                    if (cleft_rm_rf(full) == CLEFT_OK) {
+                        continue;
+                    }
+                }
+            }
+            rc = CLEFT_ERR_IO;
+            break;
+        }
+    }
+    if (chmodded) {
+        (void)fchmod(dirfd, target_dir_mode);
+    }
+    int child_pfd = (rc == CLEFT_OK && d->child_count > 0 && depth + 1 < max_depth) ? dirfd : -1;
     if (child_pfd < 0) {
         close(dirfd);
     }
-    for (size_t i = 0; i < d->child_count; i++) {
-        rc = unlink_hybrid_extras(dest_root, dst_root_fd, child_pfd, child_pfd >= 0 ? depth + 1 : 0, max_depth, d->children[i]);
-        if (rc != CLEFT_OK) {
-            break;
-        }
+    for (size_t i = 0; rc == CLEFT_OK && i < d->child_count; i++) {
+        rc = unlink_hybrid_extras(dest_root, dst_root_fd, child_pfd, child_pfd >= 0 ? depth + 1 : 0, max_depth, d->children[i], target_dir_mode);
     }
     if (child_pfd >= 0) {
         close(dirfd);
@@ -1459,7 +1486,8 @@ static CLEFT_COLD_FN void create_remaining_apfs_dirs(
     int depth,
     int max_depth,
     const cleft_plan *plan,
-    apfs_dir *d
+    apfs_dir *d,
+    mode_t target_dir_mode
 ) {
     if (!d->needs_mkdir) {
         return;
@@ -1476,6 +1504,13 @@ static CLEFT_COLD_FN void create_remaining_apfs_dirs(
                 }
             } else if (mkdirat(dst_root_fd, d->rel_path, 0777) == 0 || errno == EEXIST) {
                 d->dir_created = true;
+            }
+        } else if (d->cloned_as_subtree) {
+            struct stat dst_st;
+            int fd_b = parent_fd >= 0 ? parent_fd : dst_root_fd;
+            const char *nm = parent_fd >= 0 ? d->name : d->rel_path;
+            if (fstatat(fd_b, nm, &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && (dst_st.st_mode & 0200u) == 0) {
+                (void)fchmodat(fd_b, nm, target_dir_mode, 0);
             }
         }
         bool has_child_need = false;
@@ -1516,7 +1551,7 @@ static CLEFT_COLD_FN void create_remaining_apfs_dirs(
     }
     for (size_t i = 0; i < d->child_count; i++) {
         if (d->children[i]->needs_mkdir) {
-            create_remaining_apfs_dirs(dst_root_fd, cur_fd, cur_fd >= 0 ? depth + 1 : 0, max_depth, plan, d->children[i]);
+            create_remaining_apfs_dirs(dst_root_fd, cur_fd, cur_fd >= 0 ? depth + 1 : 0, max_depth, plan, d->children[i], target_dir_mode);
         }
     }
     if (close_cur) {
@@ -1558,6 +1593,7 @@ typedef struct {
     int donor_root_fd;
     int dst_root_fd;
     int max_depth;
+    mode_t target_dir_mode;
     cleft_plan *plan;
     bool dest_has_acl;
     bool verify_hash;
@@ -1678,9 +1714,11 @@ static void *darwin_pipeline_worker(void *arg) {
                 wa->local_stats.dir_cloned_subtrees++;
                 mark_subtree_cloned(clone_dir);
                 if (!clone_dir->pure_cloneable && clone_dir->subtree_has_unlinks) {
-                    (void)unlink_hybrid_extras(p->dest_root, p->dst_root_fd, -1, 0, p->max_depth, clone_dir);
+                    lrc = unlink_hybrid_extras(p->dest_root, p->dst_root_fd, -1, 0, p->max_depth, clone_dir, p->target_dir_mode);
                 }
-                lrc = collect_split_dir_tasks(clone_dir, NULL, &local_htasks);
+                if (lrc == CLEFT_OK) {
+                    lrc = collect_split_dir_tasks(clone_dir, NULL, &local_htasks);
+                }
                 if (lrc == CLEFT_OK && local_htasks.count > 1) {
                     qsort(local_htasks.items, local_htasks.count, sizeof(darwin_dir_task), dir_task_weight_desc_cmp);
                 }
@@ -1772,6 +1810,7 @@ static CLEFT_COLD_FN int run_apfs_subtree_pipeline(
     uint8_t **worker_bufs,
     int nw,
     int max_depth,
+    mode_t target_dir_mode,
     bool dest_has_acl,
     bool verify_hash,
     volatile sig_atomic_t *cancel_flag
@@ -1828,6 +1867,7 @@ static CLEFT_COLD_FN int run_apfs_subtree_pipeline(
     pool.donor_root_fd = donor_root_fd;
     pool.dst_root_fd = dst_root_fd;
     pool.max_depth = max_depth;
+    pool.target_dir_mode = target_dir_mode;
     pool.plan = plan;
     pool.dest_has_acl = dest_has_acl;
     pool.verify_hash = verify_hash;
@@ -1930,6 +1970,7 @@ typedef struct {
     size_t donor_count;
     int *donor_root_fds;
     int dst_root_fd;
+    mode_t proc_umask;
     cleft_plan *plan;
     const size_t *pending_indices;
     size_t pending_count;
@@ -1959,6 +2000,7 @@ static CLEFT_COLD_FN bool try_clone_verified_entry(const darwin_pool_ctx *pool, 
     const cleft_index_entry *de = te->donor_entry;
     struct stat st_before;
     if (fstatat(sroot, de->path, &st_before, AT_SYMLINK_NOFOLLOW) != 0 ||
+        (is_sym ? !S_ISLNK(st_before.st_mode) : !S_ISREG(st_before.st_mode)) ||
         !cleft_index_entry_matches_stat(de, &st_before, pool->cfg->trust_ctime, pool->cfg->file_mode)) {
         return false;
     }
@@ -1977,8 +2019,11 @@ static CLEFT_COLD_FN bool try_clone_verified_entry(const darwin_pool_ctx *pool, 
                    cleft_hash_git_object(pool->cfg->hash_alg, "blob", lbuf, (size_t)llen, true, &got) == CLEFT_OK &&
                    cleft_oid_eq(&got, &te->oid);
         } else {
-            int dfd = openat(pool->dst_root_fd, te->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            int dfd = openat(pool->dst_root_fd, te->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+            struct stat st_chk;
             same = dfd >= 0 &&
+                   fstat(dfd, &st_chk) == 0 &&
+                   S_ISREG(st_chk.st_mode) &&
                    cleft_hash_file_as_blob(pool->cfg->hash_alg, dfd, (uint64_t)st_before.st_size, true, &got) == CLEFT_OK &&
                    cleft_oid_eq(&got, &te->oid);
             if (dfd >= 0) {
@@ -1987,12 +2032,19 @@ static CLEFT_COLD_FN bool try_clone_verified_entry(const darwin_pool_ctx *pool, 
         }
     }
     if (same && fstatat(pool->dst_root_fd, te->path, &te->out_stat, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!is_sym && pool->cfg->file_mode) {
-            bool want_x = te->mode == 0100755u;
-            bool have_x = (te->out_stat.st_mode & 0100u) != 0;
-            if (want_x != have_x) {
-                mode_t nm = want_x ? (mode_t)(te->out_stat.st_mode | 0111u) : (mode_t)(te->out_stat.st_mode & ~(mode_t)0111u);
-                (void)fchmodat(pool->dst_root_fd, te->path, (mode_t)(nm & 0777u), AT_SYMLINK_NOFOLLOW);
+        if (!is_sym) {
+            mode_t cur_m = te->out_stat.st_mode & 0777u;
+            mode_t nm = cur_m;
+            if (pool->cfg->file_mode) {
+                bool want_x = te->mode == 0100755u;
+                bool have_x = (nm & 0100u) != 0;
+                if (want_x != have_x) {
+                    nm = want_x ? (mode_t)(nm | 0111u) : (mode_t)(nm & ~(mode_t)0111u);
+                }
+            }
+            nm &= (mode_t)(~(unsigned)pool->proc_umask);
+            if (nm != cur_m) {
+                (void)fchmodat(pool->dst_root_fd, te->path, nm, AT_SYMLINK_NOFOLLOW);
                 (void)fstatat(pool->dst_root_fd, te->path, &te->out_stat, AT_SYMLINK_NOFOLLOW);
             }
         }
@@ -2101,11 +2153,15 @@ static void *darwin_file_worker(void *arg) {
                 continue;
             }
             if (te->action == CLEFT_ACT_SYMLINK) {
-                if (pool->cfg->symlinks && try_clone_verified_entry(pool, te, true)) {
+                int rc;
+                if (!pool->cfg->symlinks) {
+                    rc = materialize_blob_darwin(pool->odb, pool->dst_root_fd, te, &wa->local_stats);
+                } else if (try_clone_verified_entry(pool, te, true)) {
                     wa->local_stats.symlink_files++;
                     continue;
+                } else {
+                    rc = materialize_symlink_darwin(pool->odb, pool->dst_root_fd, te, &wa->local_stats);
                 }
-                int rc = materialize_symlink_darwin(pool->odb, pool->dst_root_fd, te, &wa->local_stats);
                 if (rc != CLEFT_OK) {
                     __atomic_store_n(&pool->err, rc, __ATOMIC_RELEASE);
                     break;
@@ -2141,6 +2197,11 @@ CLEFT_COLD_FN int cleft_cow_materialize(
     cleft_stats *stats,
     volatile sig_atomic_t *cancel_flag
 ) {
+    mode_t proc_umask = umask(0);
+    (void)umask(proc_umask);
+    mode_t target_dir_mode = (mode_t)(0777u & ~(unsigned)proc_umask);
+    bool strict_umask = (proc_umask & 0755u) != 0;
+
     int dst_root_fd = open(dest_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dst_root_fd < 0) {
         return CLEFT_ERR_IO;
@@ -2236,7 +2297,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
 
     int max_depth = compute_fd_max_depth(nw);
     int rc = CLEFT_OK;
-    if (donor_count > 0 && donors[0].loaded && donor_root_fds[0] >= 0) {
+    if (!strict_umask && donor_count > 0 && donors[0].loaded && donor_root_fds[0] >= 0) {
         cleft_arena worker_arenas[12];
         uint8_t *worker_bufs[12];
         memset(worker_bufs, 0, sizeof(worker_bufs));
@@ -2250,7 +2311,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
         }
         if (bufs_ok) {
             bool verify_hash = opts->verify_mode == CLEFT_VERIFY_HASH;
-            rc = run_apfs_subtree_pipeline(cfg, &donors[0], dest_root, donor_root_fds[0], dst_root_fd, plan, &root, stats, worker_arenas, worker_bufs, nw, max_depth, dest_has_acl, verify_hash, cancel_flag);
+            rc = run_apfs_subtree_pipeline(cfg, &donors[0], dest_root, donor_root_fds[0], dst_root_fd, plan, &root, stats, worker_arenas, worker_bufs, nw, max_depth, target_dir_mode, dest_has_acl, verify_hash, cancel_flag);
         } else {
             rc = CLEFT_ERR_NOMEM;
         }
@@ -2262,7 +2323,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
 
     if (rc == CLEFT_OK) {
         if (apfs_dir_mark_needs_mkdir(plan, &root)) {
-            create_remaining_apfs_dirs(dst_root_fd, -1, 0, max_depth, plan, &root);
+            create_remaining_apfs_dirs(dst_root_fd, -1, 0, max_depth, plan, &root, target_dir_mode);
         }
     }
 
@@ -2303,6 +2364,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
             pool.donor_count = donor_count;
             pool.donor_root_fds = donor_root_fds;
             pool.dst_root_fd = dst_root_fd;
+            pool.proc_umask = proc_umask;
             pool.plan = plan;
             pool.pending_indices = pending;
             pool.pending_count = pending_count;

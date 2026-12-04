@@ -896,4 +896,295 @@ assert_clean_worktree "$TMP_ROOT/wt_inc_c1" "include does not overwrite dest-tra
 assert_eq "$(cat "$TMP_ROOT/wt_inc_c1/tracked_only_c1.env.local")" "tracked in c1" "dest tracked file preserved"
 pass "34 hardened recursive .worktreeinclude (globs, negation, missing parents, tracked/untracked/nested-git/symlink/fifo/socket guards)"
 
+# 35. -f -B refuses active branch, implicit existing local branch checkout, ambiguous tag vs branch
+REPO_BR="$TMP_ROOT/repo_br"
+mkdir -p "$REPO_BR"
+git -C "$REPO_BR" init -b main -q
+printf "v1\n" > "$REPO_BR/a.txt"
+git -C "$REPO_BR" add a.txt
+git -C "$REPO_BR" commit -q -m "c1"
+printf "v2\n" > "$REPO_BR/a.txt"
+git -C "$REPO_BR" add a.txt
+git -C "$REPO_BR" commit -q -m "c2"
+MAIN_BEFORE="$(git -C "$REPO_BR" rev-parse main)"
+if "$CLEFT_BIN" -C "$REPO_BR" add -q -f -B main "$TMP_ROOT/wt_fb_active" HEAD~1 2>/dev/null; then
+    fail "-f -B must refuse resetting a branch checked out in another worktree"
+fi
+assert_eq "$(git -C "$REPO_BR" rev-parse main)" "$MAIN_BEFORE" "main ref unchanged after refused -f -B"
+
+git -C "$REPO_BR" branch topic HEAD~1
+"$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/topic"
+assert_clean_worktree "$TMP_ROOT/topic" "implicit existing local branch checkout"
+assert_eq "$(git -C "$TMP_ROOT/topic" rev-parse HEAD)" "$(git -C "$REPO_BR" rev-parse HEAD~1)" "implicit topic commit"
+assert_eq "$(git -C "$TMP_ROOT/topic" symbolic-ref --short HEAD)" "topic" "implicit topic branch"
+
+git -C "$REPO_BR" branch amb HEAD
+git -C "$REPO_BR" tag amb HEAD~1
+"$CLEFT_BIN" -C "$REPO_BR" add -q -d "$TMP_ROOT/wt_amb_det" amb
+assert_clean_worktree "$TMP_ROOT/wt_amb_det" "ambiguous detached prefers tag"
+assert_eq "$(git -C "$TMP_ROOT/wt_amb_det" rev-parse HEAD)" "$(git -C "$REPO_BR" rev-parse refs/tags/amb)" "detached amb uses tag"
+"$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_amb_branch" amb
+assert_clean_worktree "$TMP_ROOT/wt_amb_branch" "ambiguous non-detached checks out local branch"
+assert_eq "$(git -C "$TMP_ROOT/wt_amb_branch" rev-parse HEAD)" "$(git -C "$REPO_BR" rev-parse refs/heads/amb)" "non-detached amb uses branch"
+assert_eq "$(git -C "$TMP_ROOT/wt_amb_branch" symbolic-ref HEAD)" "refs/heads/amb" "non-detached amb branch symref"
+pass "35 -f -B active branch refusal, implicit local branch checkout, and tag vs branch precedence"
+
+# 36. Hidden worktree + active rebase ownership, parallel same-branch race, missing-locked worktree guard
+git -C "$REPO_BR" branch hid HEAD
+"$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/.hidden_wt" hid
+if "$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_hid_dup" hid 2>/dev/null; then
+    fail "must refuse checking out branch already used by hidden dot-prefixed worktree"
+fi
+git -C "$REPO_BR" branch rebb HEAD
+mkdir -p "$REPO_BR/.git/rebase-merge"
+printf "refs/heads/rebb\n" > "$REPO_BR/.git/rebase-merge/head-name"
+if "$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_rebb_dup" rebb 2>/dev/null; then
+    fail "must refuse checking out branch under active rebase"
+fi
+rm -rf "$REPO_BR/.git/rebase-merge"
+
+git -C "$REPO_BR" branch race_b HEAD
+"$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_race_1" race_b >/dev/null 2>&1 &
+PID_R1=$!
+"$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_race_2" race_b >/dev/null 2>&1 &
+PID_R2=$!
+RC_R1=0; wait "$PID_R1" || RC_R1=$?
+RC_R2=0; wait "$PID_R2" || RC_R2=$?
+if [ "$RC_R1" -eq 0 ] && [ "$RC_R2" -eq 0 ]; then
+    fail "parallel cleft add for the same branch must not both succeed"
+fi
+if [ "$RC_R1" -ne 0 ] && [ "$RC_R2" -ne 0 ]; then
+    fail "one of the parallel cleft add calls must succeed (rc1=$RC_R1 rc2=$RC_R2)"
+fi
+
+"$CLEFT_BIN" -C "$REPO_BR" add -q --lock --reason "keep-slot" -d "$TMP_ROOT/wt_miss_lock" HEAD
+rm -rf "$TMP_ROOT/wt_miss_lock"
+if "$CLEFT_BIN" -C "$REPO_BR" add -q -d "$TMP_ROOT/wt_miss_lock" HEAD 2>/dev/null; then
+    fail "must refuse re-registering missing-but-locked worktree"
+fi
+if "$CLEFT_BIN" -C "$REPO_BR" add -q -f -d "$TMP_ROOT/wt_miss_lock" HEAD 2>/dev/null; then
+    fail "single -f must refuse re-registering missing-but-locked worktree"
+fi
+pass "36 hidden worktree and rebase ownership, parallel branch lock, and missing-locked guard"
+
+# 37. Invalid branch names, packed-ref D/F conflicts, and delegated registration failure cleanup
+if "$CLEFT_BIN" -C "$REPO_BR" add -q -b "fix docs" "$TMP_ROOT/wt_bad_name" HEAD 2>/dev/null; then
+    fail "must reject branch name containing spaces"
+fi
+if "$CLEFT_BIN" -C "$REPO_BR" add -q -b "bad..name" "$TMP_ROOT/wt_bad_dots" HEAD 2>/dev/null; then
+    fail "must reject branch name containing .."
+fi
+git -C "$REPO_BR" branch df_feat/review HEAD
+git -C "$REPO_BR" pack-refs --all --prune
+if "$CLEFT_BIN" -C "$REPO_BR" add -q -b df_feat "$TMP_ROOT/wt_df_conflict" HEAD 2>/dev/null; then
+    fail "must reject branch colliding D/F with packed ref"
+fi
+
+REPO_DEL="$TMP_ROOT/repo_del_fail"
+mkdir -p "$REPO_DEL"
+git -C "$REPO_DEL" init -b main -q
+printf "ok\n" > "$REPO_DEL/ok.txt"
+git -C "$REPO_DEL" add ok.txt
+git -C "$REPO_DEL" commit -q -m "c1"
+printf "missing-blob\n" > "$REPO_DEL/bad.txt"
+git -C "$REPO_DEL" add bad.txt
+git -C "$REPO_DEL" commit -q -m "c2"
+BAD_BLOB="$(git -C "$REPO_DEL" rev-parse HEAD:bad.txt)"
+rm -f "$REPO_DEL/bad.txt"
+rm -f "$REPO_DEL/.git/objects/${BAD_BLOB:0:2}/${BAD_BLOB:2}"
+mkdir -p "$REPO_DEL/.git/hooks"
+printf '#!/bin/sh\nexit 0\n' > "$REPO_DEL/.git/hooks/reference-transaction"
+chmod +x "$REPO_DEL/.git/hooks/reference-transaction"
+if "$CLEFT_BIN" -C "$REPO_DEL" add -q -b orphan_branch "$TMP_ROOT/wt_del_fail" HEAD 2>/dev/null; then
+    fail "materialization with missing ODB blob must fail"
+fi
+if git -C "$REPO_DEL" show-ref --verify --quiet refs/heads/orphan_branch; then
+    fail "failed materialization after delegated registration leaked branch orphan_branch"
+fi
+if [ -d "$REPO_DEL/.git/worktrees" ] && [ -n "$(ls -A "$REPO_DEL/.git/worktrees" 2>/dev/null)" ]; then
+    fail "failed materialization after delegated registration leaked worktree admin dir"
+fi
+[ ! -e "$TMP_ROOT/wt_del_fail" ] || fail "failed materialization leaked destination dir"
+pass "37 invalid branch names, packed-ref D/F conflicts, and delegated registration failure cleanup"
+
+# 38. extensions.worktreeConfig strips core.worktree/core.bare, long --reason, failing post-checkout
+REPO_WC2="$TMP_ROOT/repo_wc2"
+mkdir -p "$REPO_WC2"
+git -C "$REPO_WC2" init -b main -q
+printf "wc2\n" > "$REPO_WC2/f.txt"
+git -C "$REPO_WC2" add f.txt
+git -C "$REPO_WC2" commit -q -m "init"
+git -C "$REPO_WC2" config extensions.worktreeConfig true
+git -C "$REPO_WC2" config --worktree core.worktree "$REPO_WC2"
+git -C "$REPO_WC2" config --worktree core.bare false
+git -C "$REPO_WC2" config --worktree custom.keep yes
+LONG_REASON="$(python3 -c 'print("R"*1200)')"
+"$CLEFT_BIN" -C "$REPO_WC2" add -q --lock --reason "$LONG_REASON" -d "$TMP_ROOT/wt_wc2" HEAD
+assert_clean_worktree "$TMP_ROOT/wt_wc2" "filtered worktreeConfig + long lock reason"
+if git -C "$TMP_ROOT/wt_wc2" config --worktree --get core.worktree >/dev/null 2>&1; then
+    fail "core.worktree must be stripped when copying config.worktree"
+fi
+if git -C "$TMP_ROOT/wt_wc2" config --worktree --get core.bare >/dev/null 2>&1; then
+    fail "core.bare must be stripped when copying config.worktree"
+fi
+assert_eq "$(git -C "$TMP_ROOT/wt_wc2" config --worktree --get custom.keep)" "yes" "custom worktree config preserved"
+LOCK_FILE_LONG="$(find "$REPO_WC2/.git/worktrees" -name locked | head -n1)"
+python3 - "$LOCK_FILE_LONG" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data == b"R" * 1200 + b"\n", (len(data), data[:16], data[-16:])
+PY
+
+printf '#!/bin/sh\nexit 7\n' > "$REPO_WC2/.git/hooks/post-checkout"
+chmod +x "$REPO_WC2/.git/hooks/post-checkout"
+HOOK_RC=0
+"$CLEFT_BIN" -C "$REPO_WC2" add -q -d "$TMP_ROOT/wt_hook_fail" HEAD || HOOK_RC=$?
+assert_eq "$HOOK_RC" "7" "failing post-checkout exit code propagated"
+rm -f "$REPO_WC2/.git/hooks/post-checkout"
+pass "38 filtered config.worktree, long --reason without over-read, and post-checkout exit propagation"
+
+# 39. -b upstream tracking, -B branch reflog, and delegated --json metadata
+REPO_TRK="$TMP_ROOT/repo_trk"
+mkdir -p "$REPO_TRK"
+git -C "$REPO_TRK" init -b main -q
+printf "t1\n" > "$REPO_TRK/a.txt"
+git -C "$REPO_TRK" add a.txt
+git -C "$REPO_TRK" commit -q -m "c1"
+printf "t2\n" > "$REPO_TRK/a.txt"
+git -C "$REPO_TRK" add a.txt
+git -C "$REPO_TRK" commit -q -m "c2"
+git -C "$REPO_TRK" update-ref refs/remotes/origin/feat HEAD
+git -C "$REPO_TRK" config remote.origin.url /tmp/fake-origin
+git -C "$REPO_TRK" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+"$CLEFT_BIN" -C "$REPO_TRK" add -q -b feat "$TMP_ROOT/wt_trk" origin/feat
+assert_clean_worktree "$TMP_ROOT/wt_trk" "-b upstream tracking"
+assert_eq "$(git -C "$REPO_TRK" config --get branch.feat.remote)" "origin" "upstream remote configured"
+assert_eq "$(git -C "$REPO_TRK" config --get branch.feat.merge)" "refs/heads/feat" "upstream merge configured"
+
+git -C "$REPO_TRK" config core.logAllRefUpdates true
+git -C "$REPO_TRK" branch resetlog HEAD~1
+"$CLEFT_BIN" -C "$REPO_TRK" add -q -B resetlog "$TMP_ROOT/wt_resetlog" HEAD
+REFLOG_CNT="$(git -C "$REPO_TRK" reflog show resetlog | wc -l | tr -d ' ')"
+[ "$REFLOG_CNT" -ge 2 ] || fail "-B must append branch reflog entry (got $REFLOG_CNT lines)"
+
+J_DEL="$("$CLEFT_BIN" -C "$REPO_TRK" add --json --no-checkout -b del_json "$TMP_ROOT/wt_del_json" HEAD)"
+python3 - "$J_DEL" "$(git -C "$REPO_TRK" rev-parse HEAD)" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "git", d
+assert d["commit"] == sys.argv[2], d
+assert d["branch"] == "del_json" and d["detached"] is False, d
+PY
+pass "39 -b upstream tracking, -B branch reflog, and delegated --json metadata"
+
+# 40. core.symlinks=false, GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, and includeIf.onbranch
+REPO_SYM="$TMP_ROOT/repo_sym"
+mkdir -p "$REPO_SYM"
+git -C "$REPO_SYM" init -b main -q
+printf "target-content\n" > "$REPO_SYM/a.txt"
+ln -s a.txt "$REPO_SYM/link.txt"
+git -C "$REPO_SYM" add a.txt link.txt
+git -C "$REPO_SYM" commit -q -m "sym"
+sleep 1
+touch "$REPO_SYM/.git/index"
+
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.symlinks GIT_CONFIG_VALUE_0=false \
+    "$CLEFT_BIN" -C "$REPO_SYM" add -q -d "$TMP_ROOT/wt_sym_cnt" HEAD
+[ ! -L "$TMP_ROOT/wt_sym_cnt/link.txt" ] && [ -f "$TMP_ROOT/wt_sym_cnt/link.txt" ] || fail "GIT_CONFIG_COUNT core.symlinks=false failed"
+assert_eq "$(cat "$TMP_ROOT/wt_sym_cnt/link.txt")" "a.txt" "symlink materialized as file via GIT_CONFIG_COUNT"
+
+GIT_CONFIG_PARAMETERS="'core.symlinks=false'" \
+    "$CLEFT_BIN" -C "$REPO_SYM" add -q -d "$TMP_ROOT/wt_sym_prm" HEAD
+[ ! -L "$TMP_ROOT/wt_sym_prm/link.txt" ] && [ -f "$TMP_ROOT/wt_sym_prm/link.txt" ] || fail "GIT_CONFIG_PARAMETERS core.symlinks=false failed"
+
+printf '[core]\n\tsymlinks = false\n' > "$TMP_ROOT/onbranch_sym.cfg"
+git -C "$REPO_SYM" config includeIf.onbranch:nosym.path "$TMP_ROOT/onbranch_sym.cfg"
+git -C "$REPO_SYM" branch nosym HEAD
+git -C "$REPO_SYM" branch yessym HEAD
+"$CLEFT_BIN" -C "$REPO_SYM" add -q "$TMP_ROOT/wt_onbranch_no" nosym
+"$CLEFT_BIN" -C "$REPO_SYM" add -q "$TMP_ROOT/wt_onbranch_yes" yessym
+[ ! -L "$TMP_ROOT/wt_onbranch_no/link.txt" ] && [ -f "$TMP_ROOT/wt_onbranch_no/link.txt" ] || fail "includeIf.onbranch:nosym not applied"
+[ -L "$TMP_ROOT/wt_onbranch_yes/link.txt" ] || fail "includeIf.onbranch:nosym leaked to yessym"
+pass "40 core.symlinks=false, GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, and includeIf.onbranch"
+
+# 41. Hybrid APFS 0555 directory extra-file cleanup, restrictive umask 077, and FIFO donor guard
+REPO_APFS="$TMP_ROOT/repo_apfs_edge"
+mkdir -p "$REPO_APFS/sub/ro"
+git -C "$REPO_APFS" init -b main -q
+for i in $(seq 1 32); do
+    printf "keep %d\n" "$i" > "$REPO_APFS/sub/ro/k${i}.txt"
+done
+printf "extra-to-remove\n" > "$REPO_APFS/sub/ro/extra.txt"
+git -C "$REPO_APFS" add sub
+git -C "$REPO_APFS" commit -q -m "c1"
+git -C "$REPO_APFS" branch with_extra HEAD
+git -C "$REPO_APFS" rm -q sub/ro/extra.txt
+git -C "$REPO_APFS" commit -q -m "c2"
+git -C "$REPO_APFS" checkout -q with_extra
+chmod 0555 "$REPO_APFS/sub/ro"
+sleep 1
+touch "$REPO_APFS/.git/index"
+
+"$CLEFT_BIN" -C "$REPO_APFS" add -q -d "$TMP_ROOT/wt_ro_hybrid" main
+[ ! -e "$TMP_ROOT/wt_ro_hybrid/sub/ro/extra.txt" ] || fail "extra file retained inside 0555 hybrid-cloned dir"
+assert_clean_worktree "$TMP_ROOT/wt_ro_hybrid" "hybrid 0555 dir cleanup"
+chmod 0755 "$REPO_APFS/sub/ro"
+
+(umask 077 && "$CLEFT_BIN" -C "$REPO_APFS" add -q -d "$TMP_ROOT/wt_umask077" main)
+assert_clean_worktree "$TMP_ROOT/wt_umask077" "restrictive umask 077"
+if [ "$(uname -s)" = "Darwin" ]; then
+    assert_eq "$(stat -f %Lp "$TMP_ROOT/wt_umask077/sub/ro")" "700" "umask 077 dir mode"
+    assert_eq "$(stat -f %Lp "$TMP_ROOT/wt_umask077/sub/ro/k1.txt")" "600" "umask 077 file mode"
+fi
+
+rm -f "$REPO_APFS/sub/ro/k1.txt"
+mkfifo "$REPO_APFS/sub/ro/k1.txt"
+"$CLEFT_BIN" -C "$REPO_APFS" add -q --verify=hash -d "$TMP_ROOT/wt_fifo_donor" main
+assert_clean_worktree "$TMP_ROOT/wt_fifo_donor" "FIFO donor replacement"
+assert_eq "$(cat "$TMP_ROOT/wt_fifo_donor/sub/ro/k1.txt")" "keep 1" "FIFO donor replaced with blob"
+rm -f "$REPO_APFS/sub/ro/k1.txt"
+pass "41 hybrid 0555 dir cleanup, restrictive umask 077, and FIFO donor non-blocking guard"
+
+# 42. Nested bare repo skipped in .worktreeinclude
+REPO_BAREINC="$TMP_ROOT/repo_bareinc"
+mkdir -p "$REPO_BAREINC"
+git -C "$REPO_BAREINC" init -b main -q
+printf "cache/\n" > "$REPO_BAREINC/.gitignore"
+printf "cache/\n" > "$REPO_BAREINC/.worktreeinclude"
+git -C "$REPO_BAREINC" add .gitignore .worktreeinclude
+git -C "$REPO_BAREINC" commit -q -m "inc"
+git init --bare -q "$REPO_BAREINC/cache/nested.git"
+printf "ok\n" > "$REPO_BAREINC/cache/keep.txt"
+sleep 1
+touch "$REPO_BAREINC/.git/index"
+"$CLEFT_BIN" -C "$REPO_BAREINC" add -q -d "$TMP_ROOT/wt_bareinc" HEAD
+assert_clean_worktree "$TMP_ROOT/wt_bareinc" "nested bare repo skip"
+[ ! -e "$TMP_ROOT/wt_bareinc/cache/nested.git" ] || fail "nested bare repo must be skipped by .worktreeinclude"
+assert_eq "$(cat "$TMP_ROOT/wt_bareinc/cache/keep.txt")" "ok" "normal cache file included"
+pass "42 nested bare repo skipped in .worktreeinclude"
+
+# 43. Reftable repository implicit checkout parity
+REPO_RT="$TMP_ROOT/repo_rt"
+mkdir -p "$REPO_RT"
+if git -C "$REPO_RT" init --ref-format=reftable -b main -q 2>/dev/null; then
+    printf "v1\n" > "$REPO_RT/a.txt"
+    git -C "$REPO_RT" add a.txt
+    git -C "$REPO_RT" commit -q -m "c1"
+    git -C "$REPO_RT" branch rt_old HEAD
+    printf "v2\n" > "$REPO_RT/a.txt"
+    git -C "$REPO_RT" add a.txt
+    git -C "$REPO_RT" commit -q -m "c2"
+    J_RT="$("$CLEFT_BIN" -C "$REPO_RT" add --json "$TMP_ROOT/rt_old")"
+    assert_clean_worktree "$TMP_ROOT/rt_old" "reftable implicit branch checkout"
+    assert_eq "$(cat "$TMP_ROOT/rt_old/a.txt")" "v1" "reftable checked out rt_old content"
+    python3 - "$J_RT" "$(git -C "$REPO_RT" rev-parse rt_old)" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["commit"] == sys.argv[2] and d["branch"] == "rt_old" and d["detached"] is False, d
+PY
+    pass "43 reftable repository implicit branch checkout and JSON metadata"
+else
+    printf "  SKIP: 43 reftable (git lacks --ref-format=reftable)\n"
+fi
+
 printf "\nAll %d parity test groups passed!\n" "$PASSED"

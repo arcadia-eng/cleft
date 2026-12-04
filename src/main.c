@@ -8,7 +8,13 @@
 #include <string.h>
 #include <unistd.h>
 
-static void print_usage(void) {
+#if defined(__clang__)
+#define CLEFT_MAIN_COLD __attribute__((cold, minsize))
+#else
+#define CLEFT_MAIN_COLD __attribute__((cold))
+#endif
+
+static CLEFT_MAIN_COLD void print_usage(void) {
     printf(
         "usage: cleft [-C <path>] <command> [<args>]\n\n"
         "commands:\n"
@@ -36,7 +42,7 @@ static bool is_passthrough_subcmd(const char *cmd) {
            strcmp(cmd, "prune") == 0;
 }
 
-static int refuse_require_cow_cli(bool json_out, const char *reason) {
+static CLEFT_MAIN_COLD int refuse_require_cow_cli(bool json_out, const char *reason) {
     if (json_out) {
         cleft_buf j;
         cleft_buf_init(&j);
@@ -68,7 +74,7 @@ static void scan_remaining_cleft_flags(int argc, char **argv, int start, bool *r
     }
 }
 
-static int parse_and_run_add(int argc, char **argv) {
+static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
     cleft_add_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.orig_argc = argc;
@@ -248,7 +254,7 @@ static int parse_and_run_add(int argc, char **argv) {
     return cleft_cmd_add(&opts);
 }
 
-int main(int argc, char **argv) {
+CLEFT_MAIN_COLD int main(int argc, char **argv) {
     int argi = 1;
     while (argi < argc) {
         const char *a = argv[argi];
