@@ -65,7 +65,7 @@ Use --no-include when a worktree must start without ignored files.
 List and remove worktrees with cleft list and cleft remove <path>.
 ```
 
-Use the [Claude Code hooks](contrib/claude-code/README.md) for worktree events or the [Git PATH wrapper](contrib/git-wrapper/README.md) for tools that invoke `git worktree add` directly.
+Use the [worktree hook scripts](contrib/worktree-hooks/README.md) for coding agents that support worktree lifecycle hooks, or the [Git PATH wrapper](contrib/git-wrapper/README.md) for tools that invoke `git worktree add` directly.
 
 ## Benchmarks
 
@@ -121,7 +121,7 @@ Both `cleft` and `cleft --verify=hash` are shown because `git-twig` hashes clone
 | [`tests/`](tests/) | Unit tests, Git worktree parity suite, and hygiene checker |
 | [`bench/`](bench/) | Multi-tool benchmark runner, methodology, and results |
 | [`docs/`](docs/) | Installation, CLI reference, and architecture guide |
-| [`contrib/`](contrib/) | Optional Claude Code hooks and Git PATH wrapper |
+| [`contrib/`](contrib/) | Optional worktree lifecycle hook scripts and Git PATH wrapper |
 
 ## Development
 
@@ -134,7 +134,7 @@ python3 tests/check_hygiene.py   # Check tracked files
 
 ## How a change lands
 
-Open a pull request with a focused change and the checks you ran. Include a regression test for behavior changes. Maintainers review and squash-merge after CI passes across macOS APFS, Linux GCC/Clang, and Linux XFS/Btrfs reflink tests. See [Contributing](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
+Maintainers land small, single-purpose commits from isolated lanes through `qa land`, verified by the task graph in [`qa.tasks`](qa.tasks) and reversible with `qa undo`. External contributors open focused GitHub pull requests, squash-merged after all six CI jobs pass across macOS APFS, Linux GCC/Clang, and Linux XFS/Btrfs reflink tests. See [Contributing](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Documentation
 
