@@ -72,12 +72,25 @@ static CLEFT_REF_COLD int read_packed_ref(const char *common_dir, cleft_hash_alg
     return found;
 }
 
+static bool is_root_pseudoref(const char *refname) {
+    if (refname[0] == '\0') {
+        return false;
+    }
+    for (const char *p = refname; *p != '\0'; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || *p == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static CLEFT_REF_COLD int resolve_ref_depth(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *refname, int depth, cleft_oid *oid_out, char *symref_out, size_t symref_sz) {
     if (depth > 16) {
         return CLEFT_ERR_FORMAT;
     }
     char path[CLEFT_PATH_MAX];
-    bool per_wt = strcmp(refname, "HEAD") == 0 ||
+    bool root_pseudo = is_root_pseudoref(refname);
+    bool per_wt = root_pseudo ||
                   strncmp(refname, "refs/bisect/", 12) == 0 ||
                   strncmp(refname, "refs/worktree/", 14) == 0 ||
                   strncmp(refname, "refs/rewritten/", 15) == 0;
@@ -88,6 +101,11 @@ static CLEFT_REF_COLD int resolve_ref_depth(const char *git_dir, const char *com
     uint8_t *raw = NULL;
     size_t len = 0;
     int rc = cleft_read_entire_file(path, &raw, &len);
+    if (rc != CLEFT_OK && root_pseudo && strcmp(refname, "HEAD") != 0 && strcmp(git_dir, common_dir) != 0) {
+        if (cleft_path_join(path, sizeof(path), common_dir, refname) == CLEFT_OK) {
+            rc = cleft_read_entire_file(path, &raw, &len);
+        }
+    }
     if (rc == CLEFT_OK) {
         char buf[CLEFT_PATH_MAX];
         size_t cp = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
@@ -227,10 +245,6 @@ static CLEFT_REF_COLD int resolve_simple_name(const char *git_dir, const char *c
     }
     if (strncmp(name, "refs/", 5) == 0) {
         if (cleft_refs_resolve_ref(git_dir, common_dir, alg, name, oid_out) == CLEFT_OK) {
-            if ((strncmp(name, "refs/heads/", 11) == 0 || strncmp(name, "refs/remotes/", 13) == 0) &&
-                branch_out != NULL && branch_sz > 0) {
-                snprintf(branch_out, branch_sz, "%s", name);
-            }
             return CLEFT_OK;
         }
     }
@@ -340,7 +354,11 @@ CLEFT_REF_COLD int cleft_refs_resolve_commitish(
         return CLEFT_OK;
     }
 
-    if (tilde == NULL && caret == NULL && strchr(spec, ':') == NULL && strchr(spec, '@') == NULL) {
+    if (tilde == NULL && caret == NULL &&
+        strchr(spec, ':') == NULL &&
+        strstr(spec, "@{") == NULL &&
+        strstr(spec, "..") == NULL &&
+        strcmp(spec, "@") != 0) {
         if (resolve_simple_name(git_dir, common_dir, odb->hash_alg, spec, &base_oid, resolved_branch_out, resolved_branch_sz) == CLEFT_OK) {
             if (peel_to_commit(odb, &base_oid, commit_oid_out, tree_oid_out, NULL, NULL) == CLEFT_OK) {
                 return CLEFT_OK;
@@ -482,7 +500,7 @@ CLEFT_REF_COLD bool cleft_refs_branch_exists(const char *common_dir, const char 
     return false;
 }
 
-static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_ref, bool expect_symref_prefix) {
+static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_ref, int mode) {
     uint8_t *raw = NULL;
     size_t len = 0;
     if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
@@ -495,7 +513,7 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_r
     free(raw);
     trim_right_ws(buf);
     const char *p = buf;
-    if (expect_symref_prefix) {
+    if (mode == 1) {
         if (strncmp(buf, "ref:", 4) != 0) {
             return false;
         }
@@ -503,25 +521,68 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_r
         while (*p == ' ' || *p == '\t') {
             p++;
         }
+    } else if (mode == 2) {
+        if (buf[0] == '\0') {
+            return false;
+        }
+        if (strncmp(buf, "refs/heads/", 11) != 0) {
+            return strncmp(full_ref, "refs/heads/", 11) == 0 && strcmp(buf, full_ref + 11) == 0;
+        }
     }
     return strcmp(p, full_ref) == 0;
 }
 
+static CLEFT_REF_COLD bool update_refs_matches(const char *path, const char *full_ref) {
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
+        return false;
+    }
+    size_t rlen = strlen(full_ref);
+    bool matched = false;
+    for (size_t i = 0; i < len;) {
+        char *line = (char *)(raw + i);
+        size_t start = i;
+        while (i < len && raw[i] != '\n') {
+            i++;
+        }
+        size_t l = i - start;
+        if (i < len) {
+            i++;
+        }
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == ' ' || line[l - 1] == '\t')) {
+            l--;
+        }
+        if (l > 11 && memcmp(line, "update-ref ", 11) == 0) {
+            line += 11;
+            l -= 11;
+        }
+        if (l == rlen && memcmp(line, full_ref, rlen) == 0) {
+            matched = true;
+            break;
+        }
+    }
+    free(raw);
+    return matched;
+}
+
 static CLEFT_REF_COLD bool gitdir_uses_ref(const char *wt_gitdir, const char *full_ref) {
+    static const char *const files[4] = {
+        "HEAD",
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+        "BISECT_START"
+    };
+    static const int modes[4] = {1, 0, 0, 2};
     char p[CLEFT_PATH_MAX];
-    if (cleft_path_join(p, sizeof(p), wt_gitdir, "HEAD") == CLEFT_OK &&
-        ref_file_matches(p, full_ref, true)) {
-        return true;
+    for (size_t i = 0; i < 4; i++) {
+        if (cleft_path_join(p, sizeof(p), wt_gitdir, files[i]) == CLEFT_OK &&
+            ref_file_matches(p, full_ref, modes[i])) {
+            return true;
+        }
     }
-    if (cleft_path_join(p, sizeof(p), wt_gitdir, "rebase-merge/head-name") == CLEFT_OK &&
-        ref_file_matches(p, full_ref, false)) {
-        return true;
-    }
-    if (cleft_path_join(p, sizeof(p), wt_gitdir, "rebase-apply/head-name") == CLEFT_OK &&
-        ref_file_matches(p, full_ref, false)) {
-        return true;
-    }
-    return false;
+    return cleft_path_join(p, sizeof(p), wt_gitdir, "rebase-merge/update-refs") == CLEFT_OK &&
+           update_refs_matches(p, full_ref);
 }
 
 CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(

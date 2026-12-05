@@ -1187,4 +1187,196 @@ else
     printf "  SKIP: 43 reftable (git lacks --ref-format=reftable)\n"
 fi
 
+# 44. worktree.guessRemote=true with delegated registration and implicit remote DWIM
+REPO_GR_REM="$TMP_ROOT/repo_gr_rem"
+mkdir -p "$REPO_GR_REM"
+git -C "$REPO_GR_REM" init -b main -q
+printf "v1\n" > "$REPO_GR_REM/f"
+git -C "$REPO_GR_REM" add f
+git -C "$REPO_GR_REM" commit -q -m "c1"
+git -C "$REPO_GR_REM" checkout -q -b topic
+git -C "$REPO_GR_REM" commit -q --allow-empty -m "topic-v1"
+git -C "$REPO_GR_REM" checkout -q main
+printf "v2\n" > "$REPO_GR_REM/f"
+git -C "$REPO_GR_REM" add f
+git -C "$REPO_GR_REM" commit -q -m "main-v2"
+
+REPO_GR_LOC="$TMP_ROOT/repo_gr_loc"
+git clone -q "$REPO_GR_REM" "$REPO_GR_LOC"
+git -C "$REPO_GR_LOC" config worktree.guessRemote true
+GR_REL_FLAG=""
+if (git worktree add -h 2>&1 || true) | grep -q -- "--relative-paths"; then
+    GR_REL_FLAG="--relative-paths"
+fi
+mkdir -p "$TMP_ROOT/gr_out"
+"$CLEFT_BIN" -C "$REPO_GR_LOC" add -q $GR_REL_FLAG "$TMP_ROOT/gr_out/topic"
+assert_eq "$(git -C "$TMP_ROOT/gr_out/topic" show HEAD:f)" "v1" "guessRemote HEAD:f"
+assert_eq "$(cat "$TMP_ROOT/gr_out/topic/f")" "v1" "guessRemote disk f"
+assert_clean_worktree "$TMP_ROOT/gr_out/topic" "guessRemote with delegated registration"
+
+REPO_GR_LOC2="$TMP_ROOT/repo_gr_loc2"
+git clone -q "$REPO_GR_REM" "$REPO_GR_LOC2"
+"$CLEFT_BIN" -C "$REPO_GR_LOC2" add -q "$TMP_ROOT/wt_dwim_topic" topic
+assert_eq "$(git -C "$TMP_ROOT/wt_dwim_topic" show HEAD:f)" "v1" "implicit remote DWIM HEAD:f"
+assert_eq "$(cat "$TMP_ROOT/wt_dwim_topic/f")" "v1" "implicit remote DWIM disk f"
+assert_eq "$(git -C "$TMP_ROOT/wt_dwim_topic" symbolic-ref --short HEAD)" "topic" "implicit remote DWIM branch"
+assert_clean_worktree "$TMP_ROOT/wt_dwim_topic" "implicit remote DWIM"
+pass "44 worktree.guessRemote=true with delegated registration and implicit remote DWIM"
+
+# 45. Modern GIT_CONFIG_PARAMETERS 'key'='value' quoting via git -c
+REPO_GCP="$TMP_ROOT/repo_gcp"
+mkdir -p "$REPO_GCP"
+git -C "$REPO_GCP" init -b main -q
+printf "hi\n" > "$REPO_GCP/target"
+ln -s target "$REPO_GCP/link"
+git -C "$REPO_GCP" add target link
+git -C "$REPO_GCP" commit -q -m "init"
+mkdir -p "$REPO_GCP/.git/hooks"
+printf '#!/bin/sh\nexit 42\n' > "$REPO_GCP/.git/hooks/post-checkout"
+chmod +x "$REPO_GCP/.git/hooks/post-checkout"
+GCP_BIN="$TMP_ROOT/gcp_bin"
+mkdir -p "$GCP_BIN"
+ln -sf "$CLEFT_BIN" "$GCP_BIN/git-cleft"
+GIT_CONFIG_GLOBAL=/dev/null PATH="$GCP_BIN:$PATH"     git -C "$REPO_GCP" -c core.symlinks=false -c core.hooksPath=/dev/null cleft add -q -d "$TMP_ROOT/wt_gcp" HEAD
+[ ! -L "$TMP_ROOT/wt_gcp/link" ] && [ -f "$TMP_ROOT/wt_gcp/link" ] || fail "git -c core.symlinks=false must materialize regular file"
+assert_eq "$(cat "$TMP_ROOT/wt_gcp/link")" "target" "git -c symlink file content"
+pass "45 GIT_CONFIG_PARAMETERS 'key'='value' quoting via git -c"
+
+# 46. Branch-in-use guard from .git/ cwd, active git bisect, and git rebase --update-refs
+REPO_BIU="$TMP_ROOT/repo_biu"
+mkdir -p "$REPO_BIU"
+git -C "$REPO_BIU" init -b main -q
+printf "1\n" > "$REPO_BIU/x"
+git -C "$REPO_BIU" add x && git -C "$REPO_BIU" commit -q -m "c1"
+printf "2\n" > "$REPO_BIU/x"
+git -C "$REPO_BIU" add x && git -C "$REPO_BIU" commit -q -m "c2"
+git -C "$REPO_BIU" branch sub HEAD
+printf "3\n" > "$REPO_BIU/x"
+git -C "$REPO_BIU" add x && git -C "$REPO_BIU" commit -q -m "c3"
+git -C "$REPO_BIU" worktree add -q -d "$TMP_ROOT/wt_biu_donor" HEAD
+
+BIU_RC=0
+(cd "$REPO_BIU/.git" && "$CLEFT_BIN" add -B main "$TMP_ROOT/wt_biu_gitdir" HEAD 2>/dev/null) || BIU_RC=$?
+assert_eq "$BIU_RC" "128" "branch-in-use from .git/ cwd must refuse -B main"
+
+git -C "$REPO_BIU" bisect start HEAD HEAD~2 >/dev/null 2>&1
+BIU_RC=0
+"$CLEFT_BIN" -C "$REPO_BIU" add "$TMP_ROOT/wt_biu_bisect" main 2>/dev/null || BIU_RC=$?
+assert_eq "$BIU_RC" "128" "branch-in-use during git bisect must refuse main"
+git -C "$REPO_BIU" bisect reset >/dev/null 2>&1
+
+if (git rebase -h 2>&1 || true) | grep -q -- "--update-refs"; then
+    GIT_SEQUENCE_EDITOR='sed -i.bak "1s/^pick/edit/"' git -C "$REPO_BIU" rebase -i --update-refs HEAD~2 >/dev/null 2>&1
+    BIU_RC=0
+    "$CLEFT_BIN" -C "$REPO_BIU" add -B sub "$TMP_ROOT/wt_biu_ur" HEAD 2>/dev/null || BIU_RC=$?
+    assert_eq "$BIU_RC" "128" "branch-in-use during git rebase --update-refs must refuse -B sub"
+    git -C "$REPO_BIU" rebase --abort >/dev/null 2>&1
+fi
+pass "46 branch-in-use guard from .git/ cwd, git bisect, and git rebase --update-refs"
+
+# 47. Mutually exclusive --detach and -b/-B rejected with exit 128
+for flag_pair in "-d -b mx1" "-b mx2 -d" "-d -B mx3" "-b mx4 -B mx5" "-db mx6"; do
+    MX_RC=0
+    # shellcheck disable=SC2086
+    "$CLEFT_BIN" -C "$REPO_BIU" add $flag_pair "$TMP_ROOT/wt_mx" HEAD 2>/dev/null || MX_RC=$?
+    assert_eq "$MX_RC" "128" "mutually exclusive flags ($flag_pair) must exit 128"
+done
+pass "47 mutually exclusive --detach and -b/-B flags rejected with exit 128"
+
+# 48. post-checkout hook env isolation, --json safety, and delegated --json with GIT_DIR
+REPO_HK="$TMP_ROOT/repo_hk"
+REPO_HK_OTHER="$TMP_ROOT/repo_hk_other"
+mkdir -p "$REPO_HK" "$REPO_HK_OTHER"
+git -C "$REPO_HK" init -b main -q
+printf "1\n" > "$REPO_HK/a"
+git -C "$REPO_HK" add a && git -C "$REPO_HK" commit -q -m "c1"
+printf "2\n" > "$REPO_HK/a"
+git -C "$REPO_HK" add a && git -C "$REPO_HK" commit -q -m "c2"
+git -C "$REPO_HK_OTHER" init -b otherbr -q
+printf "o\n" > "$REPO_HK_OTHER/o"
+git -C "$REPO_HK_OTHER" add o && git -C "$REPO_HK_OTHER" commit -q -m "o1"
+
+mkdir -p "$REPO_HK/.git/hooks"
+cat > "$REPO_HK/.git/hooks/post-checkout" <<EOF
+#!/bin/sh
+echo "HOOK_OUT GIT_DIR=${GIT_DIR:-unset} GIT_WORK_TREE=${GIT_WORK_TREE:-unset} OTHER=$(git -C "$REPO_HK_OTHER" symbolic-ref --short HEAD)"
+exit 0
+EOF
+chmod +x "$REPO_HK/.git/hooks/post-checkout"
+J_HK_OK="$("$CLEFT_BIN" -C "$REPO_HK" add --json -d "$TMP_ROOT/wt_hk_ok" HEAD 2>"$TMP_ROOT/hk_ok.err")"
+python3 - "$J_HK_OK" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft", d
+PY
+grep -q "GIT_DIR=unset GIT_WORK_TREE=unset OTHER=otherbr" "$TMP_ROOT/hk_ok.err" || fail "post-checkout hook leaked GIT_DIR/GIT_WORK_TREE or stdout"
+
+printf '#!/bin/sh\necho "HOOK_FAIL_OUT"\nexit 7\n' > "$REPO_HK/.git/hooks/post-checkout"
+chmod +x "$REPO_HK/.git/hooks/post-checkout"
+HK_FAIL_RC=0
+J_HK_FAIL="$("$CLEFT_BIN" -C "$REPO_HK" add --json -d "$TMP_ROOT/wt_hk_fail" HEAD 2>"$TMP_ROOT/hk_fail.err")" || HK_FAIL_RC=$?
+assert_eq "$HK_FAIL_RC" "7" "failing post-checkout under --json must exit 7"
+python3 - "$J_HK_FAIL" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and d["exit_code"] == 7, d
+PY
+grep -q "HOOK_FAIL_OUT" "$TMP_ROOT/hk_fail.err" || fail "failing hook stdout must go to stderr under --json"
+rm -f "$REPO_HK/.git/hooks/post-checkout"
+
+HK_C1="$(git -C "$REPO_HK" rev-parse HEAD~1)"
+J_GITDIR="$(GIT_DIR="$REPO_HK/.git" "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_hk_gitdir" HEAD~1)"
+python3 - "$J_GITDIR" "$HK_C1" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["commit"] == sys.argv[2] and d["branch"] is None and d["detached"] is True, d
+PY
+pass "48 post-checkout env isolation, --json hook contract, and delegated --json with GIT_DIR"
+
+# 49. Per-worktree ORIG_HEAD, refs/heads/ detach, @ in branch name, and includeIf.gitdir+onbranch
+REPO_RF="$TMP_ROOT/repo_rf"
+mkdir -p "$REPO_RF"
+git -C "$REPO_RF" init -b main -q
+printf "1\n" > "$REPO_RF/target"
+ln -s target "$REPO_RF/link"
+git -C "$REPO_RF" add target link && git -C "$REPO_RF" commit -q -m "c1"
+printf "2\n" > "$REPO_RF/target"
+git -C "$REPO_RF" add target && git -C "$REPO_RF" commit -q -m "c2"
+printf "3\n" > "$REPO_RF/target"
+git -C "$REPO_RF" add target && git -C "$REPO_RF" commit -q -m "c3"
+
+git -C "$REPO_RF" worktree add -q -b wt_orig "$TMP_ROOT/wt_rf_orig" HEAD~1
+git -C "$REPO_RF" reset --hard HEAD~1 >/dev/null
+git -C "$TMP_ROOT/wt_rf_orig" reset --hard HEAD~1 >/dev/null
+WT_ORIG_OID="$(git -C "$TMP_ROOT/wt_rf_orig" rev-parse ORIG_HEAD)"
+"$CLEFT_BIN" -C "$TMP_ROOT/wt_rf_orig" add -q -d "$TMP_ROOT/wt_rf_from_orig" ORIG_HEAD
+assert_eq "$(git -C "$TMP_ROOT/wt_rf_from_orig" rev-parse HEAD)" "$WT_ORIG_OID" "per-worktree ORIG_HEAD must resolve from worktree git_dir"
+
+"$CLEFT_BIN" -C "$REPO_RF" add -q "$TMP_ROOT/wt_rf_fullref" refs/heads/main
+if git -C "$TMP_ROOT/wt_rf_fullref" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    fail "refs/heads/main must detach HEAD"
+fi
+assert_eq "$(git -C "$TMP_ROOT/wt_rf_fullref" rev-parse HEAD)" "$(git -C "$REPO_RF" rev-parse main)" "refs/heads/main commit"
+
+git -C "$REPO_RF" branch "user@company" HEAD
+"$CLEFT_BIN" -C "$REPO_RF" add -q "$TMP_ROOT/wt_rf_at" "user@company"
+assert_eq "$(git -C "$TMP_ROOT/wt_rf_at" symbolic-ref --short HEAD)" "user@company" "@ in branch name must check out branch"
+
+REAL_RF="$(cd "$REPO_RF" && pwd -P)"
+printf '[cleft]\n\tautoInclude = false\n' > "$TMP_ROOT/rf_gitdir.cfg"
+printf '[core]\n\tsymlinks = false\n' > "$TMP_ROOT/rf_nosym.cfg"
+cat > "$TMP_ROOT/rf_global.cfg" <<EOF
+[includeIf "gitdir:$REAL_RF/"]
+	path = $TMP_ROOT/rf_gitdir.cfg
+[includeIf "onbranch:main"]
+	path = $TMP_ROOT/rf_nosym.cfg
+[includeIf "onbranch:feat_nosym"]
+	path = $TMP_ROOT/rf_nosym.cfg
+EOF
+GIT_CONFIG_GLOBAL="$TMP_ROOT/rf_global.cfg" "$CLEFT_BIN" -C "$REPO_RF" add -q -b feat_sym "$TMP_ROOT/wt_rf_sym" HEAD
+[ -L "$TMP_ROOT/wt_rf_sym/link" ] || fail "includeIf.onbranch:main leaked into feat_sym alongside gitdir:"
+GIT_CONFIG_GLOBAL="$TMP_ROOT/rf_global.cfg" "$CLEFT_BIN" -C "$REPO_RF" add -q -b feat_nosym "$TMP_ROOT/wt_rf_nosym" HEAD
+[ ! -L "$TMP_ROOT/wt_rf_nosym/link" ] && [ -f "$TMP_ROOT/wt_rf_nosym/link" ] || fail "includeIf.onbranch:feat_nosym did not apply alongside gitdir:"
+pass "49 per-worktree ORIG_HEAD, refs/heads/ detach, @ branch name, and includeIf.gitdir+onbranch"
+
 printf "\nAll %d parity test groups passed!\n" "$PASSED"

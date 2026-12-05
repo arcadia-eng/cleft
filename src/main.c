@@ -81,6 +81,8 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
     opts.orig_argv = argv;
 
     bool end_of_opts = false;
+    bool seen_b = false;
+    bool seen_B = false;
     int pos_count = 0;
 
     for (int i = 2; i < argc; i++) {
@@ -92,6 +94,8 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         if (!end_of_opts && a[0] == '-' && a[1] != '\0') {
             if (a[1] != '-') {
                 cleft_add_opts saved = opts;
+                bool saved_b = seen_b;
+                bool saved_B = seen_B;
                 bool ok = true;
                 int next_i = i;
                 for (size_t j = 1; a[j] != '\0'; j++) {
@@ -103,7 +107,13 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     } else if (c == 'q') {
                         opts.quiet = true;
                     } else if (c == 'b' || c == 'B') {
-                        opts.force_branch = (c == 'B');
+                        if (c == 'B') {
+                            seen_B = true;
+                            opts.force_branch = true;
+                        } else {
+                            seen_b = true;
+                            opts.force_branch = false;
+                        }
                         if (a[j + 1] != '\0') {
                             opts.new_branch = a + j + 1;
                         } else {
@@ -121,6 +131,8 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 }
                 if (!ok) {
                     opts = saved;
+                    seen_b = saved_b;
+                    seen_B = saved_B;
                     scan_remaining_cleft_flags(argc, argv, i + 1, &opts.require_cow, &opts.json_output);
                     if (opts.require_cow) {
                         return refuse_require_cow_cli(opts.json_output, "flag_delegated");
@@ -180,12 +192,12 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 opts.lock_reason = argv[++i];
             } else if (strncmp(a, "--reason=", 9) == 0) {
                 opts.lock_reason = a + 9;
-            } else if (strcmp(a, "--verify") == 0) {
-                if (i + 1 >= argc) {
+            } else if (strcmp(a, "--verify") == 0 || strncmp(a, "--verify=", 9) == 0) {
+                const char *v = a[8] == '=' ? a + 9 : (i + 1 < argc ? argv[++i] : NULL);
+                if (v == NULL) {
                     fprintf(stderr, "error: option '--verify' requires a value\n");
                     return 129;
                 }
-                const char *v = argv[++i];
                 if (strcmp(v, "hash") == 0) {
                     opts.verify_mode = CLEFT_VERIFY_HASH;
                 } else if (strcmp(v, "stat") == 0) {
@@ -194,29 +206,13 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
                     return 129;
                 }
-            } else if (strncmp(a, "--verify=", 9) == 0) {
-                const char *v = a + 9;
-                if (strcmp(v, "hash") == 0) {
-                    opts.verify_mode = CLEFT_VERIFY_HASH;
-                } else if (strcmp(v, "stat") == 0) {
-                    opts.verify_mode = CLEFT_VERIFY_STAT;
-                } else {
-                    fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
-                    return 129;
-                }
-            } else if (strcmp(a, "--index-version") == 0) {
-                if (i + 1 >= argc) {
+            } else if (strcmp(a, "--index-version") == 0 || strncmp(a, "--index-version=", 16) == 0) {
+                const char *v = a[15] == '=' ? a + 16 : (i + 1 < argc ? argv[++i] : NULL);
+                if (v == NULL) {
                     fprintf(stderr, "error: option '--index-version' requires a value\n");
                     return 129;
                 }
-                int iv = atoi(argv[++i]);
-                if (iv < 2 || iv > 4) {
-                    fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
-                    return 129;
-                }
-                opts.index_version_override = iv;
-            } else if (strncmp(a, "--index-version=", 16) == 0) {
-                int iv = atoi(a + 16);
+                int iv = atoi(v);
                 if (iv < 2 || iv > 4) {
                     fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
                     return 129;
@@ -245,6 +241,10 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         pos_count++;
     }
 
+    if ((seen_b && seen_B) || (opts.detach && opts.new_branch != NULL)) {
+        fprintf(stderr, "fatal: options '-b', '-B', and '--detach' cannot be used together\n");
+        return 128;
+    }
     if (pos_count == 0) {
         if (opts.require_cow) {
             return refuse_require_cow_cli(opts.json_output, "missing_path");
