@@ -522,6 +522,47 @@ static void test_sparse_rules(void) {
     assert(cleft_sparse_match_rules(escaped_cone, strlen(escaped_cone), true, false, "a*b/top.txt"));
     assert(!cleft_sparse_match_rules(escaped_cone, strlen(escaped_cone), true, false, "a*b/sub/x.txt"));
 
+    const char *src_only_cone = "/src/\n";
+    assert(cleft_sparse_match_rules(src_only_cone, strlen(src_only_cone), true, false, "Makefile"));
+    assert(cleft_sparse_match_rules(src_only_cone, strlen(src_only_cone), true, false, "src/main.c"));
+    assert(cleft_sparse_match_rules(src_only_cone, strlen(src_only_cone), true, false, "src/sub/deep.c"));
+    assert(!cleft_sparse_match_rules(src_only_cone, strlen(src_only_cone), true, false, "other/x.txt"));
+
+    const char *src_then_neg_root = "/src/\n!/*/\n";
+    assert(cleft_sparse_match_rules(src_then_neg_root, strlen(src_then_neg_root), true, false, "Makefile"));
+    assert(cleft_sparse_match_rules(src_then_neg_root, strlen(src_then_neg_root), true, false, "src/main.c"));
+    assert(!cleft_sparse_match_rules(src_then_neg_root, strlen(src_then_neg_root), true, false, "other/x.txt"));
+
+    assert(cleft_sparse_match_rules("!/*/\n", 5, true, false, "Makefile"));
+    assert(!cleft_sparse_match_rules("!/*/\n", 5, true, false, "src/main.c"));
+    assert(cleft_sparse_match_rules("/*/\n", 4, true, false, "Makefile"));
+    assert(!cleft_sparse_match_rules("/*/\n", 4, true, false, "src/main.c"));
+
+    const char *reordered_cone = "/a/b/\n/a/\n!/a/*/\n";
+    assert(cleft_sparse_match_rules(reordered_cone, strlen(reordered_cone), true, false, "Makefile"));
+    assert(cleft_sparse_match_rules(reordered_cone, strlen(reordered_cone), true, false, "a/top.txt"));
+    assert(cleft_sparse_match_rules(reordered_cone, strlen(reordered_cone), true, false, "a/b/mid.txt"));
+    assert(!cleft_sparse_match_rules(reordered_cone, strlen(reordered_cone), true, false, "other/x.txt"));
+
+    const char *repeat_parent_cone = "/a/\n!/a/*/\n/a/\n";
+    assert(!cleft_sparse_match_rules(repeat_parent_cone, strlen(repeat_parent_cone), true, false, "Makefile"));
+    assert(cleft_sparse_match_rules(repeat_parent_cone, strlen(repeat_parent_cone), true, false, "a/top.txt"));
+    assert(!cleft_sparse_match_rules(repeat_parent_cone, strlen(repeat_parent_cone), true, false, "a/b/mid.txt"));
+
+    const char *slash_src_cone = "/\n/src/\n";
+    assert(!cleft_sparse_match_rules(slash_src_cone, strlen(slash_src_cone), true, false, "Makefile"));
+    assert(cleft_sparse_match_rules(slash_src_cone, strlen(slash_src_cone), true, false, "src/main.c"));
+
+    const char *escaped_only_cone = "/a\\*b/\n";
+    assert(cleft_sparse_match_rules(escaped_only_cone, strlen(escaped_only_cone), true, false, "Makefile"));
+    assert(cleft_sparse_match_rules(escaped_only_cone, strlen(escaped_only_cone), true, false, "a*b/top.txt"));
+    assert(cleft_sparse_match_rules(escaped_only_cone, strlen(escaped_only_cone), true, false, "a*b/sub/x.txt"));
+    assert(!cleft_sparse_match_rules(escaped_only_cone, strlen(escaped_only_cone), true, false, "other/x.txt"));
+
+    assert(cleft_sparse_match_rules("/SRC/\n", 6, true, true, "Makefile"));
+    assert(cleft_sparse_match_rules("/SRC/\n", 6, true, true, "src/main.c"));
+    assert(!cleft_sparse_match_rules("/SRC/\n", 6, true, true, "other/x.txt"));
+
     cleft_config cfg;
     cleft_plan plan;
     memset(&cfg, 0, sizeof(cfg));
@@ -533,7 +574,43 @@ static void test_sparse_rules(void) {
     assert(cleft_plan_build(&cfg, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, &plan) == CLEFT_ERR_FALLBACK);
     assert(unsetenv("GIT_ATTR_SOURCE") == 0);
 
-    g_passed += 10;
+    static const char *const bad_nosys[] = {"bogus", " ", "1 ", "1a", "0a"};
+    for (size_t i = 0; i < sizeof(bad_nosys) / sizeof(bad_nosys[0]); i++) {
+        memset(&cfg, 0, sizeof(cfg));
+        assert(setenv("GIT_ATTR_NOSYSTEM", bad_nosys[i], 1) == 0);
+        assert(cleft_plan_build(&cfg, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, &plan) == CLEFT_ERR_FALLBACK);
+    }
+    assert(unsetenv("GIT_ATTR_NOSYSTEM") == 0);
+
+    char tmpl[] = "/tmp/cleft-unit-nosys-XXXXXX";
+    char *tdir = mkdtemp(tmpl);
+    assert(tdir != NULL);
+    char objdir[CLEFT_PATH_MAX];
+    char objpath[CLEFT_PATH_MAX];
+    assert(cleft_path_join(objdir, sizeof(objdir), tdir, "objects/4b") == CLEFT_OK);
+    assert(cleft_mkdir_p(objdir, 0755) == CLEFT_OK);
+    static const uint8_t z_empty_tree[] = {
+        0x78, 0x9c, 0x2b, 0x29, 0x4a, 0x4d, 0x55, 0x30, 0x60, 0x00, 0x00, 0x0a, 0x2c, 0x02, 0x01
+    };
+    assert(cleft_path_join(objpath, sizeof(objpath), objdir, "825dc642cb6eb9a060e54bf8d69288fbee4904") == CLEFT_OK);
+    assert(cleft_write_file_atomic(objpath, z_empty_tree, sizeof(z_empty_tree), 0644) == CLEFT_OK);
+    cleft_odb odb;
+    assert(cleft_odb_open(&odb, tdir, CLEFT_HASH_SHA1) == CLEFT_OK);
+    cleft_oid empty_tree;
+    assert(cleft_oid_from_hex("4b825dc642cb6eb9a060e54bf8d69288fbee4904", 40, CLEFT_HASH_SHA1, &empty_tree) == CLEFT_OK);
+
+    static const char *const valid_nosys[] = {"", "0", "false", "no", "off", "1", "true", "yes", "on", "2", "-1", " 1", "0x0", "0x1", "1k"};
+    for (size_t i = 0; i < sizeof(valid_nosys) / sizeof(valid_nosys[0]); i++) {
+        memset(&cfg, 0, sizeof(cfg));
+        assert(setenv("GIT_ATTR_NOSYSTEM", valid_nosys[i], 1) == 0);
+        assert(cleft_plan_build(&cfg, &odb, tdir, tdir, tdir, NULL, &empty_tree, &empty_tree, NULL, 0, &plan) == CLEFT_OK);
+        cleft_plan_free(&plan);
+    }
+    assert(unsetenv("GIT_ATTR_NOSYSTEM") == 0);
+    cleft_odb_close(&odb);
+    (void)cleft_rm_rf(tdir);
+
+    g_passed += 14;
 }
 
 static void test_attr_blob_rules(void) {

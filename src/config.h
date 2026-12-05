@@ -20,10 +20,13 @@ typedef struct {
     bool guess_remote;
     bool shared_repository;
     bool has_attr_tree;
+    bool has_worktree_rel_include;
+    bool has_custom_fetch;
     char default_remote[256];
 } cleft_config_extra;
 
 void cleft_config_init(cleft_config *cfg);
+bool cleft_config_parse_bool(const char *val, bool fallback);
 int cleft_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, cleft_config *cfg);
 int cleft_config_load_ex(
     const char *git_dir,

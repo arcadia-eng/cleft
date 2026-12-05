@@ -16,13 +16,13 @@ STRIP_BINARY ?= yes
 ifeq ($(UNAME_S),Linux)
   LDLIBS := -lpthread
   STRIP_FLAGS := --strip-unneeded
-  REL_GC_CFLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables
+  REL_GC_CFLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -Wl,--gc-sections
   COLD_OPT_FLAGS := -Os
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
   STRIP_FLAGS := -x
-  REL_GC_CFLAGS := -flto -fno-asynchronous-unwind-tables -fno-unwind-tables
+  REL_GC_CFLAGS := -flto -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -flto -Wl,-dead_strip
   COLD_OPT_FLAGS := -Oz
 endif
