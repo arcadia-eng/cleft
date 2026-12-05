@@ -12,7 +12,7 @@ function __cleft_subcommand
 end
 
 for name in cleft git-cleft
-    complete -c $name -n __cleft_subcommand -f -a 'add list lock unlock move remove repair prune include doctor help version'
+    complete -c $name -n __cleft_subcommand -f -a 'add list lock unlock move remove repair prune include dedupe doctor help version'
     complete -c $name -n __cleft_subcommand -s C -x -a '(__fish_complete_directories)'
     complete -c $name -n __cleft_subcommand -s h -l help
     complete -c $name -n __cleft_subcommand -s V -l version
@@ -59,6 +59,10 @@ for name in cleft git-cleft
     complete -c $name -n '__cleft_subcommand prune' -l expire -x
     complete -c $name -n '__cleft_subcommand doctor' -l json
     complete -c $name -n '__cleft_subcommand include' -l json
+    complete -c $name -n '__cleft_subcommand dedupe' -l apply
+    complete -c $name -n '__cleft_subcommand dedupe' -l json
+    complete -c $name -n '__cleft_subcommand dedupe' -s q
+    complete -c $name -n '__cleft_subcommand dedupe' -l quiet
     complete -c $name -n '__cleft_subcommand repair' -l relative-paths
     complete -c $name -n '__cleft_subcommand repair' -l no-relative-paths
 end

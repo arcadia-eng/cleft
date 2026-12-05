@@ -11,7 +11,7 @@ _cleft_complete() {
         done < <(compgen -d -- "$cur")
         return 0
     elif (( i == COMP_CWORD )); then
-        options='-C -h --help -V --version add list lock unlock move remove repair prune include doctor help version'
+        options='-C -h --help -V --version add list lock unlock move remove repair prune include dedupe doctor help version'
     else
         case "$prev" in
             --verify) options='stat hash' ;;
@@ -32,6 +32,7 @@ _cleft_complete() {
                            prune) options='-n --dry-run -v --verbose --expire' ;;
                            doctor) options='--json' ;;
                            include) options='--json' ;;
+                           dedupe) options='--apply --json -q --quiet' ;;
                            repair) options='--relative-paths --no-relative-paths' ;;
                        esac ;;
                esac ;;

@@ -251,7 +251,11 @@ int cleft_cow_probe(const char *donor_dir, const char *dest_parent_dir, cleft_co
         snprintf(out->detail, sizeof(out->detail), "FICLONE supported");
     } else {
         out->supported = false;
-        snprintf(out->detail, sizeof(out->detail), "FICLONE unsupported: %s", strerror(saved_err));
+        bool unsupported = saved_err == EOPNOTSUPP || saved_err == ENOSYS ||
+                           saved_err == EINVAL || saved_err == EXDEV;
+        snprintf(out->detail, sizeof(out->detail),
+                 unsupported ? "FICLONE unsupported: %s" : "FICLONE failed: %s",
+                 strerror(saved_err));
     }
     close(dfd);
     close(sfd);

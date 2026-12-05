@@ -53,7 +53,24 @@ cleft remove ../wt-feature
 - `cleft add --require-cow ...` fails instead of falling back to plain Git.
 - `--verify=stat` (default) checks donor metadata and timestamps; `--verify=hash` verifies file contents against Git object IDs.
 - `.cleftinclude` or `.worktreeinclude` copies listed Git-ignored paths into new worktrees. Opt out with `--no-include` or `git config cleft.autoInclude false`.
+- `cleft dedupe` scans all worktrees for clean, tracked, byte-identical regular files on the same filesystem that do not yet share copy-on-write extents. It runs in dry-run mode by default; pass `--apply` to deduplicate in place, `--json` for machine-readable output, or `-q`/`--quiet` to suppress text output.
 - `cleft doctor --json` reports local filesystem capabilities. `list`, `lock`, `unlock`, `move`, `remove`, `repair`, and `prune` pass through to Git.
+
+### Deduplicating existing worktrees
+
+Worktrees created with `git worktree add` store separate copies of identical tracked files. Use `cleft [-C <path>] dedupe [--apply] [--json] [-q|--quiet]` to find and deduplicate them across all worktrees in the repository:
+
+```sh
+cleft dedupe             # Dry run without modifying files
+cleft dedupe --apply     # Deduplicate candidate files in place
+cleft dedupe --json      # Emit machine-readable counts and byte totals
+```
+
+- Dry-run mode runs by default and prints candidate files and reclaimable bytes without modifying files.
+- `--apply` deduplicates clean, tracked, byte-identical regular files on the same filesystem in place, using `FIDEDUPERANGE` on Linux XFS or Btrfs and atomic `clonefileat`, rename, and Git index stat updates on macOS APFS.
+- `cleft dedupe` groups tracked files matching their index entry by device, size, and Git blob OID, verifies byte equality, and skips symlinks, symlinked parent directories, hardlinks, zero-byte and unallocated sparse files, dirty or modified files, cross-device paths, macOS files with explicit ACLs, BSD flags, or custom xattrs, and already-shared extents. On macOS APFS, avoid running `--apply` while editors hold open writes to those worktrees.
+- `--json` outputs `ok`, `dry_run`, `worktrees_scanned`, `files_scanned`, `candidate_files`, `deduped_files`, `skipped_already_shared`, `skipped_dirty`, `skipped_other`, `reclaimable_bytes`, `reclaimed_bytes`, `filesystem`, `cow_supported`, and `elapsed_ms`. `reclaimable_bytes` and `reclaimed_bytes` count deduplicated logical extent bytes; actual freed disk blocks can be smaller under transparent filesystem compression or when external reflinks or snapshots hold references.
+- `-q` or `--quiet` suppresses text output.
 
 ### Coding agents
 
@@ -110,6 +127,7 @@ Both `cleft` and `cleft --verify=hash` are shown because `git-twig` hashes clone
 
 - The stat verifier matches donor files against the Git index, requiring modification and change timestamps older than the index timestamp and checking metadata before and after cloning. `--verify=hash` hashes cloned file contents against expected Git object IDs and recovers mismatches from the object database.
 - On macOS APFS, Cleft clones verified directory subtrees with `clonefileat`, strips extra entries, and materializes only differing files from Git objects. On Linux XFS and Btrfs, it reflinks files with `FICLONE`.
+- `cleft dedupe --apply` deduplicates clean tracked files across existing worktrees on the same filesystem with `FIDEDUPERANGE` on Linux XFS or Btrfs and atomic `clonefileat`, rename, and Git index stat updates on macOS APFS.
 - Cleft writes a binary Index v4 with a `TREE` cache-tree by default and reserves a unique worktree admin directory atomically to avoid Git's concurrent `commondir` race.
 - Git handles promisor partial clones, filesystems without reflinks, and individual files requiring clean/smudge filters.
 

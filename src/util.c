@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -33,11 +34,9 @@ void cleft_buf_init(cleft_buf *b) {
     b->cap = 0;
 }
 
-void cleft_buf_free(cleft_buf *b) {
+CLEFT_UTIL_COLD void cleft_buf_free(cleft_buf *b) {
     free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    cleft_buf_init(b);
 }
 
 void cleft_buf_reset(cleft_buf *b) {
@@ -51,25 +50,7 @@ int cleft_buf_reserve(cleft_buf *b, size_t add) {
     if (add > SIZE_MAX - b->len - 1) {
         return CLEFT_ERR_NOMEM;
     }
-    size_t need = b->len + add + 1;
-    if (need <= b->cap) {
-        return CLEFT_OK;
-    }
-    size_t new_cap = b->cap == 0 ? 256 : b->cap;
-    while (new_cap < need) {
-        if (new_cap > SIZE_MAX / 2) {
-            new_cap = need;
-            break;
-        }
-        new_cap *= 2;
-    }
-    char *next = realloc(b->data, new_cap);
-    if (next == NULL) {
-        return CLEFT_ERR_NOMEM;
-    }
-    b->data = next;
-    b->cap = new_cap;
-    return CLEFT_OK;
+    return cleft_vec_grow((void **)&b->data, &b->cap, b->len + add + 1, 1, 256) ? CLEFT_OK : CLEFT_ERR_NOMEM;
 }
 
 int cleft_buf_append(cleft_buf *b, const void *data, size_t len) {
@@ -92,25 +73,28 @@ int cleft_buf_append_ch(cleft_buf *b, char c) {
     return cleft_buf_append(b, &c, 1);
 }
 
-int cleft_buf_appendf(cleft_buf *b, const char *fmt, ...) {
-    va_list ap;
+CLEFT_UTIL_COLD int cleft_buf_vappendf(cleft_buf *b, const char *fmt, va_list ap) {
     va_list ap_copy;
-    va_start(ap, fmt);
     va_copy(ap_copy, ap);
-    int needed = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
+    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
+    va_end(ap_copy);
     if (needed < 0) {
-        va_end(ap_copy);
         return CLEFT_ERR_GENERIC;
     }
     if (cleft_buf_reserve(b, (size_t)needed) != CLEFT_OK) {
-        va_end(ap_copy);
         return CLEFT_ERR_NOMEM;
     }
-    vsnprintf(b->data + b->len, (size_t)needed + 1, fmt, ap_copy);
-    va_end(ap_copy);
+    vsnprintf(b->data + b->len, (size_t)needed + 1, fmt, ap);
     b->len += (size_t)needed;
     return CLEFT_OK;
+}
+
+CLEFT_UTIL_COLD int cleft_buf_appendf(cleft_buf *b, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int rc = cleft_buf_vappendf(b, fmt, ap);
+    va_end(ap);
+    return rc;
 }
 
 void cleft_arena_init(cleft_arena *a, size_t block_size) {
@@ -118,7 +102,7 @@ void cleft_arena_init(cleft_arena *a, size_t block_size) {
     a->default_block_size = block_size >= 4096 ? block_size : 65536;
 }
 
-void cleft_arena_free(cleft_arena *a) {
+CLEFT_UTIL_COLD void cleft_arena_free(cleft_arena *a) {
     cleft_arena_block *cur = a->head;
     while (cur != NULL) {
         cleft_arena_block *next = cur->next;
@@ -208,7 +192,7 @@ void cleft_put_be64(uint8_t *p, uint64_t v) {
     cleft_put_be32(p + 4, (uint32_t)(v & 0xffffffffu));
 }
 
-void cleft_oid_to_hex(const cleft_oid *oid, char *out) {
+CLEFT_UTIL_COLD void cleft_oid_to_hex(const cleft_oid *oid, char *out) {
     static const char lut[] = "0123456789abcdef";
     for (size_t i = 0; i < oid->len; i++) {
         out[i * 2] = lut[oid->bytes[i] >> 4];
@@ -221,13 +205,8 @@ static int hex_nibble(char c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
     }
-    if (c >= 'a' && c <= 'f') {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F') {
-        return 10 + (c - 'A');
-    }
-    return -1;
+    unsigned lc = ((unsigned char)c | 0x20u) - 'a';
+    return lc < 6u ? (int)(lc + 10u) : -1;
 }
 
 int cleft_oid_from_hex(const char *hex, size_t hex_len, cleft_hash_alg alg, cleft_oid *out) {
@@ -235,15 +214,20 @@ int cleft_oid_from_hex(const char *hex, size_t hex_len, cleft_hash_alg alg, clef
     if (hex_len != expect) {
         return CLEFT_ERR_FORMAT;
     }
-    memset(out, 0, sizeof(*out));
-    out->len = (uint8_t)(expect / 2);
-    for (size_t i = 0; i < out->len; i++) {
+    size_t rawsz = expect / 2;
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        out->len = (uint8_t)rawsz;
+    }
+    for (size_t i = 0; i < rawsz; i++) {
         int hi = hex_nibble(hex[i * 2]);
         int lo = hex_nibble(hex[i * 2 + 1]);
         if (hi < 0 || lo < 0) {
             return CLEFT_ERR_FORMAT;
         }
-        out->bytes[i] = (uint8_t)((hi << 4) | lo);
+        if (out != NULL) {
+            out->bytes[i] = (uint8_t)((hi << 4) | lo);
+        }
     }
     return CLEFT_OK;
 }
@@ -300,17 +284,6 @@ int cleft_cpu_count(void) {
     return (int)n;
 }
 
-static bool is_dot_git_component(const char *seg, size_t len) {
-    if (len == 4 &&
-        seg[0] == '.' &&
-        (seg[1] == 'g' || seg[1] == 'G') &&
-        (seg[2] == 'i' || seg[2] == 'I') &&
-        (seg[3] == 't' || seg[3] == 'T')) {
-        return true;
-    }
-    return false;
-}
-
 bool cleft_path_is_safe(const char *path, size_t len) {
     if (len == 0 || len >= CLEFT_PATH_MAX || path[0] == '/' || path[len - 1] == '/') {
         return false;
@@ -325,14 +298,7 @@ bool cleft_path_is_safe(const char *path, size_t len) {
             i++;
         }
         size_t seg_len = i - start;
-        if (seg_len == 0) {
-            return false;
-        }
-        if ((seg_len == 1 && path[start] == '.') ||
-            (seg_len == 2 && path[start] == '.' && path[start + 1] == '.')) {
-            return false;
-        }
-        if (is_dot_git_component(path + start, seg_len)) {
+        if (seg_len == 0 || (path[start] == '.' && (seg_len == 1 || (seg_len == 2 && path[start + 1] == '.') || cleft_str_eq_ci_n(path + start, seg_len, ".git")))) {
             return false;
         }
         if (i < len) {
@@ -342,11 +308,33 @@ bool cleft_path_is_safe(const char *path, size_t len) {
     return true;
 }
 
-int cleft_path_join(char *out, size_t out_sz, const char *a, const char *b) {
-    size_t alen = strlen(a);
-    while (alen > 1 && a[alen - 1] == '/') {
-        alen--;
+CLEFT_UTIL_COLD char *cleft_path_join_alloc(const char *a, const char *b) {
+    int err = EINVAL;
+    if (a != NULL && a[0] != '\0' && b != NULL) {
+        char *p = malloc(CLEFT_PATH_MAX);
+        if (p == NULL) {
+            err = ENOMEM;
+        } else if (cleft_path_join(p, CLEFT_PATH_MAX, a, b) == CLEFT_OK) {
+            return p;
+        } else {
+            free(p);
+            err = ENAMETOOLONG;
+        }
     }
+    errno = err;
+    return NULL;
+}
+
+size_t cleft_path_trim_len(const char *s) {
+    size_t len = strlen(s);
+    while (len > 1 && s[len - 1] == '/') {
+        len--;
+    }
+    return len;
+}
+
+CLEFT_UTIL_COLD int cleft_path_join(char *out, size_t out_sz, const char *a, const char *b) {
+    size_t alen = cleft_path_trim_len(a);
     while (*b == '/') {
         b++;
     }
@@ -366,39 +354,28 @@ int cleft_path_join(char *out, size_t out_sz, const char *a, const char *b) {
     return CLEFT_OK;
 }
 
-int cleft_path_dirname(const char *path, char *out, size_t out_sz) {
-    size_t len = strlen(path);
-    while (len > 1 && path[len - 1] == '/') {
+CLEFT_UTIL_COLD int cleft_path_dirname(const char *path, char *out, size_t out_sz) {
+    size_t len = cleft_path_trim_len(path);
+    while (len > 0 && path[len - 1] != '/') {
         len--;
     }
-    const char *slash = NULL;
-    for (size_t i = len; i > 0; i--) {
-        if (path[i - 1] == '/') {
-            slash = path + i - 1;
-            break;
-        }
-    }
-    if (slash == NULL) {
+    if (len == 0) {
         if (out_sz < 2) {
             return CLEFT_ERR_FORMAT;
         }
-        out[0] = '.';
-        out[1] = '\0';
+        memcpy(out, ".", 2);
         return CLEFT_OK;
     }
-    size_t dlen = (size_t)(slash - path);
-    if (dlen == 0) {
-        dlen = 1;
-    }
+    size_t dlen = len > 1 ? len - 1 : 1;
     if (dlen + 1 > out_sz) {
         return CLEFT_ERR_FORMAT;
     }
-    memcpy(out, path, dlen);
+    memmove(out, path, dlen);
     out[dlen] = '\0';
     return CLEFT_OK;
 }
 
-int cleft_path_realpath(const char *path, char *out, size_t out_sz) {
+CLEFT_UTIL_COLD int cleft_path_realpath(const char *path, char *out, size_t out_sz) {
     char tmp[PATH_MAX];
     if (realpath(path, tmp) == NULL) {
         return CLEFT_ERR_IO;
@@ -413,32 +390,31 @@ int cleft_path_realpath(const char *path, char *out, size_t out_sz) {
 
 int cleft_path_make_abs(const char *path, char *out, size_t out_sz) {
     if (path[0] == '/') {
-        size_t len = strlen(path);
-        while (len > 1 && path[len - 1] == '/') {
-            len--;
-        }
+        size_t len = cleft_path_trim_len(path);
         if (len + 1 > out_sz) {
             return CLEFT_ERR_FORMAT;
         }
-        memcpy(out, path, len);
+        memmove(out, path, len);
         out[len] = '\0';
         return CLEFT_OK;
     }
-    char cwd[CLEFT_PATH_MAX];
-    if (getcwd(cwd, sizeof(cwd)) == NULL) {
-        return CLEFT_ERR_IO;
+    char *cwd = malloc(CLEFT_PATH_MAX);
+    if (cwd == NULL) {
+        return CLEFT_ERR_NOMEM;
     }
-    char joined[CLEFT_PATH_MAX];
-    if (cleft_path_join(joined, sizeof(joined), cwd, path) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+    int rc = CLEFT_ERR_IO;
+    if (getcwd(cwd, CLEFT_PATH_MAX) != NULL) {
+        rc = cleft_path_join(cwd, CLEFT_PATH_MAX, cwd, path) != CLEFT_OK
+            ? CLEFT_ERR_FORMAT
+            : cleft_path_make_abs(cwd, out, out_sz);
     }
-    return cleft_path_make_abs(joined, out, out_sz);
+    free(cwd);
+    return rc;
 }
 
 static size_t split_path_segs(char *buf, char **segs, size_t max_segs) {
     size_t n = 0;
-    char *p = buf;
-    while (*p != '\0') {
+    for (char *p = buf; *p != '\0';) {
         while (*p == '/') {
             p++;
         }
@@ -474,54 +450,56 @@ CLEFT_UTIL_COLD int cleft_path_relpath(const char *from_dir, const char *to_path
     while (common < na && common < nb && strcmp(a_segs[common], b_segs[common]) == 0) {
         common++;
     }
-    cleft_buf res;
-    cleft_buf_init(&res);
-    for (size_t i = common; i < na; i++) {
-        if (res.len > 0) {
-            cleft_buf_append_ch(&res, '/');
+    size_t up = na - common;
+    size_t total_segs = up + (nb - common);
+    size_t pos = 0;
+    if (total_segs == 0) {
+        if (out_sz < 2) {
+            return CLEFT_ERR_FORMAT;
         }
-        cleft_buf_append_str(&res, "..");
+        out[0] = '.';
+        out[1] = '\0';
+        return CLEFT_OK;
     }
-    for (size_t i = common; i < nb; i++) {
-        if (res.len > 0) {
-            cleft_buf_append_ch(&res, '/');
+    for (size_t i = 0; i < total_segs; i++) {
+        const char *seg = i < up ? ".." : b_segs[common + (i - up)];
+        size_t sl = strlen(seg);
+        if (pos + (i > 0 ? 1u : 0u) + sl + 1 > out_sz) {
+            return CLEFT_ERR_FORMAT;
         }
-        cleft_buf_append_str(&res, b_segs[i]);
+        if (i > 0) {
+            out[pos++] = '/';
+        }
+        memcpy(out + pos, seg, sl);
+        pos += sl;
     }
-    if (res.len == 0) {
-        cleft_buf_append_ch(&res, '.');
-    }
-    int rc = CLEFT_OK;
-    if (res.len + 1 > out_sz) {
-        rc = CLEFT_ERR_FORMAT;
-    } else {
-        memcpy(out, res.data, res.len + 1);
-    }
-    cleft_buf_free(&res);
-    return rc;
+    out[pos] = '\0';
+    return CLEFT_OK;
 }
 
-int cleft_mkdir_p(const char *path, mode_t mode) {
-    char tmp[CLEFT_PATH_MAX];
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(tmp)) {
+CLEFT_UTIL_COLD int cleft_mkdir_p(const char *path, mode_t mode) {
+    size_t len = cleft_path_trim_len(path);
+    if (len == 0 || len >= CLEFT_PATH_MAX) {
         return CLEFT_ERR_FORMAT;
     }
-    memcpy(tmp, path, len + 1);
-    while (len > 1 && tmp[len - 1] == '/') {
-        tmp[--len] = '\0';
+    char *tmp = cleft_strdup_n(path, len);
+    if (tmp == NULL) {
+        return CLEFT_ERR_NOMEM;
     }
+    int rc = CLEFT_OK;
     for (size_t i = 1; i <= len; i++) {
         if (tmp[i] == '/' || tmp[i] == '\0') {
             char saved = tmp[i];
             tmp[i] = '\0';
-            if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
-                return CLEFT_ERR_IO;
+            if (mkdirat(AT_FDCWD, tmp, mode) != 0 && errno != EEXIST) {
+                rc = CLEFT_ERR_IO;
+                break;
             }
             tmp[i] = saved;
         }
     }
-    return CLEFT_OK;
+    free(tmp);
+    return rc;
 }
 
 static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
@@ -535,10 +513,9 @@ static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
         }
         return CLEFT_OK;
     }
-    if ((st.st_mode & 0700u) != 0700u) {
-        if (fchmodat(parent_fd, name, (mode_t)((st.st_mode & 0777u) | 0700u), 0) != 0) {
-            return CLEFT_ERR_IO;
-        }
+    if ((st.st_mode & 0700u) != 0700u &&
+        fchmodat(parent_fd, name, (mode_t)((st.st_mode & 0777u) | 0700u), 0) != 0) {
+        return CLEFT_ERR_IO;
     }
     int dirfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
@@ -552,7 +529,7 @@ static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
     int child_rc = CLEFT_OK;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+        if (cleft_is_dot_dir(ent->d_name)) {
             continue;
         }
         int r = rm_rf_at(dirfd, ent->d_name);
@@ -567,11 +544,11 @@ static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
     return child_rc;
 }
 
-int cleft_rm_rf(const char *path) {
+CLEFT_UTIL_COLD int cleft_rm_rf(const char *path) {
     return rm_rf_at(AT_FDCWD, path);
 }
 
-int cleft_write_all(int fd, const void *data, size_t len) {
+CLEFT_UTIL_COLD int cleft_write_all(int fd, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     size_t rem = len;
     while (rem > 0) {
@@ -588,7 +565,7 @@ int cleft_write_all(int fd, const void *data, size_t len) {
     return CLEFT_OK;
 }
 
-int cleft_write_file_locked(const char *path, const char *lock_path, const void *data, size_t len, mode_t mode) {
+CLEFT_UTIL_COLD int cleft_write_file_locked(const char *path, const char *lock_path, const void *data, size_t len, mode_t mode) {
     int fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) {
         return CLEFT_ERR_IO;
@@ -606,18 +583,32 @@ int cleft_write_file_locked(const char *path, const char *lock_path, const void 
     return rc;
 }
 
-int cleft_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
-    char lock_path[CLEFT_PATH_MAX];
-    int n = snprintf(lock_path, sizeof(lock_path), "%s.cleft.%ld.tmp", path, (long)getpid());
-    if (n < 0 || (size_t)n >= sizeof(lock_path)) {
-        return CLEFT_ERR_FORMAT;
+static CLEFT_UTIL_COLD int write_file_suffixed(const char *path, bool dotlock, const void *data, size_t len, mode_t mode) {
+    cleft_buf lp;
+    cleft_buf_init(&lp);
+    int rc = dotlock
+        ? cleft_buf_appendf(&lp, "%s.lock", path)
+        : cleft_buf_appendf(&lp, "%s.cleft.%ld.tmp", path, (long)getpid());
+    if (rc == CLEFT_OK) {
+        rc = lp.len >= CLEFT_PATH_MAX
+            ? CLEFT_ERR_FORMAT
+            : cleft_write_file_locked(path, lp.data, data, len, mode);
     }
-    return cleft_write_file_locked(path, lock_path, data, len, mode);
+    cleft_buf_free(&lp);
+    return rc;
 }
 
-int cleft_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len) {
-    *out_data = NULL;
-    *out_len = 0;
+CLEFT_UTIL_COLD int cleft_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode) {
+    return write_file_suffixed(path, true, data, len, mode);
+}
+
+CLEFT_UTIL_COLD int cleft_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
+    return write_file_suffixed(path, false, data, len, mode);
+}
+
+CLEFT_UTIL_COLD int cleft_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out) {
+    *map_out = NULL;
+    *len_out = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return errno == ENOENT ? CLEFT_ERR_NOTFOUND : CLEFT_ERR_IO;
@@ -627,35 +618,74 @@ int cleft_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len
         close(fd);
         return CLEFT_ERR_IO;
     }
-    size_t cap = st.st_size > 0 ? (size_t)st.st_size : 4096;
-    uint8_t *buf = malloc(cap + 1);
-    if (buf == NULL) {
-        close(fd);
-        return CLEFT_ERR_NOMEM;
+    if (st_out != NULL) {
+        *st_out = st;
     }
-    size_t len = 0;
-    for (;;) {
-        if (len == cap) {
-            size_t next_cap = cap * 2;
-            uint8_t *nb = realloc(buf, next_cap + 1);
-            if (nb == NULL) {
-                free(buf);
-                close(fd);
-                return CLEFT_ERR_NOMEM;
-            }
-            buf = nb;
-            cap = next_cap;
-        }
-        ssize_t r = read(fd, buf + len, cap - len);
-        if (r < 0) {
-            if (errno == EINTR) {
+    if (st.st_size < (off_t)min_size) {
+        close(fd);
+        return min_size > 1 ? CLEFT_ERR_FORMAT : CLEFT_ERR_IO;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *m = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) {
+        return CLEFT_ERR_IO;
+    }
+    *map_out = (uint8_t *)m;
+    *len_out = sz;
+    return CLEFT_OK;
+}
+
+CLEFT_UTIL_COLD ssize_t cleft_read_prefix(const char *path, uint8_t *buf, size_t max_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t got = 0;
+    while (got < max_len) {
+        ssize_t r = read(fd, buf + got, max_len - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) {
                 continue;
             }
-            free(buf);
-            close(fd);
-            return CLEFT_ERR_IO;
+            if (r < 0) {
+                int saved = errno;
+                close(fd);
+                errno = saved;
+                return -1;
+            }
+            break;
         }
-        if (r == 0) {
+        got += (size_t)r;
+    }
+    close(fd);
+    return (ssize_t)got;
+}
+
+CLEFT_UTIL_COLD int cleft_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len) {
+    *out_data = NULL;
+    *out_len = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return errno == ENOENT ? CLEFT_ERR_NOTFOUND : CLEFT_ERR_IO;
+    }
+    uint8_t *buf = NULL;
+    size_t cap = 0;
+    size_t len = 0;
+    int rc = CLEFT_ERR_IO;
+    for (;;) {
+        if (len + 1 >= cap && !cleft_vec_grow((void **)&buf, &cap, len + 2, 1, 4096)) {
+            rc = CLEFT_ERR_NOMEM;
+            goto fail;
+        }
+        ssize_t r = read(fd, buf + len, cap - 1 - len);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r < 0) {
+                goto fail;
+            }
             break;
         }
         len += (size_t)r;
@@ -665,13 +695,35 @@ int cleft_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len
     *out_data = buf;
     *out_len = len;
     return CLEFT_OK;
+fail: {
+    int *ep = &errno;
+    int saved = *ep;
+    free(buf);
+    close(fd);
+    *ep = saved;
+    return rc;
+}
+}
+
+static CLEFT_UTIL_COLD void exec_git_argv(const char *subcmd, const char *const *argv, size_t n) {
+    size_t pre = subcmd != NULL ? 2 : 1;
+    char **exec_argv = malloc((n + pre + 1) * sizeof(char *));
+    if (exec_argv != NULL) {
+        exec_argv[0] = (char *)"git";
+        if (subcmd != NULL) {
+            exec_argv[1] = (char *)subcmd;
+        }
+        memcpy(exec_argv + pre, argv, n * sizeof(char *));
+        exec_argv[pre + n] = NULL;
+        execvp("git", exec_argv);
+    }
 }
 
 CLEFT_UTIL_COLD int cleft_run_git(const char *cwd, const char *const *argv, cleft_buf *stdout_buf, cleft_buf *stderr_buf, const void *stdin_data, size_t stdin_len) {
     int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
-    bool need[3] = {stdin_data != NULL, stdout_buf != NULL, stderr_buf != NULL};
+    cleft_buf *rbufs[3] = {NULL, stdout_buf, stderr_buf};
     for (int k = 0; k < 3; k++) {
-        if (need[k] && pipe(pipes[k]) != 0) {
+        if ((k == 0 ? stdin_data != NULL : rbufs[k] != NULL) && pipe(pipes[k]) != 0) {
             goto fail_pipes;
         }
     }
@@ -691,109 +743,88 @@ fail_pipes:
             _exit(127);
         }
         for (int k = 0; k < 3; k++) {
-            int end = k == 0 ? 0 : 1;
-            if (pipes[k][end] >= 0) {
-                dup2(pipes[k][end], k);
+            int fd = pipes[k][k != 0];
+            if (fd >= 0) {
+                dup2(fd, k);
                 close(pipes[k][0]);
                 close(pipes[k][1]);
-            } else if (k == 0) {
-                int devnull = open("/dev/null", O_RDONLY);
-                if (devnull >= 0) {
-                    dup2(devnull, STDIN_FILENO);
-                    close(devnull);
-                }
+            } else if (k == 0 && (fd = open("/dev/null", O_RDONLY)) >= 0) {
+                dup2(fd, 0);
+                close(fd);
             }
         }
         size_t n = 0;
         while (argv[n] != NULL) {
             n++;
         }
-        char **exec_argv = malloc((n + 2) * sizeof(char *));
-        if (exec_argv == NULL) {
-            _exit(127);
-        }
-        exec_argv[0] = (char *)"git";
-        for (size_t i = 0; i < n; i++) {
-            exec_argv[i + 1] = (char *)argv[i];
-        }
-        exec_argv[n + 1] = NULL;
-        execvp("git", exec_argv);
+        exec_git_argv(NULL, argv, n);
         _exit(127);
     }
 
-    int fds[3] = {pipes[0][1], pipes[1][0], pipes[2][0]};
+    struct pollfd pfds[3];
+    int open_fds = 0;
     for (int k = 0; k < 3; k++) {
-        int child_end = k == 0 ? 0 : 1;
+        int child_end = k != 0;
         if (pipes[k][child_end] >= 0) {
             close(pipes[k][child_end]);
         }
+        pfds[k].fd = pipes[k][1 - child_end];
+        pfds[k].events = k == 0 ? POLLOUT : POLLIN;
+        if (pfds[k].fd >= 0) {
+            open_fds++;
+        }
     }
-    if (fds[0] >= 0) {
-        int flags = fcntl(fds[0], F_GETFL, 0);
+    if (pfds[0].fd >= 0) {
+        int flags = fcntl(pfds[0].fd, F_GETFL, 0);
         if (flags >= 0) {
-            (void)fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+            (void)fcntl(pfds[0].fd, F_SETFL, flags | O_NONBLOCK);
         }
     }
 
-    cleft_buf *rbufs[3] = {NULL, stdout_buf, stderr_buf};
     size_t stdin_off = 0;
-    uint8_t tmp[8192];
-
-    for (;;) {
-        struct pollfd pfds[3];
-        int pmap[3];
-        nfds_t nfds = 0;
-        for (int k = 0; k < 3; k++) {
-            if (fds[k] >= 0) {
-                pmap[nfds] = k;
-                pfds[nfds].fd = fds[k];
-                pfds[nfds].events = k == 0 ? POLLOUT : POLLIN;
-                pfds[nfds].revents = 0;
-                nfds++;
-            }
-        }
-        if (nfds == 0) {
-            break;
-        }
-        if (poll(pfds, nfds, -1) < 0) {
+    uint8_t tmp[2048];
+    while (open_fds > 0) {
+        if (poll(pfds, 3, -1) < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        for (nfds_t i = 0; i < nfds; i++) {
-            int k = pmap[i];
-            if (pfds[i].revents == 0) {
+        for (int k = 0; k < 3; k++) {
+            if (pfds[k].fd < 0 || pfds[k].revents == 0) {
                 continue;
             }
+            bool done = false;
             if (k == 0) {
                 if (stdin_off < stdin_len) {
-                    ssize_t w = write(fds[0], (const uint8_t *)stdin_data + stdin_off, stdin_len - stdin_off);
+                    ssize_t w = write(pfds[0].fd, (const uint8_t *)stdin_data + stdin_off, stdin_len - stdin_off);
                     if (w > 0) {
                         stdin_off += (size_t)w;
                     } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                        close(fds[0]);
-                        fds[0] = -1;
+                        done = true;
                     }
                 }
-                if (fds[0] >= 0 && stdin_off >= stdin_len) {
-                    close(fds[0]);
-                    fds[0] = -1;
+                if (stdin_off >= stdin_len) {
+                    done = true;
                 }
             } else {
-                ssize_t r = read(fds[k], tmp, sizeof(tmp));
+                ssize_t r = read(pfds[k].fd, tmp, sizeof(tmp));
                 if (r > 0) {
                     (void)cleft_buf_append(rbufs[k], tmp, (size_t)r);
-                } else if (r == 0 || (r < 0 && errno != EINTR)) {
-                    close(fds[k]);
-                    fds[k] = -1;
+                } else if (r == 0 || errno != EINTR) {
+                    done = true;
                 }
+            }
+            if (done) {
+                close(pfds[k].fd);
+                pfds[k].fd = -1;
+                open_fds--;
             }
         }
     }
     for (int k = 0; k < 3; k++) {
-        if (fds[k] >= 0) {
-            close(fds[k]);
+        if (pfds[k].fd >= 0) {
+            close(pfds[k].fd);
         }
     }
     int status = 0;
@@ -805,19 +836,9 @@ fail_pipes:
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-void cleft_exec_git_worktree(int argc, char **argv) {
-    char **exec_argv = malloc(((size_t)argc + 3) * sizeof(char *));
-    if (exec_argv == NULL) {
-        _exit(127);
-    }
-    exec_argv[0] = (char *)"git";
-    exec_argv[1] = (char *)"worktree";
-    for (int i = 1; i < argc; i++) {
-        exec_argv[i + 1] = argv[i];
-    }
-    exec_argv[argc + 1] = NULL;
-    execvp("git", exec_argv);
-    perror("execvp git");
+CLEFT_UTIL_COLD void cleft_exec_git_worktree(int argc, char **argv) {
+    exec_git_argv("worktree", (const char *const *)(argv + 1), argc > 1 ? (size_t)(argc - 1) : 0);
+    fprintf(stderr, "execvp git: %s\n", strerror(errno));
     _exit(127);
 }
 
@@ -828,8 +849,8 @@ CLEFT_UTIL_COLD void cleft_json_append_escaped(cleft_buf *out, const char *s) {
     for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
         const char *hit = strchr(k_from, (int)*p);
         if (hit != NULL) {
-            (void)cleft_buf_append_ch(out, '\\');
-            (void)cleft_buf_append_ch(out, k_to[hit - k_from]);
+            char esc[2] = {'\\', k_to[hit - k_from]};
+            (void)cleft_buf_append(out, esc, 2);
         } else if (*p < 0x20) {
             (void)cleft_buf_appendf(out, "\\u%04x", (unsigned)*p);
         } else {
@@ -839,11 +860,17 @@ CLEFT_UTIL_COLD void cleft_json_append_escaped(cleft_buf *out, const char *s) {
     (void)cleft_buf_append_ch(out, '"');
 }
 
-bool cleft_path_is_within(const char *root_abs, const char *candidate_abs) {
-    size_t rlen = strlen(root_abs);
-    while (rlen > 1 && root_abs[rlen - 1] == '/') {
-        rlen--;
+CLEFT_UTIL_COLD __attribute__((noinline)) void cleft_json_append_kv(cleft_buf *out, const char *prefix, const char *val) {
+    (void)cleft_buf_append_str(out, prefix);
+    if (val == NULL) {
+        (void)cleft_buf_append_str(out, "null");
+    } else {
+        cleft_json_append_escaped(out, val);
     }
+}
+
+bool cleft_path_is_within(const char *root_abs, const char *candidate_abs) {
+    size_t rlen = cleft_path_trim_len(root_abs);
     if (rlen == 1 && root_abs[0] == '/') {
         return candidate_abs[0] == '/';
     }
@@ -853,155 +880,114 @@ bool cleft_path_is_within(const char *root_abs, const char *candidate_abs) {
     return candidate_abs[rlen] == '\0' || candidate_abs[rlen] == '/';
 }
 
-static bool normalize_abs_lexical(const char *input, char *out, size_t out_sz) {
-    if (input[0] != '/') {
+static bool normalize_abs_inplace(char *buf) {
+    if (buf[0] != '/') {
         return false;
     }
-    char segs_buf[CLEFT_PATH_MAX];
-    size_t ilen = strlen(input);
-    if (ilen >= sizeof(segs_buf)) {
-        return false;
-    }
-    memcpy(segs_buf, input, ilen + 1);
-    const char *stack[512];
-    size_t depth = 0;
-    char *p = segs_buf;
-    while (*p != '\0') {
-        while (*p == '/') {
-            p++;
+    char *w = buf;
+    for (char *r = buf; *r != '\0';) {
+        while (*r == '/') {
+            r++;
         }
-        if (*p == '\0') {
+        if (*r == '\0') {
             break;
         }
-        char *start = p;
-        while (*p != '\0' && *p != '/') {
-            p++;
+        char *start = r;
+        while (*r != '\0' && *r != '/') {
+            r++;
         }
-        if (*p == '/') {
-            *p++ = '\0';
-        }
-        if (strcmp(start, ".") == 0) {
+        size_t len = (size_t)(r - start);
+        if (len == 1 && start[0] == '.') {
             continue;
         }
-        if (strcmp(start, "..") == 0) {
-            if (depth > 0) {
-                depth--;
+        if (len == 2 && start[0] == '.' && start[1] == '.') {
+            while (w > buf && w[-1] != '/') {
+                w--;
+            }
+            if (w > buf) {
+                w--;
             }
             continue;
         }
-        if (depth >= 512) {
-            return false;
-        }
-        stack[depth++] = start;
+        *w++ = '/';
+        memmove(w, start, len);
+        w += len;
     }
-    size_t pos = 0;
-    if (depth == 0) {
-        if (out_sz < 2) {
-            return false;
-        }
-        out[0] = '/';
-        out[1] = '\0';
-        return true;
+    if (w == buf) {
+        *w++ = '/';
     }
-    for (size_t i = 0; i < depth; i++) {
-        size_t sl = strlen(stack[i]);
-        if (pos + 1 + sl + 1 > out_sz) {
-            return false;
-        }
-        out[pos++] = '/';
-        memcpy(out + pos, stack[i], sl);
-        pos += sl;
-    }
-    out[pos] = '\0';
+    *w = '\0';
     return true;
 }
 
-CLEFT_UTIL_COLD bool cleft_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target) {
+CLEFT_UTIL_COLD __attribute__((noinline)) bool cleft_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target) {
     if (root_real == NULL || root_real[0] != '/' || rel_path == NULL || link_target == NULL || link_target[0] == '\0') {
         return false;
     }
-    char raw_target[CLEFT_PATH_MAX];
+    char *mem = malloc(CLEFT_PATH_MAX * 2u);
+    if (mem == NULL) {
+        return false;
+    }
+    char *buf = mem;
+    char *tmp = mem + CLEFT_PATH_MAX;
+    bool ok = false;
+    bool built;
     if (link_target[0] == '/') {
-        size_t tl = strlen(link_target);
-        if (tl >= sizeof(raw_target)) {
-            return false;
+        built = strlen(link_target) < CLEFT_PATH_MAX;
+        if (built) {
+            cleft_copy_cstr(buf, CLEFT_PATH_MAX, link_target);
         }
-        memcpy(raw_target, link_target, tl + 1);
     } else {
-        char link_abs[CLEFT_PATH_MAX];
-        char link_dir[CLEFT_PATH_MAX];
-        if (cleft_path_join(link_abs, sizeof(link_abs), root_real, rel_path) != CLEFT_OK ||
-            cleft_path_dirname(link_abs, link_dir, sizeof(link_dir)) != CLEFT_OK ||
-            cleft_path_join(raw_target, sizeof(raw_target), link_dir, link_target) != CLEFT_OK) {
-            return false;
+        built = cleft_path_join(buf, CLEFT_PATH_MAX, root_real, rel_path) == CLEFT_OK &&
+                cleft_path_dirname(buf, buf, CLEFT_PATH_MAX) == CLEFT_OK &&
+                cleft_path_join(buf, CLEFT_PATH_MAX, buf, link_target) == CLEFT_OK;
+    }
+    if (built && normalize_abs_inplace(buf) && cleft_path_is_within(root_real, buf) &&
+        cleft_path_join(tmp, CLEFT_PATH_MAX, root_real, rel_path) == CLEFT_OK) {
+        const char *probe = tmp;
+        for (;;) {
+            if (cleft_path_realpath(probe, tmp, CLEFT_PATH_MAX) == CLEFT_OK) {
+                ok = cleft_path_is_within(root_real, tmp);
+                break;
+            }
+            if (probe == tmp) {
+                probe = buf;
+            } else if (!cleft_path_step_parent(buf, CLEFT_PATH_MAX)) {
+                break;
+            }
         }
     }
-    char norm[CLEFT_PATH_MAX];
-    if (!normalize_abs_lexical(raw_target, norm, sizeof(norm))) {
-        return false;
+    free(mem);
+    return ok;
+}
+
+static CLEFT_UTIL_COLD __attribute__((noinline)) unsigned char glob_next_ch(const char *p, size_t plen, size_t *i) {
+    if (p[*i] == '\\' && *i + 1 < plen) {
+        (*i)++;
     }
-    if (!cleft_path_is_within(root_real, norm)) {
-        return false;
-    }
-    char full_link[CLEFT_PATH_MAX];
-    if (cleft_path_join(full_link, sizeof(full_link), root_real, rel_path) != CLEFT_OK) {
-        return false;
-    }
-    char resolved[CLEFT_PATH_MAX];
-    if (cleft_path_realpath(full_link, resolved, sizeof(resolved)) == CLEFT_OK) {
-        return cleft_path_is_within(root_real, resolved);
-    }
-    char probe[CLEFT_PATH_MAX];
-    cleft_copy_cstr(probe, sizeof(probe), norm);
-    for (;;) {
-        if (cleft_path_realpath(probe, resolved, sizeof(resolved)) == CLEFT_OK) {
-            return cleft_path_is_within(root_real, resolved);
-        }
-        if (strcmp(probe, "/") == 0) {
-            return false;
-        }
-        char parent[CLEFT_PATH_MAX];
-        if (cleft_path_dirname(probe, parent, sizeof(parent)) != CLEFT_OK || strcmp(parent, probe) == 0) {
-            return false;
-        }
-        cleft_copy_cstr(probe, sizeof(probe), parent);
-    }
+    return (unsigned char)p[(*i)++];
 }
 
 static bool glob_char_class(const char *p, size_t plen, size_t *pos_io, char ch) {
-    size_t i = *pos_io;
-    if (i >= plen || p[i] != '[') {
-        return false;
-    }
-    i++;
-    bool neg = false;
-    if (i < plen && (p[i] == '!' || p[i] == '^')) {
-        neg = true;
+    size_t i = *pos_io + 1;
+    bool neg = i < plen && (p[i] == '!' || p[i] == '^');
+    if (neg) {
         i++;
     }
     bool matched = false;
     bool first = true;
+    unsigned char uch = (unsigned char)ch;
     while (i < plen && (first || p[i] != ']')) {
         first = false;
-        unsigned char lo = (unsigned char)p[i];
-        if (lo == '\\' && i + 1 < plen) {
+        unsigned char lo = glob_next_ch(p, plen, &i);
+        unsigned char hi = lo;
+        if (i + 1 < plen && p[i] == '-' && p[i + 1] != ']') {
             i++;
-            lo = (unsigned char)p[i];
+            hi = glob_next_ch(p, plen, &i);
         }
-        if (i + 2 < plen && p[i + 1] == '-' && p[i + 2] != ']') {
-            i += 2;
-            unsigned char hi = (unsigned char)p[i];
-            if (hi == '\\' && i + 1 < plen) {
-                i++;
-                hi = (unsigned char)p[i];
-            }
-            if ((unsigned char)ch >= lo && (unsigned char)ch <= hi) {
-                matched = true;
-            }
-        } else if ((unsigned char)ch == lo) {
+        if (uch >= lo && uch <= hi) {
             matched = true;
         }
-        i++;
     }
     if (i >= plen || p[i] != ']') {
         return false;
@@ -1021,29 +1007,22 @@ static CLEFT_UTIL_COLD bool glob_seg_match(const char *p, size_t plen, const cha
             star_si = si;
             continue;
         }
-        if (pi < plen && p[pi] == '?') {
-            pi++;
-            si++;
-            continue;
-        }
-        if (pi < plen && p[pi] == '[') {
-            size_t next_pi = pi;
-            if (glob_char_class(p, plen, &next_pi, s[si])) {
-                pi = next_pi;
+        if (pi < plen) {
+            size_t npi = pi;
+            bool ok = false;
+            if (p[pi] == '?') {
+                npi = pi + 1;
+                ok = true;
+            } else if (p[pi] == '[') {
+                ok = glob_char_class(p, plen, &npi, s[si]);
+            } else {
+                ok = glob_next_ch(p, plen, &npi) == (unsigned char)s[si];
+            }
+            if (ok) {
+                pi = npi;
                 si++;
                 continue;
             }
-        }
-        if (pi < plen && p[pi] == '\\' && pi + 1 < plen) {
-            if (p[pi + 1] == s[si]) {
-                pi += 2;
-                si++;
-                continue;
-            }
-        } else if (pi < plen && p[pi] == s[si]) {
-            pi++;
-            si++;
-            continue;
         }
         if (star_pi != SIZE_MAX) {
             pi = star_pi + 1;
@@ -1063,7 +1042,7 @@ typedef struct {
     size_t len;
 } str_slice;
 
-static size_t split_slices(const char *s, str_slice *out, size_t max_out, bool collapse_doublestar) {
+static CLEFT_UTIL_COLD __attribute__((noinline)) size_t split_slices(const char *s, str_slice *out, size_t max_out, bool collapse_doublestar) {
     size_t n = 0;
     const char *p = s;
     while (*p != '\0') {
@@ -1078,14 +1057,13 @@ static size_t split_slices(const char *s, str_slice *out, size_t max_out, bool c
             p++;
         }
         size_t len = (size_t)(p - start);
-        if (collapse_doublestar && len == 2 && start[0] == '*' && start[1] == '*' &&
-            n > 0 && out[n - 1].len == 2 && out[n - 1].ptr[0] == '*' && out[n - 1].ptr[1] == '*') {
+        str_slice cur = {start, len};
+        if (collapse_doublestar && n > 0 && cur.len == 2 && start[0] == '*' && start[1] == '*' &&
+            out[n - 1].len == 2 && out[n - 1].ptr[0] == '*' && out[n - 1].ptr[1] == '*') {
             continue;
         }
         if (n < max_out) {
-            out[n].ptr = start;
-            out[n].len = len;
-            n++;
+            out[n++] = cur;
         }
     }
     return n;
@@ -1095,23 +1073,12 @@ static bool is_doublestar_slice(const str_slice *sl) {
     return sl->len == 2 && sl->ptr[0] == '*' && sl->ptr[1] == '*';
 }
 
-CLEFT_UTIL_COLD bool cleft_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only) {
-    if (dir_only && !is_dir) {
-        return false;
-    }
-    if (pattern == NULL || pattern[0] == '\0' || rel_path == NULL || rel_path[0] == '\0') {
-        return false;
-    }
-    if (!anchored) {
-        const char *slash = strrchr(rel_path, '/');
-        const char *base = slash != NULL ? slash + 1 : rel_path;
-        return glob_seg_match(pattern, strlen(pattern), base, strlen(base));
-    }
+static CLEFT_UTIL_COLD bool gitignore_match_anchored(const char *pattern, const char *rel_path, bool prefix_mode) {
     str_slice psegs[256];
     str_slice ssegs[256];
     size_t np = split_slices(pattern, psegs, 256, true);
     size_t ns = split_slices(rel_path, ssegs, 256, false);
-    if (np == 0 || ns == 0) {
+    if (np == 0 || (!prefix_mode && ns == 0)) {
         return false;
     }
     size_t pi = 0;
@@ -1120,6 +1087,9 @@ CLEFT_UTIL_COLD bool cleft_gitignore_match_path(const char *pattern, const char 
     size_t star_si = 0;
     while (si < ns) {
         if (pi < np && is_doublestar_slice(&psegs[pi])) {
+            if (prefix_mode) {
+                return true;
+            }
             star_pi = pi++;
             star_si = si;
             continue;
@@ -1136,38 +1106,26 @@ CLEFT_UTIL_COLD bool cleft_gitignore_match_path(const char *pattern, const char 
         }
         return false;
     }
-    if (pi == np) {
-        return true;
+    if (prefix_mode) {
+        return ns < np || (ns == np && is_doublestar_slice(&psegs[np - 1]));
     }
-    if (pi + 1 == np && is_doublestar_slice(&psegs[pi]) && np == 1) {
-        return true;
+    return pi == np || (pi + 1 == np && is_doublestar_slice(&psegs[pi]) && np == 1);
+}
+
+CLEFT_UTIL_COLD bool cleft_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only) {
+    if ((dir_only && !is_dir) || pattern == NULL || pattern[0] == '\0' || rel_path == NULL || rel_path[0] == '\0') {
+        return false;
     }
-    return false;
+    if (!anchored) {
+        const char *slash = strrchr(rel_path, '/');
+        const char *base = slash != NULL ? slash + 1 : rel_path;
+        return glob_seg_match(pattern, strlen(pattern), base, strlen(base));
+    }
+    return gitignore_match_anchored(pattern, rel_path, false);
 }
 
 CLEFT_UTIL_COLD bool cleft_gitignore_prefix_could_match(const char *pattern, const char *dir_rel, bool anchored) {
-    if (!anchored) {
-        return true;
-    }
-    str_slice psegs[256];
-    str_slice dsegs[256];
-    size_t np = split_slices(pattern, psegs, 256, true);
-    size_t nd = split_slices(dir_rel, dsegs, 256, false);
-    if (np == 0) {
-        return false;
-    }
-    for (size_t i = 0; i < nd; i++) {
-        if (i >= np) {
-            return false;
-        }
-        if (is_doublestar_slice(&psegs[i])) {
-            return true;
-        }
-        if (!glob_seg_match(psegs[i].ptr, psegs[i].len, dsegs[i].ptr, dsegs[i].len)) {
-            return false;
-        }
-    }
-    return nd < np || (nd == np && is_doublestar_slice(&psegs[np - 1]));
+    return !anchored || gitignore_match_anchored(pattern, dir_rel, true);
 }
 
 static unsigned char cleft_ascii_lower(unsigned char c) {
@@ -1194,33 +1152,20 @@ CLEFT_UTIL_COLD void cleft_trim_ws_end(char *s) {
 }
 
 CLEFT_UTIL_COLD bool cleft_read_trimmed_file(const char *path, char *out, size_t out_sz) {
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
+    if (out_sz == 0) {
         return false;
     }
-    size_t cp = len < out_sz - 1 ? len : out_sz - 1;
-    memcpy(out, raw, cp);
-    out[cp] = '\0';
-    free(raw);
+    ssize_t n = cleft_read_prefix(path, (uint8_t *)out, out_sz - 1);
+    if (n < 0) {
+        return false;
+    }
+    out[n] = '\0';
     cleft_trim_ws_end(out);
     return true;
 }
 
-CLEFT_UTIL_COLD bool cleft_read_joined_trimmed_file(const char *dir, const char *name, char *out, size_t out_sz) {
-    char p[CLEFT_PATH_MAX];
-    return cleft_path_join(p, sizeof(p), dir, name) == CLEFT_OK && cleft_read_trimmed_file(p, out, out_sz);
-}
-
 CLEFT_UTIL_COLD bool cleft_str_eq_ci(const char *a, const char *b) {
-    while (*a != '\0' && *b != '\0') {
-        if (cleft_ascii_lower((unsigned char)*a) != cleft_ascii_lower((unsigned char)*b)) {
-            return false;
-        }
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
+    return cleft_str_eq_ci_n(a, strlen(a), b);
 }
 
 CLEFT_UTIL_COLD bool cleft_str_eq_ci_n(const char *a, size_t alen, const char *b) {
@@ -1233,12 +1178,10 @@ CLEFT_UTIL_COLD bool cleft_str_eq_ci_n(const char *a, size_t alen, const char *b
 }
 
 CLEFT_UTIL_COLD bool cleft_str_prefix_ci(const char *s, const char *pref) {
-    while (*pref != '\0') {
-        if (*s == '\0' || cleft_ascii_lower((unsigned char)*s) != cleft_ascii_lower((unsigned char)*pref)) {
+    for (; *pref != '\0'; s++, pref++) {
+        if (cleft_ascii_lower((unsigned char)*s) != cleft_ascii_lower((unsigned char)*pref)) {
             return false;
         }
-        s++;
-        pref++;
     }
     return true;
 }
@@ -1247,9 +1190,16 @@ CLEFT_UTIL_COLD bool cleft_vec_grow(void **ptr, size_t *cap, size_t need, size_t
     if (need <= *cap) {
         return true;
     }
-    size_t ncap = *cap == 0 ? init_cap : *cap * 2;
+    size_t ncap = *cap == 0 ? init_cap : *cap;
     while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = need;
+            break;
+        }
         ncap *= 2;
+    }
+    if (elem_sz > 1 && ncap > SIZE_MAX / elem_sz) {
+        return false;
     }
     void *np = realloc(*ptr, ncap * elem_sz);
     if (np == NULL) {
@@ -1263,7 +1213,9 @@ CLEFT_UTIL_COLD bool cleft_vec_grow(void **ptr, size_t *cap, size_t need, size_t
 CLEFT_UTIL_COLD char *cleft_strdup_n(const char *s, size_t len) {
     char *copy = malloc(len + 1);
     if (copy != NULL) {
-        memcpy(copy, s, len);
+        if (len > 0) {
+            memcpy(copy, s, len);
+        }
         copy[len] = '\0';
     }
     return copy;
@@ -1298,19 +1250,14 @@ CLEFT_UTIL_COLD int cleft_parse_git_bool(const char *v, bool allow_unit_suffix) 
     if (*v == '\0') {
         return 0;
     }
-    static const char *const k_true[3] = {"true", "yes", "on"};
-    static const char *const k_false[3] = {"false", "no", "off"};
-    for (int i = 0; i < 3; i++) {
-        if (cleft_str_eq_ci(v, k_true[i])) {
-            return 1;
-        }
-        if (cleft_str_eq_ci(v, k_false[i])) {
-            return 0;
-        }
+    static const char *const k_words[6] = {"false", "no", "off", "true", "yes", "on"};
+    int idx = cleft_str_index(v, k_words, 6, true);
+    if (idx >= 0) {
+        return idx >= 3 ? 1 : 0;
     }
     errno = 0;
     char *endp = NULL;
-    long long n = strtoll(v, &endp, 0);
+    long n = strtol(v, &endp, 0);
     if (endp != v && errno == 0) {
         if (allow_unit_suffix && *endp != '\0' && strchr("kKmMgG", *endp) != NULL) {
             endp++;
@@ -1332,8 +1279,8 @@ CLEFT_UTIL_COLD bool cleft_resolve_tilde_path(const char *raw_path, const char *
             if (raw_path[1] == '/') {
                 return cleft_path_join(out, out_sz, home, raw_path + 2) == CLEFT_OK;
             }
-            cleft_copy_cstr(out, out_sz, home);
-            return true;
+            raw_path = home;
+            goto copy_raw;
         }
         if (require_home) {
             return false;
@@ -1347,6 +1294,450 @@ CLEFT_UTIL_COLD bool cleft_resolve_tilde_path(const char *raw_path, const char *
             return false;
         }
     }
+copy_raw:
     cleft_copy_cstr(out, out_sz, raw_path);
     return true;
+}
+
+const char *cleft_getenv_nonempty(const char *name) {
+    const char *v = getenv(name);
+    return (v != NULL && v[0] != '\0') ? v : NULL;
+}
+
+CLEFT_UTIL_COLD int cleft_str_index(const char *s, const char *const *list, size_t n, bool icase) {
+    for (size_t i = 0; i < n; i++) {
+        if (icase ? cleft_str_eq_ci(s, list[i]) : strcmp(s, list[i]) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+bool cleft_path_join_rel(const char *base_dir, const char *rel, char *out, size_t out_sz) {
+    if (rel[0] == '/') {
+        size_t len = strlen(rel);
+        if (len >= out_sz) {
+            return false;
+        }
+        memcpy(out, rel, len + 1);
+        return true;
+    }
+    return cleft_path_join(out, out_sz, base_dir, rel) == CLEFT_OK;
+}
+
+bool cleft_path_is_abs_or_tilde(const char *p) {
+    return p != NULL && (p[0] == '/' || (p[0] == '~' && (p[1] == '/' || p[1] == '\0')));
+}
+
+CLEFT_UTIL_COLD bool cleft_joined_stat(const char *dir, const char *name, struct stat *st_out, bool follow) {
+    char *p = cleft_path_join_alloc(dir, name);
+    if (p == NULL) {
+        return false;
+    }
+    struct stat st;
+    bool ok = (follow ? stat(p, &st) : lstat(p, &st)) == 0;
+    free(p);
+    if (ok && st_out != NULL) {
+        *st_out = st;
+    }
+    return ok;
+}
+
+CLEFT_UTIL_COLD int cleft_joined_unlink(const char *dir, const char *name) {
+    char *p = cleft_path_join_alloc(dir, name);
+    if (p == NULL) {
+        return CLEFT_ERR_FORMAT;
+    }
+    int rc = (unlink(p) != 0 && errno != ENOENT) ? CLEFT_ERR_IO : CLEFT_OK;
+    free(p);
+    return rc;
+}
+
+CLEFT_UTIL_COLD __attribute__((noinline)) int cleft_read_joined_file(const char *dir, const char *name, uint8_t **out_data, size_t *out_len) {
+    char *p = cleft_path_join_alloc(dir, name);
+    if (p == NULL) {
+        return errno == ENOMEM ? CLEFT_ERR_NOMEM : CLEFT_ERR_FORMAT;
+    }
+    int rc = cleft_read_entire_file(p, out_data, out_len);
+    int *ep = &errno;
+    int saved = *ep;
+    free(p);
+    *ep = saved;
+    return rc;
+}
+
+CLEFT_UTIL_COLD __attribute__((noinline)) char *cleft_read_joined_trimmed_alloc(const char *dir, const char *name) {
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    if (cleft_read_joined_file(dir, name, &raw, &len) != CLEFT_OK) {
+        return NULL;
+    }
+    cleft_trim_ws_end((char *)raw);
+    return (char *)raw;
+}
+
+CLEFT_UTIL_COLD void cleft_oid_zero_hex(cleft_hash_alg alg, char *out) {
+    size_t n = cleft_oid_hexsz(alg);
+    memset(out, '0', n);
+    out[n] = '\0';
+}
+
+bool cleft_lines_contain(const char *buf, size_t buf_len, const char *item, size_t item_len) {
+    size_t pos = 0;
+    while (pos < buf_len) {
+        const char *nl = memchr(buf + pos, '\n', buf_len - pos);
+        size_t elen = nl != NULL ? (size_t)(nl - (buf + pos)) : (buf_len - pos);
+        if (elen == item_len && memcmp(buf + pos, item, item_len) == 0) {
+            return true;
+        }
+        pos += elen + 1;
+    }
+    return false;
+}
+
+void cleft_ascii_tolower_buf(char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        s[i] = (char)cleft_ascii_lower((unsigned char)s[i]);
+    }
+}
+
+CLEFT_UTIL_COLD bool cleft_xdg_git_path(const char *name, char *out, size_t out_sz) {
+    const char *xdg = cleft_getenv_nonempty("XDG_CONFIG_HOME");
+    const char *base = xdg != NULL ? xdg : cleft_getenv_nonempty("HOME");
+    return base != NULL &&
+           cleft_path_join(out, out_sz, base, xdg != NULL ? "git" : ".config/git") == CLEFT_OK &&
+           cleft_path_join(out, out_sz, out, name) == CLEFT_OK;
+}
+
+CLEFT_UTIL_COLD bool cleft_is_dot_dir(const char *name) {
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+CLEFT_UTIL_COLD __attribute__((noinline)) DIR *cleft_opendir_joined(const char *dir, const char *name, char *path_out, size_t path_sz) {
+    if (path_out != NULL) {
+        return cleft_path_join(path_out, path_sz, dir, name) == CLEFT_OK ? opendir(path_out) : NULL;
+    }
+    char *p = cleft_path_join_alloc(dir, name);
+    DIR *d = p != NULL ? opendir(p) : NULL;
+    free(p);
+    return d;
+}
+
+CLEFT_UTIL_COLD __attribute__((noinline)) const char *cleft_readdir_joined(DIR *d, const char *dir, char *path_out, size_t path_sz) {
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!cleft_is_dot_dir(ent->d_name) &&
+            cleft_path_join(path_out, path_sz, dir, ent->d_name) == CLEFT_OK) {
+            return ent->d_name;
+        }
+    }
+    return NULL;
+}
+
+CLEFT_UTIL_COLD const char *cleft_strip_key_prefix(const char *s, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (strncmp(s, prefix, plen) != 0) {
+        return NULL;
+    }
+    s += plen;
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
+    return s;
+}
+
+static CLEFT_UTIL_COLD char *read_symref_raw(const char *dir, const char *name, const char **target_out) {
+    char *raw = cleft_read_joined_trimmed_alloc(dir, name);
+    if (raw == NULL) {
+        return NULL;
+    }
+    const char *t = cleft_strip_key_prefix(raw, "ref:");
+    if (t == NULL || t[0] == '\0') {
+        free(raw);
+        errno = 0;
+        return NULL;
+    }
+    *target_out = t;
+    return raw;
+}
+
+CLEFT_UTIL_COLD bool cleft_read_symref_joined(const char *dir, const char *name, char *out, size_t out_sz) {
+    const char *t = NULL;
+    char *raw = read_symref_raw(dir, name, &t);
+    if (raw == NULL) {
+        return false;
+    }
+    if (out != NULL) {
+        cleft_copy_cstr(out, out_sz, t);
+    }
+    free(raw);
+    return true;
+}
+
+CLEFT_UTIL_COLD bool cleft_read_head_symref(const char *git_dir, char *short_out, size_t short_sz, char *full_out, size_t full_sz) {
+    if (short_out != NULL && short_sz > 0) {
+        short_out[0] = '\0';
+    }
+    if (full_out != NULL && full_sz > 0) {
+        full_out[0] = '\0';
+    }
+    const char *target = NULL;
+    char *raw = read_symref_raw(git_dir, "HEAD", &target);
+    if (raw == NULL) {
+        return false;
+    }
+    if (full_out != NULL) {
+        cleft_copy_cstr(full_out, full_sz, target);
+    }
+    bool ok = short_out != NULL && strncmp(target, "refs/heads/", 11) == 0 &&
+              target[11] != '\0' && strlen(target + 11) < short_sz;
+    if (ok) {
+        cleft_copy_cstr(short_out, short_sz, target + 11);
+    }
+    free(raw);
+    return ok;
+}
+
+CLEFT_UTIL_COLD void cleft_flush_buf_stdout(cleft_buf *b) {
+    if (b->data != NULL) {
+        size_t ignored = fwrite(b->data, 1, b->len, stdout);
+        (void)ignored;
+    }
+    cleft_buf_free(b);
+}
+
+CLEFT_UTIL_COLD bool cleft_resolve_admin_wt_root(const char *admin, unsigned flags, char *wt_root, size_t wt_sz) {
+    if ((flags & 8u) != 0u) {
+        char *lraw = cleft_read_joined_trimmed_alloc(admin, "locked");
+        bool init_lock = lraw != NULL && strcmp(lraw, "initializing") == 0;
+        free(lraw);
+        if (init_lock) {
+            return false;
+        }
+    }
+    char *raw = cleft_read_joined_trimmed_alloc(admin, "gitdir");
+    if (raw == NULL) {
+        return false;
+    }
+    bool is_rel = raw[0] != '/';
+    bool ok = raw[0] != '\0' && cleft_path_join_rel(admin, raw, wt_root, wt_sz);
+    free(raw);
+    struct stat dg_st;
+    if (!ok || ((flags & 2u) != 0u && lstat(wt_root, &dg_st) != 0) ||
+        cleft_path_dirname(wt_root, wt_root, wt_sz) != CLEFT_OK) {
+        return false;
+    }
+    if ((is_rel && (flags & 1u) != 0u) || (!is_rel && (flags & 4u) != 0u)) {
+        int rrc = cleft_path_realpath(wt_root, wt_root, wt_sz);
+        if (is_rel && rrc != CLEFT_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CLEFT_UTIL_COLD bool cleft_path_step_parent(char *buf, size_t sz) {
+    size_t old_len = strlen(buf);
+    return !(old_len == 1 && buf[0] == '/') &&
+           cleft_path_dirname(buf, buf, sz) == CLEFT_OK &&
+           strlen(buf) != old_len;
+}
+
+CLEFT_UTIL_COLD int cleft_run_git_capture(const char *cwd, const char *const *argv, bool silence_err, cleft_buf *out) {
+    cleft_buf eb;
+    cleft_buf_init(&eb);
+    int rc = cleft_run_git(cwd, argv, out, silence_err ? &eb : NULL, NULL, 0);
+    cleft_buf_free(&eb);
+    return rc;
+}
+
+CLEFT_UTIL_COLD bool cleft_run_git_trimmed(const char *cwd, const char *const *argv, bool silence_err, cleft_buf *out) {
+    cleft_buf_reset(out);
+    if (cleft_run_git_capture(cwd, argv, silence_err, out) != 0 || out->len == 0) {
+        return false;
+    }
+    cleft_trim_ws_end(out->data);
+    out->len = strlen(out->data);
+    return out->len > 0;
+}
+
+CLEFT_UTIL_COLD int cleft_scan_packed_refs(const char *common_dir, const char *refname, int mode, int alg, cleft_oid *oid_out) {
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    int rc = cleft_read_joined_file(common_dir, "packed-refs", &raw, &len);
+    if (rc != CLEFT_OK) {
+        return rc;
+    }
+    size_t rlen = strlen(refname);
+    size_t pos = 0;
+    int found = CLEFT_ERR_NOTFOUND;
+    const uint8_t *line = NULL;
+    size_t l = 0;
+    while (cleft_next_line(raw, len, &pos, &line, &l)) {
+        if (l == 0 || line[0] == '#' || line[0] == '^') {
+            continue;
+        }
+        const uint8_t *sp = memchr(line, ' ', l);
+        if (sp == NULL) {
+            continue;
+        }
+        size_t hlen = (size_t)(sp - line);
+        const char *ref = (const char *)(sp + 1);
+        size_t clen = l - hlen - 1;
+        bool match = false;
+        if (mode == 0) {
+            if (clen == rlen && memcmp(ref, refname, rlen) == 0) {
+                cleft_hash_alg a = alg != 0 ? (cleft_hash_alg)alg
+                    : (hlen == CLEFT_OID_SHA256_RAWSZ * 2 ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1);
+                match = cleft_oid_from_hex((const char *)line, hlen, a, oid_out) == CLEFT_OK;
+            }
+        } else if (mode == 1) {
+            size_t m = clen < rlen ? clen : rlen;
+            match = clen != rlen && memcmp(ref, refname, m) == 0 &&
+                    (clen > rlen ? ref[m] : refname[m]) == '/';
+        } else {
+            match = clen >= rlen && memcmp(ref, refname, rlen) == 0;
+        }
+        if (match) {
+            found = CLEFT_OK;
+            break;
+        }
+    }
+    free(raw);
+    return found;
+}
+
+CLEFT_UTIL_COLD bool cleft_has_complex_wildmatch(const char *p, size_t len, bool icase) {
+    bool in_b = false;
+    for (size_t i = 0; i < len; i++) {
+        char c = p[i];
+        if (icase && c == '[') {
+            return true;
+        }
+        if (c == '\\') {
+            if (i + 1 >= len || p[++i] == '/') {
+                return true;
+            }
+        } else if (c == '/' && i + 1 < len && p[i + 1] == '/') {
+            return true;
+        } else if (!in_b) {
+            if (c == '[') {
+                in_b = true;
+                if (i + 1 < len && (p[i + 1] == '!' || p[i + 1] == '^')) {
+                    i++;
+                }
+                if (i + 1 < len && p[i + 1] == ']') {
+                    i++;
+                }
+            }
+        } else if (c == '/' || (c == '[' && i + 1 < len && (p[i + 1] == ':' || p[i + 1] == '=' || p[i + 1] == '.'))) {
+            return true;
+        } else if (c == ']') {
+            in_b = false;
+        }
+    }
+    return false;
+}
+
+CLEFT_UTIL_COLD void cleft_free_pattern_rules(cleft_pattern_rule *rules, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        free(rules[i].pat);
+    }
+    free(rules);
+}
+
+CLEFT_UTIL_COLD int cleft_parse_pattern_rules(
+    const uint8_t *raw,
+    size_t len,
+    unsigned flags,
+    cleft_pattern_rule **rules_out,
+    size_t *count_out,
+    bool *has_empty_slash_out
+) {
+    bool sparse = (flags & CLEFT_RULE_SPARSE_MODE) != 0u;
+    *rules_out = NULL;
+    *count_out = 0;
+    if (has_empty_slash_out != NULL) {
+        *has_empty_slash_out = false;
+    }
+    cleft_pattern_rule *rules = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i = (sparse && len >= 3 && raw[0] == 0xefu && raw[1] == 0xbbu && raw[2] == 0xbfu) ? 3 : 0;
+    const uint8_t *lp = NULL;
+    size_t l = 0;
+    while (cleft_next_line(raw, len, &i, &lp, &l)) {
+        while (l > 0 && (lp[l - 1] == ' ' || (!sparse && lp[l - 1] == '\t'))) {
+            size_t bs = 0;
+            while (bs + 1 < l && lp[l - 2 - bs] == '\\') {
+                bs++;
+            }
+            if ((bs & 1u) != 0u) {
+                break;
+            }
+            l--;
+        }
+        if (l == 0 || lp[0] == '#' || (!sparse && l >= CLEFT_PATH_MAX)) {
+            continue;
+        }
+        bool negated = lp[0] == '!';
+        if (negated || (!sparse && l >= 2 && lp[0] == '\\' && (lp[1] == '#' || lp[1] == '!'))) {
+            lp++;
+            l--;
+        }
+        if (l == 0) {
+            continue;
+        }
+        bool dir_only = lp[l - 1] == '/';
+        if (dir_only) {
+            do {
+                l--;
+            } while (!sparse && l > 0 && lp[l - 1] == '/');
+        }
+        bool leading_slash = l > 0 && lp[0] == '/';
+        if (leading_slash) {
+            do {
+                lp++;
+                l--;
+            } while (!sparse && l > 0 && lp[0] == '/');
+        }
+        if (l == 0) {
+            if (has_empty_slash_out != NULL) {
+                *has_empty_slash_out = true;
+            }
+            continue;
+        }
+        char *pat = cleft_strdup_n((const char *)lp, l);
+        if (pat == NULL || !cleft_vec_grow((void **)&rules, &cap, count + 1, sizeof(*rules), 32)) {
+            free(pat);
+            if (!sparse) {
+                cleft_free_pattern_rules(rules, count);
+                return CLEFT_ERR_NOMEM;
+            }
+            break;
+        }
+        if (!sparse) {
+            size_t cl = 0;
+            for (size_t k = 0; k < l; k++) {
+                if (pat[k] == '\\' && k + 1 < l && (pat[k + 1] == ' ' || pat[k + 1] == '\t')) {
+                    k++;
+                }
+                pat[cl++] = pat[k];
+            }
+            pat[l = cl] = '\0';
+        }
+        if ((flags & CLEFT_RULE_IGNORE_CASE) != 0u) {
+            cleft_ascii_tolower_buf(pat, l);
+        }
+        cleft_pattern_rule *r = &rules[count++];
+        r->pat = pat;
+        r->pat_len = l;
+        r->negated = negated;
+        r->leading_slash = leading_slash;
+        r->anchored = leading_slash || memchr(pat, '/', l) != NULL;
+        r->dir_only = dir_only;
+    }
+    *rules_out = rules;
+    *count_out = count;
+    return CLEFT_OK;
 }
