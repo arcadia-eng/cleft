@@ -23,6 +23,7 @@ typedef struct {
     bool has_worktree_rel_include;
     bool has_custom_fetch;
     bool ignore_stat;
+    bool has_invalid_config;
     char default_remote[256];
 } cleft_config_extra;
 

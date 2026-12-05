@@ -1920,4 +1920,82 @@ assert open(sys.argv[1], "rb").read() == b"one\r\n"
 PY
 pass "57 ignoreStat, reset-reflog, HEAD-reflog, :/msg, UTF-8 BOM, POSIX includeIf, symlink hooks, remote HEAD simple, custom-fetch refs/"
 
+# 58. invalid config bool/autocrlf, bare linked-wt -B reflog, idempotent -B reflog, logAllRefUpdates=false HEAD log, mirror clone tracking, unwritable reflog, config.lock upstream
+REPO_R58="$TMP_ROOT/repo_r58"
+mkdir -p "$REPO_R58"
+git -C "$REPO_R58" init -b main -q
+printf 'one\n' > "$REPO_R58/a.txt"
+git -C "$REPO_R58" add a.txt && git -C "$REPO_R58" commit -q -m "c1"
+git -C "$REPO_R58" branch repeat58 HEAD
+printf 'two\n' > "$REPO_R58/a.txt"
+git -C "$REPO_R58" commit -q -am "c2"
+
+git -C "$REPO_R58" config core.autocrlf auto
+set +e
+"$CLEFT_BIN" -C "$REPO_R58" add -q -b bad_ac58 "$TMP_ROOT/wt_r58_ac" HEAD 2>/dev/null
+RC_R58_AC=$?
+set -e
+git -C "$REPO_R58" config --unset core.autocrlf
+assert_eq "$RC_R58_AC" "128" "invalid core.autocrlf=auto must fail with exit 128"
+! git -C "$REPO_R58" rev-parse --verify -q refs/heads/bad_ac58 >/dev/null || fail "invalid core.autocrlf must not create branch"
+
+git -C "$REPO_R58" config core.filemode bogusbool
+set +e
+"$CLEFT_BIN" -C "$REPO_R58" add -q -b bad_fm58 "$TMP_ROOT/wt_r58_fm" HEAD 2>/dev/null
+RC_R58_FM=$?
+set -e
+git -C "$REPO_R58" config --unset core.filemode
+assert_eq "$RC_R58_FM" "128" "invalid boolean config must fail with exit 128"
+! git -C "$REPO_R58" rev-parse --verify -q refs/heads/bad_fm58 >/dev/null || fail "invalid boolean config must not create branch"
+
+"$CLEFT_BIN" -C "$REPO_R58" add -q -B repeat58 "$TMP_ROOT/wt_r58_rep1" main
+git -C "$REPO_R58" worktree remove -f "$TMP_ROOT/wt_r58_rep1"
+"$CLEFT_BIN" -C "$REPO_R58" add -q -B repeat58 "$TMP_ROOT/wt_r58_rep2" main
+R58_REP_LINES="$(wc -l < "$REPO_R58/.git/logs/refs/heads/repeat58" | tr -d ' ')"
+assert_eq "$R58_REP_LINES" "2" "repeated -B with unchanged OID must not append duplicate reflog entry"
+
+git -C "$REPO_R58" config core.logAllRefUpdates false
+"$CLEFT_BIN" -C "$REPO_R58" add -q -b noheadlog58 "$TMP_ROOT/wt_r58_nhl" HEAD
+[ ! -e "$REPO_R58/.git/worktrees/wt_r58_nhl/logs/HEAD" ] || fail "core.logAllRefUpdates=false must not create worktree logs/HEAD"
+git -C "$REPO_R58" config --unset core.logAllRefUpdates
+
+BARE_R58="$TMP_ROOT/bare_r58.git"
+git clone -q --bare "$REPO_R58" "$BARE_R58"
+git -C "$BARE_R58" worktree add -q "$TMP_ROOT/wt_r58_b0" main
+"$CLEFT_BIN" -C "$TMP_ROOT/wt_r58_b0" add -q -B bfeat58 "$TMP_ROOT/wt_r58_b1" HEAD~1
+[ -f "$BARE_R58/logs/refs/heads/bfeat58" ] || fail "bare-clone linked worktree -B must create branch reflog"
+
+MIRROR_R58="$TMP_ROOT/mirror_r58.git"
+git clone -q --mirror "$REPO_R58" "$MIRROR_R58"
+git -C "$MIRROR_R58" worktree add -q "$TMP_ROOT/wt_r58_m0" main
+"$CLEFT_BIN" -C "$TMP_ROOT/wt_r58_m0" add -q -b task58 "$TMP_ROOT/wt_r58_m1" main
+assert_eq "$(git -C "$MIRROR_R58" config --get branch.task58.remote)" "origin" "mirror clone -b task wt main must set remote"
+assert_eq "$(git -C "$MIRROR_R58" config --get branch.task58.merge)" "refs/heads/main" "mirror clone -b task wt main must set merge"
+
+if [ "$(id -u)" -ne 0 ]; then
+    git -C "$REPO_R58" branch locklog58 HEAD~1
+    OLD_R58_LL="$(git -C "$REPO_R58" rev-parse locklog58)"
+    chmod 444 "$REPO_R58/.git/logs/refs/heads/locklog58"
+    set +e
+    "$CLEFT_BIN" -C "$REPO_R58" add -q -B locklog58 "$TMP_ROOT/wt_r58_ll" main 2>/dev/null
+    RC_R58_LL=$?
+    set -e
+    chmod 644 "$REPO_R58/.git/logs/refs/heads/locklog58"
+    [ "$RC_R58_LL" -ne 0 ] || fail "unwritable branch reflog must fail -B"
+    assert_eq "$(git -C "$REPO_R58" rev-parse locklog58)" "$OLD_R58_LL" "unwritable reflog must not move branch"
+    [ ! -e "$TMP_ROOT/wt_r58_ll" ] || fail "unwritable reflog must not leave worktree behind"
+fi
+
+CLONE_R58="$TMP_ROOT/clone_r58"
+git clone -q "$REPO_R58" "$CLONE_R58"
+touch "$CLONE_R58/.git/config.lock"
+set +e
+"$CLEFT_BIN" -C "$CLONE_R58" add -q -b locked58 "$TMP_ROOT/wt_r58_cfglock" origin/main 2>/dev/null
+RC_R58_CL=$?
+set -e
+rm -f "$CLONE_R58/.git/config.lock"
+[ "$RC_R58_CL" -ne 0 ] || fail "config.lock during upstream setup must fail"
+[ ! -e "$TMP_ROOT/wt_r58_cfglock" ] || fail "config.lock failure must not leave worktree behind"
+pass "58 invalid config, bare linked-wt reflog, idempotent -B, logAllRefUpdates=false HEAD log, mirror tracking, unwritable reflog, config.lock"
+
 printf "\nAll %d parity test groups passed!\n" "$PASSED"
