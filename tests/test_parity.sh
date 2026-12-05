@@ -1728,13 +1728,20 @@ v = [struct.unpack(">I", open(p, "rb").read(8)[4:8])[0] for p in sys.argv[1:]]
 assert v == [2, 4, 3], v
 PY
 
-printf '[worktree]\n\tuseRelativePaths =\n' >> "$REPO_R55/.git/config"
-"$CLEFT_BIN" -C "$REPO_R55" add -q -b bool1 "$TMP_ROOT/wt_r55_b1" HEAD
-grep -q '^gitdir: /' "$TMP_ROOT/wt_r55_b1/.git" || fail "empty = must be false"
-printf '[worktree]\n\tuseRelativePaths = 2\n' >> "$REPO_R55/.git/config"
-"$CLEFT_BIN" -C "$REPO_R55" add -q -b bool2 "$TMP_ROOT/wt_r55_b2" HEAD
-grep -q '^gitdir: \.\./' "$TMP_ROOT/wt_r55_b2/.git" || fail "non-zero int must be true"
-printf '[worktree]\n\tuseRelativePaths = 0\n' >> "$REPO_R55/.git/config"
+REPO_R55_BOOL="$TMP_ROOT/repo_r55_bool"
+git init -q -b main "$REPO_R55_BOOL"
+printf 'hello\n' > "$REPO_R55_BOOL/f.txt"
+ln -s f.txt "$REPO_R55_BOOL/link.txt"
+git -C "$REPO_R55_BOOL" add f.txt link.txt
+git -C "$REPO_R55_BOOL" commit -q -m init
+printf '[core]\n\tsymlinks =\n' >> "$REPO_R55_BOOL/.git/config"
+B1_JSON="$("$CLEFT_BIN" -C "$REPO_R55_BOOL" add --json -b bool1 "$TMP_ROOT/wt_r55_b1" HEAD)"
+printf '%s' "$B1_JSON" | grep -q '"backend":"cleft"' || fail "bool1 must run on cleft backend: $B1_JSON"
+test ! -L "$TMP_ROOT/wt_r55_b1/link.txt" && test -f "$TMP_ROOT/wt_r55_b1/link.txt" || fail "empty = must be false"
+printf '[core]\n\tsymlinks = 2\n' >> "$REPO_R55_BOOL/.git/config"
+B2_JSON="$("$CLEFT_BIN" -C "$REPO_R55_BOOL" add --json -b bool2 "$TMP_ROOT/wt_r55_b2" HEAD)"
+printf '%s' "$B2_JSON" | grep -q '"backend":"cleft"' || fail "bool2 must run on cleft backend: $B2_JSON"
+test -L "$TMP_ROOT/wt_r55_b2/link.txt" || fail "non-zero int must be true"
 
 mkdir -p "$REPO_R55/sub/deep"
 set +e
