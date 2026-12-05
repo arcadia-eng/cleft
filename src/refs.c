@@ -315,6 +315,12 @@ CLEFT_REF_COLD int cleft_refs_resolve_commitish(
     const char *caret = strchr(spec, '^');
     cleft_oid base_oid;
     if (tilde != NULL && caret == NULL) {
+        char sh_path[CLEFT_PATH_MAX];
+        struct stat sh_st;
+        if (cleft_path_join(sh_path, sizeof(sh_path), common_dir, "shallow") == CLEFT_OK &&
+            stat(sh_path, &sh_st) == 0 && sh_st.st_size > 0) {
+            goto fallback_git;
+        }
         size_t base_len = (size_t)(tilde - spec);
         char base_name[CLEFT_PATH_MAX];
         if (base_len == 0 || base_len >= sizeof(base_name)) {
@@ -380,7 +386,8 @@ fallback_git:
 }
 
 CLEFT_REF_COLD bool cleft_refs_is_valid_branch_name(const char *branch) {
-    if (branch == NULL || branch[0] == '\0' || branch[0] == '-' || strcmp(branch, "@") == 0) {
+    if (branch == NULL || branch[0] == '\0' || branch[0] == '-' ||
+        strcmp(branch, "@") == 0 || strcmp(branch, "HEAD") == 0) {
         return false;
     }
     size_t len = strlen(branch);
@@ -506,7 +513,7 @@ CLEFT_REF_COLD bool cleft_refs_branch_exists(const char *common_dir, const char 
     return false;
 }
 
-static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_ref, int mode) {
+static CLEFT_REF_COLD bool read_symref_target(const char *path, char *out, size_t out_sz) {
     uint8_t *raw = NULL;
     size_t len = 0;
     if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
@@ -518,16 +525,59 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_r
     buf[cp] = '\0';
     free(raw);
     trim_right_ws(buf);
-    const char *p = buf;
+    if (strncmp(buf, "ref:", 4) != 0) {
+        return false;
+    }
+    const char *t = buf + 4;
+    while (*t == ' ' || *t == '\t') {
+        t++;
+    }
+    if (t[0] == '\0') {
+        return false;
+    }
+    if (out != NULL && out_sz > 0) {
+        snprintf(out, out_sz, "%s", t);
+    }
+    return true;
+}
+
+CLEFT_REF_COLD bool cleft_refs_is_symref(const char *common_dir, const char *full_ref) {
+    char path[CLEFT_PATH_MAX];
+    if (cleft_path_join(path, sizeof(path), common_dir, full_ref) != CLEFT_OK) {
+        return false;
+    }
+    return read_symref_target(path, NULL, 0);
+}
+
+static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *path, const char *full_ref, int mode) {
     if (mode == 1) {
-        if (strncmp(buf, "ref:", 4) != 0) {
+        char cur[CLEFT_PATH_MAX];
+        if (!read_symref_target(path, cur, sizeof(cur))) {
             return false;
         }
-        p = buf + 4;
-        while (*p == ' ' || *p == '\t') {
-            p++;
+        for (int depth = 0; depth < 16; depth++) {
+            char next_path[CLEFT_PATH_MAX];
+            char next_ref[CLEFT_PATH_MAX];
+            if (cleft_path_join(next_path, sizeof(next_path), common_dir, cur) != CLEFT_OK ||
+                !read_symref_target(next_path, next_ref, sizeof(next_ref))) {
+                break;
+            }
+            snprintf(cur, sizeof(cur), "%s", next_ref);
         }
-    } else if (mode == 2) {
+        return strcmp(cur, full_ref) == 0;
+    }
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
+        return false;
+    }
+    char buf[CLEFT_PATH_MAX];
+    size_t cp = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+    memcpy(buf, raw, cp);
+    buf[cp] = '\0';
+    free(raw);
+    trim_right_ws(buf);
+    if (mode == 2) {
         if (buf[0] == '\0') {
             return false;
         }
@@ -535,7 +585,7 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *path, const char *full_r
             return strncmp(full_ref, "refs/heads/", 11) == 0 && strcmp(buf, full_ref + 11) == 0;
         }
     }
-    return strcmp(p, full_ref) == 0;
+    return strcmp(buf, full_ref) == 0;
 }
 
 static CLEFT_REF_COLD bool update_refs_matches(const char *path, const char *full_ref) {
@@ -572,7 +622,7 @@ static CLEFT_REF_COLD bool update_refs_matches(const char *path, const char *ful
     return matched;
 }
 
-static CLEFT_REF_COLD bool gitdir_uses_ref(const char *wt_gitdir, const char *full_ref) {
+static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref) {
     static const char *const files[4] = {
         "HEAD",
         "rebase-merge/head-name",
@@ -583,7 +633,7 @@ static CLEFT_REF_COLD bool gitdir_uses_ref(const char *wt_gitdir, const char *fu
     char p[CLEFT_PATH_MAX];
     for (size_t i = 0; i < 4; i++) {
         if (cleft_path_join(p, sizeof(p), wt_gitdir, files[i]) == CLEFT_OK &&
-            ref_file_matches(p, full_ref, modes[i])) {
+            ref_file_matches(common_dir, p, full_ref, modes[i])) {
             return true;
         }
     }
@@ -598,7 +648,7 @@ CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(
     char *holder_out,
     size_t holder_sz
 ) {
-    if (check_main_head && gitdir_uses_ref(common_dir, full_ref)) {
+    if (check_main_head && gitdir_uses_ref(common_dir, common_dir, full_ref)) {
         if (holder_out != NULL && holder_sz > 0) {
             (void)cleft_path_dirname(common_dir, holder_out, holder_sz);
         }
@@ -621,7 +671,7 @@ CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(
         if (cleft_path_join(sub, sizeof(sub), wt_dir, ent->d_name) != CLEFT_OK) {
             continue;
         }
-        if (gitdir_uses_ref(sub, full_ref)) {
+        if (gitdir_uses_ref(common_dir, sub, full_ref)) {
             if (holder_out != NULL && holder_sz > 0) {
                 snprintf(holder_out, holder_sz, "%s", ent->d_name);
             }

@@ -992,9 +992,7 @@ git -C "$REPO_DEL" commit -q -m "c2"
 BAD_BLOB="$(git -C "$REPO_DEL" rev-parse HEAD:bad.txt)"
 rm -f "$REPO_DEL/bad.txt"
 rm -f "$REPO_DEL/.git/objects/${BAD_BLOB:0:2}/${BAD_BLOB:2}"
-mkdir -p "$REPO_DEL/.git/hooks"
-printf '#!/bin/sh\nexit 0\n' > "$REPO_DEL/.git/hooks/reference-transaction"
-chmod +x "$REPO_DEL/.git/hooks/reference-transaction"
+git -C "$REPO_DEL" config worktree.useRelativePaths true
 if "$CLEFT_BIN" -C "$REPO_DEL" add -q -b orphan_branch "$TMP_ROOT/wt_del_fail" HEAD 2>/dev/null; then
     fail "materialization with missing ODB blob must fail"
 fi
@@ -1024,9 +1022,7 @@ assert_clean_worktree "$TMP_ROOT/wt_wc2" "filtered worktreeConfig + long lock re
 if git -C "$TMP_ROOT/wt_wc2" config --worktree --get core.worktree >/dev/null 2>&1; then
     fail "core.worktree must be stripped when copying config.worktree"
 fi
-if git -C "$TMP_ROOT/wt_wc2" config --worktree --get core.bare >/dev/null 2>&1; then
-    fail "core.bare must be stripped when copying config.worktree"
-fi
+assert_eq "$(git -C "$TMP_ROOT/wt_wc2" config --worktree --get core.bare)" "false" "core.bare=false must be preserved when copying config.worktree"
 assert_eq "$(git -C "$TMP_ROOT/wt_wc2" config --worktree --get custom.keep)" "yes" "custom worktree config preserved"
 LOCK_FILE_LONG="$(find "$REPO_WC2/.git/worktrees" -name locked | head -n1)"
 python3 - "$LOCK_FILE_LONG" <<'PY'
@@ -1607,5 +1603,219 @@ for p in sys.argv[1:]:
     assert data == b"a\r\nb\r\n", (p, repr(data))
 PY
 pass "53 core.sharedRepository=group, unborn HEAD empty repo, and attr.tree/GIT_ATTR_SOURCE"
+
+# 54. symref alias holder/reset, symlinked .git discovery, @ ambiguity, selectors, shallow, HEAD/-B @{-1}
+REPO_R54="$TMP_ROOT/repo_r54"
+mkdir -p "$REPO_R54"
+git -C "$REPO_R54" init -b main -q
+printf "1\n" > "$REPO_R54/a.txt"
+git -C "$REPO_R54" add a.txt && git -C "$REPO_R54" commit -q -m "c1"
+printf "2\n" > "$REPO_R54/b.txt"
+git -C "$REPO_R54" add b.txt && git -C "$REPO_R54" commit -q -m "c2"
+
+git -C "$REPO_R54" branch release HEAD~1
+git -C "$REPO_R54" symbolic-ref refs/heads/stable refs/heads/release
+git -C "$REPO_R54" worktree add -q "$TMP_ROOT/wt_r54_hold" stable
+set +e
+"$CLEFT_BIN" -C "$REPO_R54" add -q -B release "$TMP_ROOT/wt_r54_fail" HEAD 2>/dev/null
+RC_R54_HOLD=$?
+set -e
+assert_eq "$RC_R54_HOLD" "128" "alias-holder must refuse -B release when stable->release is checked out"
+git -C "$REPO_R54" worktree remove --force "$TMP_ROOT/wt_r54_hold"
+
+"$CLEFT_BIN" -C "$REPO_R54" add -q -B stable "$TMP_ROOT/wt_r54_reset" HEAD
+assert_eq "$(git -C "$REPO_R54" symbolic-ref refs/heads/stable)" "refs/heads/release" "alias-reset preserves symref"
+assert_eq "$(git -C "$REPO_R54" rev-parse refs/heads/release)" "$(git -C "$REPO_R54" rev-parse HEAD)" "alias-reset updates target"
+assert_eq "$(git -C "$TMP_ROOT/wt_r54_reset" symbolic-ref HEAD)" "refs/heads/release" "alias-reset attaches target"
+git -C "$REPO_R54" worktree remove --force "$TMP_ROOT/wt_r54_reset"
+
+git -C "$REPO_R54" branch "release@2" HEAD
+git -C "$REPO_R54" tag "release@2" HEAD~1
+set +e
+"$CLEFT_BIN" -C "$REPO_R54" add -q -B hotfix "$TMP_ROOT/wt_r54_amb" "release@2" 2>/dev/null
+RC_R54_AMB=$?
+set -e
+assert_eq "$RC_R54_AMB" "255" "ambiguous @ branch/tag must exit 255"
+
+set +e
+"$CLEFT_BIN" -C "$REPO_R54" add -q -b HEAD "$TMP_ROOT/wt_r54_head" 2>/dev/null
+RC_R54_HEAD=$?
+set -e
+assert_eq "$RC_R54_HEAD" "128" "-b HEAD must fail 128"
+
+git -C "$REPO_R54" checkout -q -b prev54
+git -C "$REPO_R54" checkout -q main
+"$CLEFT_BIN" -C "$REPO_R54" add -q -B "@{-1}" "$TMP_ROOT/wt_r54_prev" HEAD
+assert_eq "$(git -C "$TMP_ROOT/wt_r54_prev" symbolic-ref HEAD)" "refs/heads/prev54" "-B @{-1} resets previous branch"
+git -C "$REPO_R54" worktree remove --force "$TMP_ROOT/wt_r54_prev"
+
+git -C "$REPO_R54" branch topic54 HEAD~1
+git -C "$REPO_R54" config branch.main.remote .
+git -C "$REPO_R54" config branch.main.merge refs/heads/topic54
+"$CLEFT_BIN" -C "$REPO_R54" add -q "$TMP_ROOT/wt_r54_up" "main@{u}"
+assert_eq "$(git -C "$TMP_ROOT/wt_r54_up" symbolic-ref HEAD)" "refs/heads/topic54" "main@{u} attaches upstream branch"
+git -C "$REPO_R54" worktree remove --force "$TMP_ROOT/wt_r54_up"
+
+"$CLEFT_BIN" -C "$REPO_R54" add -q "$TMP_ROOT/wt_r54_heads" "heads/topic54"
+set +e
+git -C "$TMP_ROOT/wt_r54_heads" symbolic-ref HEAD >/dev/null 2>&1
+RC_R54_HEADS=$?
+set -e
+[ "$RC_R54_HEADS" -ne 0 ] || fail "heads/topic54 must detach HEAD"
+git -C "$REPO_R54" worktree remove --force "$TMP_ROOT/wt_r54_heads"
+
+mkdir -p "$REPO_R54/nested_child"
+git init --bare -q "$TMP_ROOT/r54_child.git"
+ln -s "$TMP_ROOT/r54_child.git" "$REPO_R54/nested_child/.git"
+git -C "$REPO_R54/nested_child" config core.bare false
+printf "child\n" > "$REPO_R54/nested_child/c.txt"
+git -C "$REPO_R54/nested_child" add c.txt && git -C "$REPO_R54/nested_child" commit -q -m "child1"
+"$CLEFT_BIN" -C "$REPO_R54/nested_child" add -q -b cb "$TMP_ROOT/wt_r54_nested" HEAD
+assert_eq "$(git -C "$TMP_ROOT/wt_r54_nested" log -1 --format=%s)" "child1" "symlinked .git dir discovers nested repo"
+
+git -C "$REPO_R54" rev-parse HEAD > "$REPO_R54/.git/shallow"
+set +e
+"$CLEFT_BIN" -C "$REPO_R54" add -q --detach "$TMP_ROOT/wt_r54_sh" HEAD~1 2>/dev/null
+RC_R54_SH=$?
+set -e
+assert_eq "$RC_R54_SH" "128" "shallow repo must reject HEAD~1"
+rm -f "$REPO_R54/.git/shallow"
+pass "54 alias holder/reset, symlinked .git, @ ambiguity, HEAD/-B @{-1}, selectors, and shallow"
+
+# 55. worktree core.bare=false, relative worktree include, onbranch/gitdir globs, admin-id, booleans, ceiling
+REPO_R55="$TMP_ROOT/repo_r55"
+mkdir -p "$REPO_R55"
+git -C "$REPO_R55" init -b main -q
+printf "a\n" > "$REPO_R55/a.txt"
+git -C "$REPO_R55" add a.txt && git -C "$REPO_R55" commit -q -m "c1"
+
+git -C "$REPO_R55" config extensions.worktreeConfig true
+git -C "$REPO_R55" config core.bare true
+git -C "$REPO_R55" config --worktree core.bare false
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b bareok "$TMP_ROOT/wt_r55_bare" HEAD
+git -C "$TMP_ROOT/wt_r55_bare" status -s >/dev/null || fail "worktree-bare must keep core.bare=false"
+git -C "$REPO_R55" config core.bare false
+git -C "$REPO_R55" worktree remove --force "$TMP_ROOT/wt_r55_bare"
+git -C "$REPO_R55" config --worktree core.bare true
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b barestrip "$TMP_ROOT/wt_r55_barestrip" HEAD
+if git -C "$TMP_ROOT/wt_r55_barestrip" config --worktree --get core.bare >/dev/null 2>&1; then
+    fail "core.bare=true must be stripped when copying config.worktree"
+fi
+git -C "$REPO_R55" worktree remove --force "$TMP_ROOT/wt_r55_barestrip"
+
+printf '[index]\n\tversion = 3\n' > "$REPO_R55/.git/extra55.cfg"
+printf '[include]\n\tpath = extra55.cfg\n' > "$REPO_R55/.git/config.worktree"
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b incok "$TMP_ROOT/wt_r55_inc" HEAD
+python3 - "$REPO_R55/.git/worktrees/wt_r55_inc/index" <<'PY'
+import struct, sys
+ver = struct.unpack(">I", open(sys.argv[1], "rb").read(8)[4:8])[0]
+assert ver != 3, ver
+PY
+rm -f "$REPO_R55/.git/config.worktree" "$REPO_R55/.git/extra55.cfg"
+git -C "$REPO_R55" config --unset extensions.worktreeConfig
+
+printf '[index]\n\tversion = 2\n' > "$TMP_ROOT/r55_v2.cfg"
+printf '[index]\n\tversion = 3\n' > "$TMP_ROOT/r55_v3.cfg"
+git -C "$REPO_R55" config "includeIf.onbranch:release-*/.path" "$TMP_ROOT/r55_v2.cfg"
+git -C "$REPO_R55" config "includeIf.gitdir:wt_r55_exact/.path" "$TMP_ROOT/r55_v3.cfg"
+git -C "$REPO_R55" config "includeIf.gitdir:worktrees/QA-Team.path" "$TMP_ROOT/r55_v3.cfg"
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b "release-1/x" "$TMP_ROOT/wt_r55_ob" HEAD
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b gdexact "$TMP_ROOT/wt_r55_exact" HEAD
+"$CLEFT_BIN" -C "$REPO_R55" add -q --detach "$TMP_ROOT/r55_sp/QA Team" HEAD
+python3 - "$REPO_R55/.git/worktrees/wt_r55_ob/index" "$REPO_R55/.git/worktrees/wt_r55_exact/index" "$REPO_R55/.git/worktrees/QA-Team/index" <<'PY'
+import struct, sys
+v = [struct.unpack(">I", open(p, "rb").read(8)[4:8])[0] for p in sys.argv[1:]]
+assert v == [2, 4, 3], v
+PY
+
+printf '[worktree]\n\tuseRelativePaths =\n' >> "$REPO_R55/.git/config"
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b bool1 "$TMP_ROOT/wt_r55_b1" HEAD
+grep -q '^gitdir: /' "$TMP_ROOT/wt_r55_b1/.git" || fail "empty = must be false"
+printf '[worktree]\n\tuseRelativePaths = 2\n' >> "$REPO_R55/.git/config"
+"$CLEFT_BIN" -C "$REPO_R55" add -q -b bool2 "$TMP_ROOT/wt_r55_b2" HEAD
+grep -q '^gitdir: \.\./' "$TMP_ROOT/wt_r55_b2/.git" || fail "non-zero int must be true"
+printf '[worktree]\n\tuseRelativePaths = 0\n' >> "$REPO_R55/.git/config"
+
+mkdir -p "$REPO_R55/sub/deep"
+set +e
+GIT_CEILING_DIRECTORIES="$REPO_R55/sub" "$CLEFT_BIN" -C "$REPO_R55/sub/deep" add -q -b ceil1 "$TMP_ROOT/wt_r55_ceil" HEAD 2>/dev/null
+RC_R55_CEIL=$?
+set -e
+assert_eq "$RC_R55_CEIL" "128" "GIT_CEILING_DIRECTORIES must stop upward discovery"
+pass "55 worktree-bare, worktree-include, onbranch/gitdir, admin-id, booleans, and ceiling"
+
+# 56. target-index-hook, ref-transactions, ORIG_HEAD, shebangless hook+stdin, custom fetch, parallel gitdir
+REPO_R56="$TMP_ROOT/repo_r56"
+mkdir -p "$REPO_R56"
+git -C "$REPO_R56" init -b main -q
+printf "hello\nworld\n" > "$REPO_R56/a.txt"
+git -C "$REPO_R56" add a.txt && git -C "$REPO_R56" commit -q -m "c1"
+
+git -C "$REPO_R56" checkout -q -b withhook
+mkdir -p "$REPO_R56/.hooks"
+printf '#!/bin/sh\necho "T:$1:$2" > "%s"\n' "$TMP_ROOT/r56_pic.log" > "$REPO_R56/.hooks/post-index-change"
+chmod +x "$REPO_R56/.hooks/post-index-change"
+git -C "$REPO_R56" add .hooks/post-index-change && git -C "$REPO_R56" commit -q -m "hook"
+git -C "$REPO_R56" checkout -q main
+git -C "$REPO_R56" config core.hooksPath .hooks
+"$CLEFT_BIN" -C "$REPO_R56" add -q "$TMP_ROOT/wt_r56_thook" withhook
+assert_eq "$(cat "$TMP_ROOT/r56_pic.log")" "T:1:0" "target-index-hook must run from target commit"
+git -C "$REPO_R56" config --unset core.hooksPath
+
+printf 'd=$(cat)\necho "ok:$d" > "%s"\n' "$TMP_ROOT/r56_pc.log" > "$REPO_R56/.git/hooks/post-checkout"
+chmod +x "$REPO_R56/.git/hooks/post-checkout"
+printf "leaked" | "$CLEFT_BIN" -C "$REPO_R56" add -q -b pc56 "$TMP_ROOT/wt_r56_pc" HEAD
+assert_eq "$(cat "$TMP_ROOT/r56_pc.log")" "ok:" "shebangless post-checkout runs via /bin/sh with /dev/null stdin"
+rm -f "$REPO_R56/.git/hooks/post-checkout"
+
+assert_eq "$(cat "$REPO_R56/.git/worktrees/wt_r56_pc/ORIG_HEAD")" "$(git -C "$REPO_R56" rev-parse HEAD)" "ORIG_HEAD initialized on checkout"
+
+printf '#!/bin/sh\nwhile read -r l; do echo "$1 $l" >> "%s"; done\n' "$TMP_ROOT/r56_rt.log" > "$REPO_R56/.git/hooks/reference-transaction"
+chmod +x "$REPO_R56/.git/hooks/reference-transaction"
+"$CLEFT_BIN" -C "$REPO_R56" add -q -b rt56 "$TMP_ROOT/wt_r56_rt" HEAD
+grep -q 'ORIG_HEAD' "$TMP_ROOT/r56_rt.log" || fail "reference-transaction must fire checkout-time transactions"
+rm -f "$REPO_R56/.git/hooks/reference-transaction"
+
+REPO_R56_UP="$TMP_ROOT/repo_r56_up"
+mkdir -p "$REPO_R56_UP"
+git -C "$REPO_R56_UP" init -b main -q
+printf "u\n" > "$REPO_R56_UP/u.txt"
+git -C "$REPO_R56_UP" add u.txt && git -C "$REPO_R56_UP" commit -q -m "u1"
+git -C "$REPO_R56_UP" branch rtopic HEAD
+git -C "$REPO_R56" remote add upstream "$REPO_R56_UP"
+git -C "$REPO_R56" config --replace-all remote.upstream.fetch "+refs/heads/*:refs/remotes/upstream/review/*"
+git -C "$REPO_R56" fetch -q upstream
+"$CLEFT_BIN" -C "$REPO_R56" add -q "$TMP_ROOT/wt_r56_guess" rtopic
+assert_eq "$(git -C "$REPO_R56" config --get branch.rtopic.merge)" "refs/heads/rtopic" "custom fetch refspec DWIM guess"
+git -C "$REPO_R56" worktree remove --force "$TMP_ROOT/wt_r56_guess"
+git -C "$REPO_R56" branch -D -q rtopic
+git -C "$REPO_R56" config branch.autoSetupMerge simple
+"$CLEFT_BIN" -C "$REPO_R56" add -q -b rtopic "$TMP_ROOT/wt_r56_simple" upstream/review/rtopic
+assert_eq "$(git -C "$REPO_R56" config --get branch.rtopic.merge)" "refs/heads/rtopic" "custom fetch refspec autoSetupMerge=simple"
+
+REPO_R56_PAR="$TMP_ROOT/repo_r56_par"
+mkdir -p "$REPO_R56_PAR" "$TMP_ROOT/r56_p1" "$TMP_ROOT/r56_p2"
+git -C "$REPO_R56_PAR" init -b main -q
+printf "hi\nthere\n" > "$REPO_R56_PAR/a.txt"
+git -C "$REPO_R56_PAR" add a.txt && git -C "$REPO_R56_PAR" commit -q -m "c1"
+printf '[core]\n\tautocrlf = true\n' > "$TMP_ROOT/r56_slot1.cfg"
+git -C "$REPO_R56_PAR" config "includeIf.gitdir:worktrees/slot1.path" "$TMP_ROOT/r56_slot1.cfg"
+"$CLEFT_BIN" -C "$REPO_R56_PAR" add -q -b pa "$TMP_ROOT/r56_p1/slot" HEAD &
+PID_A=$!
+"$CLEFT_BIN" -C "$REPO_R56_PAR" add -q -b pb "$TMP_ROOT/r56_p2/slot" HEAD &
+PID_B=$!
+wait "$PID_A" && wait "$PID_B"
+python3 - "$TMP_ROOT/r56_p1/slot" "$TMP_ROOT/r56_p2/slot" <<'PY'
+import os, sys
+for wt in sys.argv[1:]:
+    gd = open(os.path.join(wt, ".git")).read().strip().split("gitdir:", 1)[1].strip()
+    base = os.path.basename(gd)
+    data = open(os.path.join(wt, "a.txt"), "rb").read()
+    if base == "slot1":
+        assert b"\r\n" in data, (wt, base, data)
+    else:
+        assert b"\r\n" not in data, (wt, base, data)
+PY
+pass "56 target-index-hook, ref-transactions, ORIG_HEAD, script-hook+stdin, custom fetch, and parallel-gitdir"
 
 printf "\nAll %d parity test groups passed!\n" "$PASSED"
