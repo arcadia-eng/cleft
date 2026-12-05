@@ -1216,15 +1216,23 @@ static int parse_loose_header(
     return CLEFT_OK;
 }
 
+static bool loose_open_err_skippable(int err) {
+    return err == ENOENT || err == ENOTDIR || err == EACCES || err == EPERM;
+}
+
 static int read_loose_from_dir(const char *obj_dir, const char *hex, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
     char full[CLEFT_PATH_MAX];
     if (loose_object_path(obj_dir, hex, full, sizeof(full)) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+        return CLEFT_ERR_NOTFOUND;
     }
     uint8_t *comp = NULL;
     size_t comp_len = 0;
+    errno = 0;
     int rc = cleft_read_entire_file(full, &comp, &comp_len);
     if (rc != CLEFT_OK) {
+        if (rc == CLEFT_ERR_IO && loose_open_err_skippable(errno)) {
+            return CLEFT_ERR_NOTFOUND;
+        }
         return rc;
     }
     size_t hint = comp_len <= 16384 ? (comp_len * 4 + 256) : 65536;
@@ -1389,11 +1397,11 @@ static int blob_size_in_pack(const cleft_odb *odb, size_t pack_idx, uint64_t off
 static int blob_size_loose_from_dir(const char *obj_dir, const char *hex, uint64_t *size_out) {
     char full[CLEFT_PATH_MAX];
     if (loose_object_path(obj_dir, hex, full, sizeof(full)) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+        return CLEFT_ERR_NOTFOUND;
     }
     int fd = open(full, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return errno == ENOENT ? CLEFT_ERR_NOTFOUND : CLEFT_ERR_IO;
+        return loose_open_err_skippable(errno) ? CLEFT_ERR_NOTFOUND : CLEFT_ERR_IO;
     }
     uint8_t comp[512];
     size_t comp_len = 0;
