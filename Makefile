@@ -22,7 +22,7 @@ ifeq ($(UNAME_S),Linux)
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
   STRIP_FLAGS := -x
-  REL_GC_CFLAGS := -flto
+  REL_GC_CFLAGS := -flto -fno-asynchronous-unwind-tables -fno-unwind-tables
   REL_GC_LDFLAGS := -flto -Wl,-dead_strip
   COLD_OPT_FLAGS := -Oz
 endif
@@ -49,7 +49,7 @@ HDRS := $(wildcard src/*.h)
 SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
-COLD_OBJS := src/main.o src/worktree.o src/config.o src/refs.o src/util.o src/odb.o src/tree.o src/index.o src/inflate.o src/cow_darwin.o src/cow_linux.o
+COLD_OBJS := $(OBJS)
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
