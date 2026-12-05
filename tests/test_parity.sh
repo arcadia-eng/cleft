@@ -1825,4 +1825,99 @@ for wt in sys.argv[1:]:
 PY
 pass "56 target-index-hook, ref-transactions, ORIG_HEAD, script-hook+stdin, custom fetch, and parallel-gitdir"
 
+# 57. ignoreStat, reset-reflog, HEAD-reflog, :/msg, UTF-8 BOM, POSIX includeIf, symlink hooksPath, remote HEAD simple, custom-fetch refs/
+REPO_R57="$TMP_ROOT/repo_r57"
+mkdir -p "$REPO_R57"
+git -C "$REPO_R57" init -b main -q
+printf 'one\n' > "$REPO_R57/a.txt"
+printf '* text=auto\n' > "$REPO_R57/.gitattributes"
+git -C "$REPO_R57" add a.txt .gitattributes && git -C "$REPO_R57" commit -q -m "baseline"
+BASE_R57="$(git -C "$REPO_R57" rev-parse HEAD)"
+printf 'two\n' > "$REPO_R57/b.txt"
+git -C "$REPO_R57" add b.txt && git -C "$REPO_R57" commit -q -m "second"
+
+git -C "$REPO_R57" config core.ignoreStat true
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b igstat "$TMP_ROOT/wt_r57_ig" HEAD
+git -C "$TMP_ROOT/wt_r57_ig" ls-files -v | grep -q '^h a\.txt$' || fail "core.ignoreStat must set assume-unchanged bit"
+git -C "$REPO_R57" config --unset core.ignoreStat
+
+git -C "$REPO_R57" branch reset57 HEAD~1
+git -C "$REPO_R57" config core.logAllRefUpdates false
+"$CLEFT_BIN" -C "$REPO_R57" add -q -B reset57 "$TMP_ROOT/wt_r57_reset" HEAD
+R57_RL="$(wc -l < "$REPO_R57/.git/logs/refs/heads/reset57" | tr -d ' ')"
+assert_eq "$R57_RL" "2" "-B with logAllRefUpdates=false must append to existing branch reflog"
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b fresh57 "$TMP_ROOT/wt_r57_fresh" HEAD
+[ ! -e "$REPO_R57/.git/logs/refs/heads/fresh57" ] || fail "-b with logAllRefUpdates=false must not create new reflog"
+git -C "$REPO_R57" config --unset core.logAllRefUpdates
+
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b prev57 "$TMP_ROOT/wt_r57_prev" HEAD
+set +e
+git -C "$TMP_ROOT/wt_r57_prev" checkout - >/dev/null 2>&1
+RC_R57_PREV=$?
+set -e
+assert_eq "$RC_R57_PREV" "1" "first git checkout - in fresh worktree must fail"
+assert_eq "$(git -C "$TMP_ROOT/wt_r57_prev" symbolic-ref --short HEAD)" "prev57" "fresh worktree branch must stay attached after checkout -"
+
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b msg57 "$TMP_ROOT/wt_r57_msg" ':/baseline'
+assert_eq "$(git -C "$TMP_ROOT/wt_r57_msg" rev-parse HEAD)" "$BASE_R57" ":/baseline must resolve commit by message"
+
+REPO_R57_BOM="$TMP_ROOT/repo_r57_bom"
+mkdir -p "$REPO_R57_BOM"
+git -C "$REPO_R57_BOM" init -b main -q
+printf 'one\n' > "$REPO_R57_BOM/a.txt"
+printf '* text=auto\n' > "$REPO_R57_BOM/.gitattributes"
+git -C "$REPO_R57_BOM" add a.txt .gitattributes && git -C "$REPO_R57_BOM" commit -q -m "init"
+python3 - "$REPO_R57_BOM/.git/config" <<'PY'
+import sys
+p = sys.argv[1]
+open(p, "wb").write(b"\xef\xbb\xbf[core]\n\teol = crlf\n" + open(p, "rb").read())
+PY
+"$CLEFT_BIN" -C "$REPO_R57_BOM" add -q -b bom57 "$TMP_ROOT/wt_r57_bom" HEAD
+python3 - "$TMP_ROOT/wt_r57_bom/a.txt" <<'PY'
+import sys
+assert open(sys.argv[1], "rb").read() == b"one\r\n"
+PY
+
+git -C "$REPO_R57" checkout -q -b symhook57
+mkdir -p "$REPO_R57/tools/hooks"
+printf '#!/bin/sh\necho "S:$1:$2" > "%s"\n' "$TMP_ROOT/r57_shook.log" > "$REPO_R57/tools/hooks/post-index-change"
+chmod +x "$REPO_R57/tools/hooks/post-index-change"
+ln -s tools/hooks "$REPO_R57/.hooks"
+git -C "$REPO_R57" add tools/hooks/post-index-change .hooks && git -C "$REPO_R57" commit -q -m "symhook"
+git -C "$REPO_R57" checkout -q main
+git -C "$REPO_R57" config core.hooksPath .hooks
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b sh57 "$TMP_ROOT/wt_r57_shook" symhook57
+assert_eq "$(cat "$TMP_ROOT/r57_shook.log")" "S:1:0" "symlinked .hooks dir in target tree must run hook"
+git -C "$REPO_R57" config --unset core.hooksPath
+
+REPO_R57_UP="$TMP_ROOT/repo_r57_up"
+mkdir -p "$REPO_R57_UP"
+git -C "$REPO_R57_UP" init -b trunk -q
+printf 'up\n' > "$REPO_R57_UP/u.txt"
+git -C "$REPO_R57_UP" add u.txt && git -C "$REPO_R57_UP" commit -q -m "u1"
+REPO_R57_CL="$TMP_ROOT/repo_r57_cl"
+git clone -q "$REPO_R57_UP" "$REPO_R57_CL"
+git -C "$REPO_R57_CL" checkout -q -b other
+git -C "$REPO_R57_CL" branch -D -q trunk
+git -C "$REPO_R57_CL" config branch.autoSetupMerge simple
+"$CLEFT_BIN" -C "$REPO_R57_CL" add -q -b trunk "$TMP_ROOT/wt_r57_simple" origin
+assert_eq "$(git -C "$REPO_R57_CL" config --get branch.trunk.remote)" "origin" "autoSetupMerge=simple must deref remote HEAD symref (remote)"
+assert_eq "$(git -C "$REPO_R57_CL" config --get branch.trunk.merge)" "refs/heads/trunk" "autoSetupMerge=simple must deref remote HEAD symref (merge)"
+
+git -C "$REPO_R57" remote add revup "$REPO_R57_UP"
+git -C "$REPO_R57" config --replace-all remote.revup.fetch "+refs/heads/*:refs/review/*"
+git -C "$REPO_R57" fetch -q revup
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b rev57 "$TMP_ROOT/wt_r57_rev" refs/review/trunk
+assert_eq "$(git -C "$REPO_R57" config --get branch.rev57.remote)" "revup" "custom fetch to refs/review/ must track remote"
+assert_eq "$(git -C "$REPO_R57" config --get branch.rev57.merge)" "refs/heads/trunk" "custom fetch to refs/review/ must track merge"
+
+printf '[core]\n\teol = crlf\n' > "$TMP_ROOT/r57_posix.cfg"
+printf '[includeIf "onbranch:release-[[:digit:]]*/"]\n\tpath = %s\n' "$TMP_ROOT/r57_posix.cfg" >> "$REPO_R57/.git/config"
+"$CLEFT_BIN" -C "$REPO_R57" add -q -b "release-7/x" "$TMP_ROOT/wt_r57_posix" HEAD
+python3 - "$TMP_ROOT/wt_r57_posix/a.txt" <<'PY'
+import sys
+assert open(sys.argv[1], "rb").read() == b"one\r\n"
+PY
+pass "57 ignoreStat, reset-reflog, HEAD-reflog, :/msg, UTF-8 BOM, POSIX includeIf, symlink hooks, remote HEAD simple, custom-fetch refs/"
+
 printf "\nAll %d parity test groups passed!\n" "$PASSED"

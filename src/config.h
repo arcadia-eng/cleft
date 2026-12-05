@@ -22,6 +22,7 @@ typedef struct {
     bool has_attr_tree;
     bool has_worktree_rel_include;
     bool has_custom_fetch;
+    bool ignore_stat;
     char default_remote[256];
 } cleft_config_extra;
 
