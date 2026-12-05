@@ -731,6 +731,19 @@ static void test_system_attr_prefix(void) {
     assert(plan.count == 1 && plan.attr_checkout_count == 1 && plan.entries[0].action == CLEFT_ACT_ATTR_CHECKOUT);
     cleft_plan_free(&plan);
 
+    char cellar_core[CLEFT_PATH_MAX];
+    char cellar_path[CLEFT_PATH_MAX * 2];
+    assert(cleft_path_join(cellar_core, sizeof(cellar_core), tdir, "prefix/Cellar/git/2.49.0/libexec/git-core") == CLEFT_OK);
+    assert(cleft_mkdir_p(cellar_core, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p2, sizeof(p2), cellar_core, "git") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p2, fake_git, strlen(fake_git), 0755) == CLEFT_OK);
+    snprintf(cellar_path, sizeof(cellar_path), "%s:%s", cellar_core, prefix_bin);
+    assert(setenv("PATH", cellar_path, 1) == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    assert(cleft_plan_build(&cfg, &odb, p1, p1, p1, NULL, &tree_oid, &tree_oid, NULL, 0, &plan) == CLEFT_OK);
+    assert(plan.count == 1 && plan.attr_checkout_count == 1 && plan.entries[0].action == CLEFT_ACT_ATTR_CHECKOUT);
+    cleft_plan_free(&plan);
+
     assert(setenv("GIT_ATTR_NOSYSTEM", "1", 1) == 0);
     memset(&cfg, 0, sizeof(cfg));
     assert(cleft_plan_build(&cfg, &odb, p1, p1, p1, NULL, &tree_oid, &tree_oid, NULL, 0, &plan) == CLEFT_OK);

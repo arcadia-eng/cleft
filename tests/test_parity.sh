@@ -1998,4 +1998,43 @@ rm -f "$CLONE_R58/.git/config.lock"
 [ ! -e "$TMP_ROOT/wt_r58_cfglock" ] || fail "config.lock failure must not leave worktree behind"
 pass "58 invalid config, bare linked-wt reflog, idempotent -B, logAllRefUpdates=false HEAD log, mirror tracking, unwritable reflog, config.lock"
 
+# 59. symlinked PWD includeIf.gitdir, one-off refs/remotes/* without configured remote, and slash-named remotes
+SEED_R59="$TMP_ROOT/seed_r59"
+git init -q -b main "$SEED_R59"
+printf 'one\n' > "$SEED_R59/file"
+git -C "$SEED_R59" add file
+git -C "$SEED_R59" commit -q -m one
+printf 'two\n' > "$SEED_R59/file"
+git -C "$SEED_R59" add file
+git -C "$SEED_R59" commit -q -m two
+git -C "$SEED_R59" branch topic HEAD~1
+
+mkdir -p "$TMP_ROOT/r59_real"
+ln -s "$TMP_ROOT/r59_real" "$TMP_ROOT/r59_work"
+git clone -q "$SEED_R59" "$TMP_ROOT/r59_work/repo"
+git config --file "$TMP_ROOT/r59_guess.cfg" worktree.guessRemote true
+git config --file "$TMP_ROOT/r59_global.cfg" "includeIf.gitdir:$TMP_ROOT/r59_work/.path" "$TMP_ROOT/r59_guess.cfg"
+mkdir -p "$TMP_ROOT/r59_out"
+(
+    cd "$TMP_ROOT/r59_work/repo"
+    GIT_CONFIG_GLOBAL="$TMP_ROOT/r59_global.cfg" "$CLEFT_BIN" add -q "$TMP_ROOT/r59_out/topic"
+)
+assert_eq "$(cat "$TMP_ROOT/r59_out/topic/file")" "one" "symlinked PWD gitdir include must apply guessRemote"
+assert_eq "$(git -C "$TMP_ROOT/r59_work/repo" for-each-ref --format='%(upstream:short)' refs/heads/topic)" "origin/topic" "symlinked PWD gitdir include must set upstream"
+git -C "$TMP_ROOT/r59_work/repo" worktree remove "$TMP_ROOT/r59_out/topic"
+git -C "$TMP_ROOT/r59_work/repo" branch -D topic >/dev/null
+
+git -C "$TMP_ROOT/r59_work/repo" fetch -q "$SEED_R59" main:refs/remotes/review/42
+git -C "$TMP_ROOT/r59_work/repo" branch trial59 HEAD~1
+"$CLEFT_BIN" -C "$TMP_ROOT/r59_work/repo" add -q -B trial59 "$TMP_ROOT/r59_trial" review/42
+assert_eq "$(cat "$TMP_ROOT/r59_trial/file")" "two" "one-off refs/remotes/ ref must reset and create worktree"
+
+git -C "$TMP_ROOT/r59_work/repo" remote rename origin forks/alice
+git -C "$TMP_ROOT/r59_work/repo" config branch.autoSetupMerge simple
+"$CLEFT_BIN" -C "$TMP_ROOT/r59_work/repo" add -q -b alice/topic "$TMP_ROOT/r59_named" forks/alice/topic
+assert_eq "$(git -C "$TMP_ROOT/r59_work/repo" for-each-ref --format='%(upstream:short)' refs/heads/alice/topic)" "" "slash remote simple mode must not track mismatched branch"
+"$CLEFT_BIN" -C "$TMP_ROOT/r59_work/repo" add -q "$TMP_ROOT/r59_auto" topic
+assert_eq "$(git -C "$TMP_ROOT/r59_work/repo" for-each-ref --format='%(upstream:short)' refs/heads/topic)" "forks/alice/topic" "slash remote unique DWIM must track forks/alice/topic"
+pass "59 symlinked PWD gitdir include, one-off refs/remotes/ reset, and slash-named remote tracking"
+
 printf "\nAll %d parity test groups passed!\n" "$PASSED"

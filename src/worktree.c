@@ -2211,7 +2211,23 @@ static CLEFT_WT_COLD const char *upstream_ref_for_new_branch(
         strncmp(source_head_full_ref, "refs/heads/", 11) == 0) {
         up_ref = source_head_full_ref;
     }
-    bool is_remote = strncmp(up_ref, "refs/remotes/", 13) == 0;
+    bool is_remote = false;
+    if (strncmp(up_ref, "refs/remotes/", 13) == 0) {
+        const char *rslash = strchr(up_ref + 13, '/');
+        if (rslash != NULL) {
+            size_t rlen = (size_t)(rslash - (up_ref + 13));
+            size_t pos = 0;
+            while (pos < src_extra->configured_remotes_len) {
+                const char *nl = memchr(src_extra->configured_remotes + pos, '\n', src_extra->configured_remotes_len - pos);
+                size_t elen = nl != NULL ? (size_t)(nl - (src_extra->configured_remotes + pos)) : (src_extra->configured_remotes_len - pos);
+                if (elen == rlen && memcmp(src_extra->configured_remotes + pos, up_ref + 13, rlen) == 0) {
+                    is_remote = true;
+                    break;
+                }
+                pos += elen + 1;
+            }
+        }
+    }
     bool is_local = strncmp(up_ref, "refs/heads/", 11) == 0;
     if (src_extra->auto_setup_merge == CLEFT_ASM_TRUE) {
         return is_remote ? up_ref : NULL;

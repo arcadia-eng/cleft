@@ -25,6 +25,8 @@ typedef struct {
     bool ignore_stat;
     bool has_invalid_config;
     char default_remote[256];
+    char configured_remotes[512];
+    size_t configured_remotes_len;
 } cleft_config_extra;
 
 void cleft_config_init(cleft_config *cfg);

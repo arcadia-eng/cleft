@@ -1050,53 +1050,17 @@ static CLEFT_TREE_COLD unsigned attr_reg_file_dedup(
     return attr_file_rules(path, crlf_checkout);
 }
 
-static CLEFT_TREE_COLD bool find_git_in_path(char *dir_out, size_t dir_sz, char *bin_out, size_t bin_sz) {
-    const char *path_env = getenv("PATH");
-    if (path_env == NULL || path_env[0] == '\0') {
-        return false;
-    }
-    const char *p = path_env;
-    for (;;) {
-        const char *colon = strchr(p, ':');
-        size_t elen = colon != NULL ? (size_t)(colon - p) : strlen(p);
-        if (elen == 0) {
-            cleft_copy_cstr(dir_out, dir_sz, ".");
-        } else if (elen < dir_sz) {
-            memcpy(dir_out, p, elen);
-            dir_out[elen] = '\0';
-        } else {
-            dir_out[0] = '\0';
-        }
-        if (dir_out[0] != '\0' &&
-            cleft_path_join(bin_out, bin_sz, dir_out, "git") == CLEFT_OK) {
-            struct stat st;
-            if (stat(bin_out, &st) == 0 && S_ISREG(st.st_mode) && access(bin_out, X_OK) == 0) {
-                return true;
-            }
-        }
-        if (colon == NULL) {
-            break;
-        }
-        p = colon + 1;
-    }
-    return false;
-}
-
-static CLEFT_TREE_COLD unsigned system_attr_rules(bool crlf_checkout) {
-    if (git_attr_nosystem_state() == ENV_BOOL_TRUE) {
-        return 0u;
-    }
-    struct stat seen[5];
-    size_t seen_count = 0;
-    unsigned mask = attr_reg_file_dedup("/etc/gitattributes", crlf_checkout, seen, &seen_count, 5);
-    if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
-        return mask;
-    }
+static CLEFT_TREE_COLD unsigned probe_git_bin_attrs(
+    const char *dir_in,
+    const char *git_bin,
+    bool crlf_checkout,
+    struct stat *seen,
+    size_t *seen_count,
+    size_t seen_cap
+) {
+    unsigned mask = 0u;
     char dir_buf[CLEFT_PATH_MAX];
-    char git_bin[CLEFT_PATH_MAX];
-    if (!find_git_in_path(dir_buf, sizeof(dir_buf), git_bin, sizeof(git_bin))) {
-        return mask;
-    }
+    cleft_copy_cstr(dir_buf, sizeof(dir_buf), dir_in);
     for (int pass = 0; pass < 2 && (mask & CLEFT_ATTR_RULE_CHECKOUT) == 0u; pass++) {
         if (pass == 1) {
             char real_bin[CLEFT_PATH_MAX];
@@ -1116,9 +1080,49 @@ static CLEFT_TREE_COLD unsigned system_attr_rules(bool crlf_checkout) {
             char cand[CLEFT_PATH_MAX];
             const char *rel = "../../etc/gitattributes";
             if (cleft_path_join(cand, sizeof(cand), dir_buf, i == 0 ? rel + 3 : rel) == CLEFT_OK) {
-                mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, &seen_count, 5);
+                mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, seen_count, seen_cap);
             }
         }
+    }
+    return mask;
+}
+
+static CLEFT_TREE_COLD unsigned system_attr_rules(bool crlf_checkout) {
+    if (git_attr_nosystem_state() == ENV_BOOL_TRUE) {
+        return 0u;
+    }
+    struct stat seen[8];
+    size_t seen_count = 0;
+    unsigned mask = attr_reg_file_dedup("/etc/gitattributes", crlf_checkout, seen, &seen_count, 8);
+    const char *path_env = getenv("PATH");
+    if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u || path_env == NULL || path_env[0] == '\0') {
+        return mask;
+    }
+    const char *p = path_env;
+    while ((mask & CLEFT_ATTR_RULE_CHECKOUT) == 0u) {
+        const char *colon = strchr(p, ':');
+        size_t elen = colon != NULL ? (size_t)(colon - p) : strlen(p);
+        char dir_buf[CLEFT_PATH_MAX];
+        char git_bin[CLEFT_PATH_MAX];
+        if (elen == 0) {
+            cleft_copy_cstr(dir_buf, sizeof(dir_buf), ".");
+        } else if (elen < sizeof(dir_buf)) {
+            memcpy(dir_buf, p, elen);
+            dir_buf[elen] = '\0';
+        } else {
+            dir_buf[0] = '\0';
+        }
+        if (dir_buf[0] != '\0' &&
+            cleft_path_join(git_bin, sizeof(git_bin), dir_buf, "git") == CLEFT_OK) {
+            struct stat st;
+            if (stat(git_bin, &st) == 0 && S_ISREG(st.st_mode) && access(git_bin, X_OK) == 0) {
+                mask |= probe_git_bin_attrs(dir_buf, git_bin, crlf_checkout, seen, &seen_count, 8);
+            }
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
     }
     return mask;
 }
