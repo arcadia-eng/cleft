@@ -32,6 +32,7 @@
 #define APFS_MAX_CONCURRENT_CLONES 3u
 #define APFS_BULK_BUFSZ 65536u
 #define APFS_LOCK_FLAGS (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND)
+#define APFS_USER_CLEAR_FLAGS (UF_IMMUTABLE | UF_APPEND | UF_NODUMP | UF_HIDDEN | UF_OPAQUE)
 
 typedef struct {
     char name[NAME_MAX + 1];
@@ -1339,14 +1340,14 @@ static bool cloned_stat_matches_donor(const cleft_index_entry *de, const struct 
            (uint32_t)st->st_mtimespec.tv_nsec == de->mtime_nsec;
 }
 
-static CLEFT_COLD_FN bool clear_user_lock_flags_fd(int fd, uint32_t flags) {
+static CLEFT_COLD_FN bool clear_user_flags_fd(int fd, uint32_t flags) {
     if ((flags & (SF_IMMUTABLE | SF_APPEND)) != 0) {
         return false;
     }
-    if ((flags & (UF_IMMUTABLE | UF_APPEND)) == 0) {
+    if ((flags & APFS_USER_CLEAR_FLAGS) == 0) {
         return true;
     }
-    return fchflags(fd, flags & ~(uint32_t)(UF_IMMUTABLE | UF_APPEND)) == 0;
+    return fchflags(fd, flags & ~(uint32_t)APFS_USER_CLEAR_FLAGS) == 0;
 }
 
 static CLEFT_COLD_FN int unlock_cloned_dir_at(int dst_root_fd, const char *rel_path) {
@@ -1355,7 +1356,7 @@ static CLEFT_COLD_FN int unlock_cloned_dir_at(int dst_root_fd, const char *rel_p
         return CLEFT_ERR_IO;
     }
     struct stat st;
-    int rc = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && clear_user_lock_flags_fd(fd, st.st_flags))
+    int rc = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && clear_user_flags_fd(fd, st.st_flags))
         ? CLEFT_OK : CLEFT_ERR_IO;
     close(fd);
     return rc;
@@ -1365,7 +1366,7 @@ static CLEFT_COLD_FN void clear_user_lock_flags_at(int fd_base, const char *rel,
     if ((flags & (UF_IMMUTABLE | UF_APPEND)) == 0) {
         return;
     }
-    int ufd = openat(fd_base, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int ufd = openat(fd_base, rel, O_SYMLINK | O_CLOEXEC | O_NONBLOCK);
     if (ufd >= 0) {
         (void)fchflags(ufd, flags & ~(uint32_t)(UF_IMMUTABLE | UF_APPEND));
         close(ufd);
@@ -1400,6 +1401,23 @@ static CLEFT_COLD_FN bool verify_symlink_blob_hash(
            cleft_oid_eq(&got, expected_oid);
 }
 
+static CLEFT_COLD_FN bool clear_cloned_entry_flags(
+    const char *dest_root,
+    size_t dest_root_len,
+    int fd_base,
+    const char *rel,
+    cleft_target_entry *te
+) {
+    char full[CLEFT_PATH_MAX];
+    if (!join_name_pair(full, sizeof(full), dest_root, dest_root_len, te->path, te->path_len)) {
+        return false;
+    }
+    if (lchflags(full, te->out_stat.st_flags & ~(uint32_t)APFS_USER_CLEAR_FLAGS) != 0) {
+        return false;
+    }
+    return fstatat(fd_base, rel, &te->out_stat, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
 static bool finalize_cloned_entry(
     const char *dest_root,
     size_t dest_root_len,
@@ -1410,6 +1428,10 @@ static bool finalize_cloned_entry(
     mode_t proc_umask,
     bool skip_xattr
 ) {
+    if ((te->out_stat.st_flags & APFS_USER_CLEAR_FLAGS) != 0 &&
+        !clear_cloned_entry_flags(dest_root, dest_root_len, fd_base, rel, te)) {
+        return false;
+    }
     if (!adjust_cloned_mode(fd_base, rel, te, is_reg, proc_umask)) {
         return false;
     }
@@ -1638,7 +1660,8 @@ static int normalize_cloned_dir_fd(int dirfd, mode_t target_dir_mode, uint64_t *
     if (fstat(dirfd, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode)) {
         return CLEFT_ERR_IO;
     }
-    if (!clear_user_lock_flags_fd(dirfd, dst_st.st_flags)) {
+    if ((dst_st.st_flags & (APFS_LOCK_FLAGS | APFS_USER_CLEAR_FLAGS)) != 0 &&
+        !clear_user_flags_fd(dirfd, dst_st.st_flags)) {
         return CLEFT_ERR_IO;
     }
     if ((dst_st.st_mode & 07777u) != target_dir_mode && fchmod(dirfd, target_dir_mode) != 0) {
@@ -1720,7 +1743,7 @@ static int harvest_cloned_dir_rec(
             }
             return CLEFT_ERR_IO;
         }
-        if (S_ISDIR(dst_st.st_mode) && (dst_st.st_flags & APFS_LOCK_FLAGS) == 0) {
+        if (S_ISDIR(dst_st.st_mode) && (dst_st.st_flags & (APFS_LOCK_FLAGS | APFS_USER_CLEAR_FLAGS)) == 0) {
             if ((dst_st.st_mode & 07777u) != target_dir_mode &&
                 fchmodat(parent_fd, d->name, target_dir_mode, 0) != 0) {
                 return CLEFT_ERR_IO;
@@ -1833,7 +1856,7 @@ static CLEFT_COLD_FN int unlink_hybrid_extras(const char *dest_root, int dst_roo
         return CLEFT_ERR_IO;
     }
     struct stat dir_st;
-    if (fstat(dirfd, &dir_st) != 0 || !clear_user_lock_flags_fd(dirfd, dir_st.st_flags)) {
+    if (fstat(dirfd, &dir_st) != 0 || !clear_user_flags_fd(dirfd, dir_st.st_flags)) {
         close(dirfd);
         return CLEFT_ERR_IO;
     }

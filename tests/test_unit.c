@@ -643,6 +643,96 @@ static void test_attr_blob_rules(void) {
     g_passed += 4;
 }
 
+static void test_system_attr_prefix(void) {
+    char tmpl[] = "/tmp/cleft-unit-sysattr-XXXXXX";
+    char *tdir = mkdtemp(tmpl);
+    assert(tdir != NULL);
+
+    char p1[CLEFT_PATH_MAX];
+    char p2[CLEFT_PATH_MAX];
+    char p3[CLEFT_PATH_MAX];
+    char prefix_bin[CLEFT_PATH_MAX];
+    char link_bin[CLEFT_PATH_MAX];
+
+    assert(cleft_path_join(p1, sizeof(p1), tdir, "repo/objects/aa") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+    static const uint8_t z_hello_tree[] = {
+        0x78, 0x9c, 0x2b, 0x29, 0x4a, 0x4d, 0x55, 0x30, 0x36, 0x67, 0x30, 0x34, 0x30, 0x30,
+        0x33, 0x31, 0x51, 0xc8, 0x48, 0xcd, 0xc9, 0xc9, 0xd7, 0x2b, 0xa9, 0x28, 0x61, 0x38,
+        0xc7, 0x68, 0xa6, 0xca, 0xcc, 0xbd, 0xe2, 0xf6, 0x4a, 0xb6, 0xef, 0x61, 0xd3, 0xea,
+        0xe7, 0xcd, 0x59, 0x3c, 0xc5, 0xcd, 0x0b, 0x00, 0x3e, 0x89, 0x0f, 0xf9
+    };
+    assert(cleft_path_join(p2, sizeof(p2), p1, "a96ced2d9a1c8e72c56b253a0e2fe78393feb7") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p2, z_hello_tree, sizeof(z_hello_tree), 0644) == CLEFT_OK);
+
+    assert(cleft_path_join(prefix_bin, sizeof(prefix_bin), tdir, "prefix/bin") == CLEFT_OK);
+    assert(cleft_mkdir_p(prefix_bin, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p1, sizeof(p1), tdir, "prefix/etc") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+    assert(cleft_path_join(link_bin, sizeof(link_bin), tdir, "linkbin") == CLEFT_OK);
+    assert(cleft_mkdir_p(link_bin, 0755) == CLEFT_OK);
+
+    const char *fake_git = "#!/bin/sh\nprintf 'hello.txt\\000eol\\000crlf\\000'\n";
+    assert(cleft_path_join(p2, sizeof(p2), prefix_bin, "git") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p2, fake_git, strlen(fake_git), 0755) == CLEFT_OK);
+    assert(cleft_path_join(p3, sizeof(p3), link_bin, "git") == CLEFT_OK);
+    assert(symlink(p2, p3) == 0);
+
+    const char *sys_attrs = "*.txt eol=crlf\n";
+    assert(cleft_path_join(p2, sizeof(p2), p1, "gitattributes") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p2, sys_attrs, strlen(sys_attrs), 0644) == CLEFT_OK);
+
+    assert(cleft_path_join(p1, sizeof(p1), tdir, "repo") == CLEFT_OK);
+    cleft_odb odb;
+    assert(cleft_odb_open(&odb, p1, CLEFT_HASH_SHA1) == CLEFT_OK);
+    cleft_oid tree_oid;
+    assert(cleft_oid_from_hex("aaa96ced2d9a1c8e72c56b253a0e2fe78393feb7", 40, CLEFT_HASH_SHA1, &tree_oid) == CLEFT_OK);
+
+    const char *orig_path_env = getenv("PATH");
+    char *saved_path = orig_path_env != NULL ? strdup(orig_path_env) : NULL;
+    const char *orig_nosys_env = getenv("GIT_ATTR_NOSYSTEM");
+    char *saved_nosys = orig_nosys_env != NULL ? strdup(orig_nosys_env) : NULL;
+    assert(unsetenv("GIT_ATTR_NOSYSTEM") == 0);
+
+    cleft_config cfg;
+    cleft_plan plan;
+
+    assert(setenv("PATH", prefix_bin, 1) == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    assert(cleft_plan_build(&cfg, &odb, p1, p1, p1, NULL, &tree_oid, &tree_oid, NULL, 0, &plan) == CLEFT_OK);
+    assert(plan.count == 1 && plan.attr_checkout_count == 1 && plan.entries[0].action == CLEFT_ACT_ATTR_CHECKOUT);
+    cleft_plan_free(&plan);
+
+    assert(setenv("PATH", link_bin, 1) == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    assert(cleft_plan_build(&cfg, &odb, p1, p1, p1, NULL, &tree_oid, &tree_oid, NULL, 0, &plan) == CLEFT_OK);
+    assert(plan.count == 1 && plan.attr_checkout_count == 1 && plan.entries[0].action == CLEFT_ACT_ATTR_CHECKOUT);
+    cleft_plan_free(&plan);
+
+    assert(setenv("GIT_ATTR_NOSYSTEM", "1", 1) == 0);
+    memset(&cfg, 0, sizeof(cfg));
+    assert(cleft_plan_build(&cfg, &odb, p1, p1, p1, NULL, &tree_oid, &tree_oid, NULL, 0, &plan) == CLEFT_OK);
+    assert(plan.count == 1 && plan.attr_checkout_count == 0 && plan.entries[0].action == CLEFT_ACT_MATERIALIZE);
+    cleft_plan_free(&plan);
+
+    if (saved_path != NULL) {
+        assert(setenv("PATH", saved_path, 1) == 0);
+        free(saved_path);
+    } else {
+        assert(unsetenv("PATH") == 0);
+    }
+    if (saved_nosys != NULL) {
+        assert(setenv("GIT_ATTR_NOSYSTEM", saved_nosys, 1) == 0);
+        free(saved_nosys);
+    } else {
+        assert(unsetenv("GIT_ATTR_NOSYSTEM") == 0);
+    }
+
+    cleft_odb_close(&odb);
+    (void)cleft_rm_rf(tdir);
+    g_passed += 3;
+}
+
 static void test_inflate_zero_byte(void) {
     static const uint8_t z_empty[] = {
         0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01
@@ -759,6 +849,7 @@ int main(void) {
     test_index_certifiable_and_nsec();
     test_sparse_rules();
     test_attr_blob_rules();
+    test_system_attr_prefix();
     test_odb_replace_alternates_v1_idx();
     test_relpath();
     test_config_auto_include();
