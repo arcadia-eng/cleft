@@ -101,11 +101,6 @@ static CLEFT_REF_COLD int resolve_ref_depth(const char *git_dir, const char *com
     uint8_t *raw = NULL;
     size_t len = 0;
     int rc = cleft_read_entire_file(path, &raw, &len);
-    if (rc != CLEFT_OK && root_pseudo && strcmp(refname, "HEAD") != 0 && strcmp(git_dir, common_dir) != 0) {
-        if (cleft_path_join(path, sizeof(path), common_dir, refname) == CLEFT_OK) {
-            rc = cleft_read_entire_file(path, &raw, &len);
-        }
-    }
     if (rc == CLEFT_OK) {
         char buf[CLEFT_PATH_MAX];
         size_t cp = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
@@ -124,6 +119,9 @@ static CLEFT_REF_COLD int resolve_ref_depth(const char *git_dir, const char *com
             return resolve_ref_depth(git_dir, common_dir, alg, target, depth + 1, oid_out, NULL, 0);
         }
         return cleft_oid_from_hex(buf, strlen(buf), alg, oid_out);
+    }
+    if (per_wt) {
+        return CLEFT_ERR_NOTFOUND;
     }
     return read_packed_ref(common_dir, alg, refname, oid_out);
 }
@@ -245,24 +243,32 @@ static CLEFT_REF_COLD int resolve_simple_name(const char *git_dir, const char *c
     }
     if (strncmp(name, "refs/", 5) == 0) {
         if (cleft_refs_resolve_ref(git_dir, common_dir, alg, name, oid_out) == CLEFT_OK) {
+            if (branch_out != NULL && branch_sz > 0 &&
+                (strncmp(name, "refs/heads/", 11) == 0 || strncmp(name, "refs/remotes/", 13) == 0)) {
+                snprintf(branch_out, branch_sz, "%s", name);
+            }
             return CLEFT_OK;
         }
     }
-    static const char *prefixes[5] = {
+    static const char *prefixes[6] = {
         "",
         "refs/",
         "refs/tags/",
         "refs/heads/",
+        "refs/remotes/",
         "refs/remotes/"
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         char cand[CLEFT_PATH_MAX];
-        int n = snprintf(cand, sizeof(cand), "%s%s", prefixes[i], name);
+        int n = i == 5
+            ? snprintf(cand, sizeof(cand), "%s%s/HEAD", prefixes[i], name)
+            : snprintf(cand, sizeof(cand), "%s%s", prefixes[i], name);
         if (n < 0 || (size_t)n >= sizeof(cand)) {
             continue;
         }
         if (cleft_refs_resolve_ref(git_dir, common_dir, alg, cand, oid_out) == CLEFT_OK) {
-            if ((i == 3 || i == 4) && branch_out != NULL && branch_sz > 0) {
+            if (branch_out != NULL && branch_sz > 0 &&
+                (strncmp(cand, "refs/heads/", 11) == 0 || strncmp(cand, "refs/remotes/", 13) == 0)) {
                 snprintf(branch_out, branch_sz, "%s", cand);
             }
             return CLEFT_OK;

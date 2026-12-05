@@ -1379,4 +1379,233 @@ GIT_CONFIG_GLOBAL="$TMP_ROOT/rf_global.cfg" "$CLEFT_BIN" -C "$REPO_RF" add -q -b
 [ ! -L "$TMP_ROOT/wt_rf_nosym/link" ] && [ -f "$TMP_ROOT/wt_rf_nosym/link" ] || fail "includeIf.onbranch:feat_nosym did not apply alongside gitdir:"
 pass "49 per-worktree ORIG_HEAD, refs/heads/ detach, @ branch name, and includeIf.gitdir+onbranch"
 
+# 50. Concurrent branch update, ambiguous -b/-B start point, missing linked ORIG_HEAD, --reason without --lock
+REPO_R50="$TMP_ROOT/repo_r50"
+mkdir -p "$REPO_R50"
+git -C "$REPO_R50" init -b main -q
+printf "one\n" > "$REPO_R50/marker.txt"
+git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "one"
+git -C "$REPO_R50" branch topic HEAD
+printf "two\n" > "$REPO_R50/marker.txt"
+git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "two"
+printf "three\n" > "$REPO_R50/marker.txt"
+git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "three"
+
+sleep 0.25 &
+LOCK_PID=$!
+printf "%s\n" "$LOCK_PID" > "$REPO_R50/.git/cleft-worktree.lock"
+"$CLEFT_BIN" -C "$REPO_R50" add -q "$TMP_ROOT/wt_r50_race" topic &
+RACE_PID=$!
+sleep 0.08
+git -C "$REPO_R50" branch -f topic main
+wait "$LOCK_PID" 2>/dev/null || true
+rm -f "$REPO_R50/.git/cleft-worktree.lock"
+wait "$RACE_PID"
+assert_clean_worktree "$TMP_ROOT/wt_r50_race" "concurrent branch update must yield clean worktree"
+assert_eq "$(git -C "$TMP_ROOT/wt_r50_race" log -1 --format=%s HEAD)" "three" "concurrent branch update HEAD"
+assert_eq "$(cat "$TMP_ROOT/wt_r50_race/marker.txt")" "three" "concurrent branch update working tree"
+
+git -C "$REPO_R50" branch release HEAD
+git -C "$REPO_R50" tag release HEAD~1
+git -C "$REPO_R50" branch hotfix HEAD~1
+HOTFIX_OID="$(git -C "$REPO_R50" rev-parse hotfix)"
+set +e
+"$CLEFT_BIN" -C "$REPO_R50" add -q -B hotfix "$TMP_ROOT/wt_r50_amb_B" release 2>/dev/null
+RC_AMB_B=$?
+"$CLEFT_BIN" -C "$REPO_R50" add -q -b newamb "$TMP_ROOT/wt_r50_amb_b" release 2>/dev/null
+RC_AMB_b=$?
+set -e
+[ "$RC_AMB_B" -ne 0 ] || fail "ambiguous -B start point must fail"
+[ "$RC_AMB_b" -ne 0 ] || fail "ambiguous -b start point must fail"
+assert_eq "$(git -C "$REPO_R50" rev-parse hotfix)" "$HOTFIX_OID" "ambiguous -B must not reset existing branch"
+[ ! -e "$TMP_ROOT/wt_r50_amb_B" ] || fail "ambiguous -B left worktree behind"
+
+git -C "$REPO_R50" reset --hard HEAD~1 >/dev/null
+git -C "$REPO_R50" worktree add -q -b wt50 "$TMP_ROOT/wt_r50_linked" HEAD
+rm -f "$REPO_R50/.git/worktrees/wt_r50_linked/ORIG_HEAD"
+set +e
+"$CLEFT_BIN" -C "$TMP_ROOT/wt_r50_linked" add -q -d "$TMP_ROOT/wt_r50_orig" ORIG_HEAD 2>/dev/null
+RC_ORIG_MISS=$?
+set -e
+assert_eq "$RC_ORIG_MISS" "128" "missing linked ORIG_HEAD must exit 128"
+[ ! -e "$TMP_ROOT/wt_r50_orig" ] || fail "missing linked ORIG_HEAD created worktree"
+
+set +e
+"$CLEFT_BIN" -C "$REPO_R50" add --reason lonely "$TMP_ROOT/wt_r50_reason" -b r50_r HEAD 2>/dev/null
+RC_REASON=$?
+set -e
+assert_eq "$RC_REASON" "128" "--reason without --lock must exit 128"
+[ ! -e "$TMP_ROOT/wt_r50_reason" ] || fail "--reason without --lock created worktree"
+pass "50 concurrent branch update, ambiguous -b/-B, missing linked ORIG_HEAD, and --reason guard"
+
+# 51. Source includeIf.onbranch, checkout.defaultRemote, autoSetupMerge simple/inherit, full remote tracking, and -/@{-1}
+REPO_R51_O="$TMP_ROOT/repo_r51_o"
+REPO_R51_U="$TMP_ROOT/repo_r51_u"
+REPO_R51="$TMP_ROOT/repo_r51"
+mkdir -p "$REPO_R51_O"
+git -C "$REPO_R51_O" init -b main -q
+printf "base\n" > "$REPO_R51_O/f.txt"
+git -C "$REPO_R51_O" add f.txt && git -C "$REPO_R51_O" commit -q -m "base"
+git -C "$REPO_R51_O" checkout -q -b topic
+printf "origin-val\n" > "$REPO_R51_O/f.txt"
+git -C "$REPO_R51_O" add f.txt && git -C "$REPO_R51_O" commit -q -m "orig"
+git -C "$REPO_R51_O" checkout -q main
+git clone -q "$REPO_R51_O" "$REPO_R51_U"
+git -C "$REPO_R51_U" checkout -q -b topic origin/topic
+printf "upstream-val\n" > "$REPO_R51_U/f.txt"
+git -C "$REPO_R51_U" add f.txt && git -C "$REPO_R51_U" commit -q -m "up"
+git -C "$REPO_R51_U" checkout -q main
+git clone -q "$REPO_R51_O" "$REPO_R51"
+git -C "$REPO_R51" remote add upstream "$REPO_R51_U"
+git -C "$REPO_R51" fetch -q --all
+
+mkdir -p "$TMP_ROOT/r51_hooks_main" "$TMP_ROOT/r51_hooks_topic"
+printf '#!/bin/sh\necho MAIN >> "%s"\n' "$TMP_ROOT/r51_hook.log" > "$TMP_ROOT/r51_hooks_main/post-checkout"
+printf '#!/bin/sh\necho TOPIC >> "%s"\n' "$TMP_ROOT/r51_hook.log" > "$TMP_ROOT/r51_hooks_topic/post-checkout"
+chmod +x "$TMP_ROOT/r51_hooks_main/post-checkout" "$TMP_ROOT/r51_hooks_topic/post-checkout"
+cat > "$TMP_ROOT/r51_onmain.cfg" <<EOF
+[core]
+	hooksPath = $TMP_ROOT/r51_hooks_main
+[worktree]
+	guessRemote = true
+[checkout]
+	defaultRemote = upstream
+EOF
+printf '[core]\n\thooksPath = %s\n' "$TMP_ROOT/r51_hooks_topic" > "$TMP_ROOT/r51_ontopic.cfg"
+cat > "$TMP_ROOT/r51_global.cfg" <<EOF
+[includeIf "onbranch:main"]
+	path = $TMP_ROOT/r51_onmain.cfg
+[includeIf "onbranch:topic"]
+	path = $TMP_ROOT/r51_ontopic.cfg
+EOF
+rm -f "$TMP_ROOT/r51_hook.log"
+mkdir -p "$TMP_ROOT/r51_wt"
+GIT_CONFIG_GLOBAL="$TMP_ROOT/r51_global.cfg" "$CLEFT_BIN" -C "$REPO_R51" add -q "$TMP_ROOT/r51_wt/topic"
+assert_eq "$(cat "$TMP_ROOT/r51_wt/topic/f.txt")" "upstream-val" "onbranch:main guessRemote+defaultRemote"
+assert_eq "$(git -C "$TMP_ROOT/r51_wt/topic" rev-parse --abbrev-ref '@{u}')" "upstream/topic" "onbranch:main upstream"
+assert_eq "$(cat "$TMP_ROOT/r51_hook.log")" "MAIN" "post-checkout uses source branch hooksPath"
+git -C "$REPO_R51" worktree remove -f "$TMP_ROOT/r51_wt/topic"
+git -C "$REPO_R51" branch -D topic >/dev/null
+
+git -C "$REPO_R51" config checkout.defaultRemote upstream
+"$CLEFT_BIN" -C "$REPO_R51" add -q "$TMP_ROOT/wt_r51_def" topic
+assert_eq "$(cat "$TMP_ROOT/wt_r51_def/f.txt")" "upstream-val" "two-remote DWIM uses checkout.defaultRemote"
+assert_eq "$(git -C "$TMP_ROOT/wt_r51_def" rev-parse --abbrev-ref '@{u}')" "upstream/topic" "two-remote DWIM upstream"
+git -C "$REPO_R51" worktree remove -f "$TMP_ROOT/wt_r51_def"
+git -C "$REPO_R51" branch -D topic >/dev/null
+
+git -C "$REPO_R51" config branch.autoSetupMerge simple
+"$CLEFT_BIN" -C "$REPO_R51" add -q -b other "$TMP_ROOT/wt_r51_s1" origin/topic
+if git -C "$TMP_ROOT/wt_r51_s1" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+    fail "autoSetupMerge=simple must not track mismatched branch name"
+fi
+"$CLEFT_BIN" -C "$REPO_R51" add -q -b topic "$TMP_ROOT/wt_r51_s2" origin/topic
+assert_eq "$(git -C "$TMP_ROOT/wt_r51_s2" rev-parse --abbrev-ref '@{u}')" "origin/topic" "autoSetupMerge=simple tracks matching name"
+
+git -C "$REPO_R51" config branch.autoSetupMerge inherit
+"$CLEFT_BIN" -C "$REPO_R51" add -q -b inh1 "$TMP_ROOT/wt_r51_i1" main
+assert_eq "$(git -C "$TMP_ROOT/wt_r51_i1" rev-parse --abbrev-ref '@{u}')" "origin/main" "autoSetupMerge=inherit copies upstream"
+"$CLEFT_BIN" -C "$REPO_R51" add -q -b inh2 "$TMP_ROOT/wt_r51_i2" origin/topic 2>/dev/null
+if git -C "$TMP_ROOT/wt_r51_i2" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+    fail "autoSetupMerge=inherit from remote ref must not track"
+fi
+
+git -C "$REPO_R51" config branch.autoSetupMerge true
+"$CLEFT_BIN" -C "$REPO_R51" add -q -b fullref "$TMP_ROOT/wt_r51_full" refs/remotes/origin/main
+assert_eq "$(git -C "$TMP_ROOT/wt_r51_full" rev-parse --abbrev-ref '@{u}')" "origin/main" "refs/remotes/ start point keeps tracking"
+
+git -C "$REPO_R51" checkout -q -b prevbr
+git -C "$REPO_R51" checkout -q main
+"$CLEFT_BIN" -C "$REPO_R51" add -q "$TMP_ROOT/wt_r51_dash" -
+assert_eq "$(git -C "$TMP_ROOT/wt_r51_dash" symbolic-ref HEAD)" "refs/heads/prevbr" "'-' attaches previous branch"
+git -C "$REPO_R51" worktree remove -f "$TMP_ROOT/wt_r51_dash"
+"$CLEFT_BIN" -C "$REPO_R51" add -q "$TMP_ROOT/wt_r51_atprev" '@{-1}'
+assert_eq "$(git -C "$TMP_ROOT/wt_r51_atprev" symbolic-ref HEAD)" "refs/heads/prevbr" "'@{-1}' attaches previous branch"
+pass "51 source onbranch config, defaultRemote, autoSetupMerge simple/inherit, refs/remotes tracking, and -/@{-1}"
+
+# 52. post-index-change hook, dest includeIf.gitdir, env precedence, GIT_CONFIG_SYSTEM, and core.autocrlf=yes
+REPO_R52="$TMP_ROOT/repo_r52"
+mkdir -p "$REPO_R52"
+git -C "$REPO_R52" init -b main -q
+printf "hello\nworld\n" > "$REPO_R52/t.txt"
+ln -s t.txt "$REPO_R52/link"
+git -C "$REPO_R52" add t.txt link && git -C "$REPO_R52" commit -q -m "c1"
+
+printf '#!/bin/sh\necho "PIC:$1:$2" >> "%s"\n' "$TMP_ROOT/r52_pic.log" > "$REPO_R52/.git/hooks/post-index-change"
+chmod +x "$REPO_R52/.git/hooks/post-index-change"
+"$CLEFT_BIN" -C "$REPO_R52" add -q -b picbr "$TMP_ROOT/wt_r52_pic" HEAD
+assert_eq "$(cat "$TMP_ROOT/r52_pic.log")" "PIC:1:0" "post-index-change hook must run with 1 0"
+rm -f "$REPO_R52/.git/hooks/post-index-change"
+
+printf '[core]\n\tsymlinks = false\n' > "$TMP_ROOT/r52_nosym.cfg"
+printf '[includeIf "gitdir:**/.git/worktrees/"]\n\tpath = %s\n' "$TMP_ROOT/r52_nosym.cfg" > "$TMP_ROOT/r52_gd.cfg"
+GIT_CONFIG_GLOBAL="$TMP_ROOT/r52_gd.cfg" "$CLEFT_BIN" -C "$REPO_R52" add -q -b gdbr "$TMP_ROOT/wt_r52_gd" HEAD
+[ ! -L "$TMP_ROOT/wt_r52_gd/link" ] && [ -f "$TMP_ROOT/wt_r52_gd/link" ] || fail "destination includeIf.gitdir did not apply"
+
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.symlinks GIT_CONFIG_VALUE_0=true \
+    GIT_CONFIG_PARAMETERS="'core.symlinks=false'" \
+    "$CLEFT_BIN" -C "$REPO_R52" add -q -b envbr "$TMP_ROOT/wt_r52_env" HEAD
+[ ! -L "$TMP_ROOT/wt_r52_env/link" ] && [ -f "$TMP_ROOT/wt_r52_env/link" ] || fail "GIT_CONFIG_PARAMETERS must override GIT_CONFIG_COUNT"
+
+GIT_CONFIG_SYSTEM="$TMP_ROOT/r52_nosym.cfg" "$CLEFT_BIN" -C "$REPO_R52" add -q -b sys1 "$TMP_ROOT/wt_r52_sys1" HEAD
+[ ! -L "$TMP_ROOT/wt_r52_sys1/link" ] && [ -f "$TMP_ROOT/wt_r52_sys1/link" ] || fail "GIT_CONFIG_SYSTEM did not apply"
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM="$TMP_ROOT/r52_nosym.cfg" "$CLEFT_BIN" -C "$REPO_R52" add -q -b sys2 "$TMP_ROOT/wt_r52_sys2" HEAD
+[ -L "$TMP_ROOT/wt_r52_sys2/link" ] || fail "GIT_CONFIG_NOSYSTEM=1 did not suppress GIT_CONFIG_SYSTEM"
+
+git -C "$REPO_R52" config core.autocrlf yes
+"$CLEFT_BIN" -C "$REPO_R52" add -q -b crlfbr "$TMP_ROOT/wt_r52_crlf" HEAD
+python3 - "$TMP_ROOT/wt_r52_crlf/t.txt" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data == b"hello\r\nworld\r\n", repr(data)
+PY
+pass "52 post-index-change hook, dest includeIf.gitdir, env precedence, GIT_CONFIG_SYSTEM, and core.autocrlf=yes"
+
+# 53. core.sharedRepository=group, unborn HEAD empty repo, and attr.tree / GIT_ATTR_SOURCE
+REPO_R53_SH="$TMP_ROOT/repo_r53_sh"
+mkdir -p "$REPO_R53_SH"
+(umask 022 && git -C "$REPO_R53_SH" init --shared=group -b main -q)
+printf "1\n" > "$REPO_R53_SH/f.txt"
+git -C "$REPO_R53_SH" add f.txt && git -C "$REPO_R53_SH" commit -q -m "c1"
+(umask 022 && "$CLEFT_BIN" -C "$REPO_R53_SH" add -q -b grp/sub "$TMP_ROOT/wt_r53_sh" HEAD)
+python3 - "$REPO_R53_SH/.git/refs/heads/grp" "$REPO_R53_SH/.git/refs/heads/grp/sub" <<'PY'
+import os, sys
+dmode = os.stat(sys.argv[1]).st_mode & 0o777
+fmode = os.stat(sys.argv[2]).st_mode & 0o777
+assert dmode & 0o020, oct(dmode)
+assert fmode & 0o020, oct(fmode)
+PY
+
+REPO_R53_EMPTY="$TMP_ROOT/repo_r53_empty"
+mkdir -p "$REPO_R53_EMPTY"
+git -C "$REPO_R53_EMPTY" init -b main -q
+"$CLEFT_BIN" -C "$REPO_R53_EMPTY" add -q "$TMP_ROOT/wt_r53_first"
+assert_eq "$(git -C "$TMP_ROOT/wt_r53_first" symbolic-ref HEAD)" "refs/heads/wt_r53_first" "unborn HEAD creates implicit orphan worktree"
+set +e
+"$CLEFT_BIN" -C "$REPO_R53_EMPTY" add -q -d "$TMP_ROOT/wt_r53_det" 2>/dev/null
+RC_EMPTY_DET=$?
+set -e
+assert_eq "$RC_EMPTY_DET" "128" "unborn HEAD with -d must fail 128"
+
+REPO_R53_AT="$TMP_ROOT/repo_r53_at"
+mkdir -p "$REPO_R53_AT"
+git -C "$REPO_R53_AT" init -b main -q
+printf "a\nb\n" > "$REPO_R53_AT/t.txt"
+git -C "$REPO_R53_AT" add t.txt && git -C "$REPO_R53_AT" commit -q -m "c1"
+git -C "$REPO_R53_AT" checkout -q -b policy
+printf "*.txt eol=crlf\n" > "$REPO_R53_AT/.gitattributes"
+git -C "$REPO_R53_AT" add .gitattributes && git -C "$REPO_R53_AT" commit -q -m "policy"
+git -C "$REPO_R53_AT" checkout -q main
+git -C "$REPO_R53_AT" config attr.tree policy
+"$CLEFT_BIN" -C "$REPO_R53_AT" add -q -b at1 "$TMP_ROOT/wt_r53_at1" HEAD
+git -C "$REPO_R53_AT" config --unset attr.tree
+GIT_ATTR_SOURCE=policy "$CLEFT_BIN" -C "$REPO_R53_AT" add -q -b at2 "$TMP_ROOT/wt_r53_at2" HEAD
+python3 - "$TMP_ROOT/wt_r53_at1/t.txt" "$TMP_ROOT/wt_r53_at2/t.txt" <<'PY'
+import sys
+for p in sys.argv[1:]:
+    data = open(p, "rb").read()
+    assert data == b"a\r\nb\r\n", (p, repr(data))
+PY
+pass "53 core.sharedRepository=group, unborn HEAD empty repo, and attr.tree/GIT_ATTR_SOURCE"
+
 printf "\nAll %d parity test groups passed!\n" "$PASSED"

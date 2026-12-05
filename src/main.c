@@ -245,6 +245,10 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         fprintf(stderr, "fatal: options '-b', '-B', and '--detach' cannot be used together\n");
         return 128;
     }
+    if (opts.lock_reason != NULL && !opts.lock) {
+        fprintf(stderr, "fatal: the option '--reason' requires '--lock'\n");
+        return 128;
+    }
     if (pos_count == 0) {
         if (opts.require_cow) {
             return refuse_require_cow_cli(opts.json_output, "missing_path");
