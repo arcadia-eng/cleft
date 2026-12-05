@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
     const uint8_t *oid_bytes;
@@ -1019,15 +1020,90 @@ static env_bool_state git_attr_nosystem_state(void) {
     return r < 0 ? ENV_BOOL_INVALID : (r != 0 ? ENV_BOOL_TRUE : ENV_BOOL_FALSE);
 }
 
+static unsigned attr_reg_file_dedup(
+    const char *path,
+    bool crlf_checkout,
+    struct stat *seen,
+    size_t *seen_count,
+    size_t seen_cap
+) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0u;
+    }
+    for (size_t i = 0; i < *seen_count; i++) {
+        if (seen[i].st_dev == st.st_dev && seen[i].st_ino == st.st_ino) {
+            return 0u;
+        }
+    }
+    if (*seen_count < seen_cap) {
+        seen[(*seen_count)++] = st;
+    }
+    return attr_file_rules(path, crlf_checkout);
+}
+
+static bool find_git_in_path(char *dir_out, size_t dir_sz, char *bin_out, size_t bin_sz) {
+    const char *path_env = getenv("PATH");
+    if (path_env == NULL || path_env[0] == '\0') {
+        return false;
+    }
+    const char *p = path_env;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t elen = colon != NULL ? (size_t)(colon - p) : strlen(p);
+        if (elen == 0) {
+            cleft_copy_cstr(dir_out, dir_sz, ".");
+        } else if (elen < dir_sz) {
+            memcpy(dir_out, p, elen);
+            dir_out[elen] = '\0';
+        } else {
+            dir_out[0] = '\0';
+        }
+        if (dir_out[0] != '\0' &&
+            cleft_path_join(bin_out, bin_sz, dir_out, "git") == CLEFT_OK) {
+            struct stat st;
+            if (stat(bin_out, &st) == 0 && S_ISREG(st.st_mode) && access(bin_out, X_OK) == 0) {
+                return true;
+            }
+        }
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
+}
+
 static unsigned system_attr_rules(bool crlf_checkout) {
     if (git_attr_nosystem_state() == ENV_BOOL_TRUE) {
         return 0u;
     }
-    struct stat st;
-    if (stat("/etc/gitattributes", &st) != 0 || !S_ISREG(st.st_mode)) {
-        return 0u;
+    struct stat seen[3];
+    size_t seen_count = 0;
+    unsigned mask = attr_reg_file_dedup("/etc/gitattributes", crlf_checkout, seen, &seen_count, 3);
+    if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
+        return mask;
     }
-    return attr_file_rules("/etc/gitattributes", crlf_checkout);
+    char dir_buf[CLEFT_PATH_MAX];
+    char git_bin[CLEFT_PATH_MAX];
+    if (!find_git_in_path(dir_buf, sizeof(dir_buf), git_bin, sizeof(git_bin))) {
+        return mask;
+    }
+    char cand[CLEFT_PATH_MAX];
+    if (cleft_path_join(cand, sizeof(cand), dir_buf, "../etc/gitattributes") == CLEFT_OK) {
+        mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, &seen_count, 3);
+        if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
+            return mask;
+        }
+    }
+    char real_bin[CLEFT_PATH_MAX];
+    if (cleft_path_realpath(git_bin, real_bin, sizeof(real_bin)) == CLEFT_OK &&
+        strcmp(real_bin, git_bin) != 0 &&
+        cleft_path_dirname(real_bin, dir_buf, sizeof(dir_buf)) == CLEFT_OK &&
+        cleft_path_join(cand, sizeof(cand), dir_buf, "../etc/gitattributes") == CLEFT_OK) {
+        mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, &seen_count, 3);
+    }
+    return mask;
 }
 
 static unsigned repo_external_attr_rules(const cleft_config *cfg, const char *common_dir, const char *wt_dir) {

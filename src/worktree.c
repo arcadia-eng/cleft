@@ -1153,19 +1153,12 @@ static CLEFT_WT_COLD int append_reflog_entry(
     return rc;
 }
 
-static CLEFT_WT_COLD int write_reflog_head(const char *admin_dir, cleft_hash_alg alg, const cleft_oid *commit_oid, const char *branch_desc) {
+static CLEFT_WT_COLD int write_reflog_head(const char *admin_dir, cleft_hash_alg alg, const cleft_oid *commit_oid) {
     char log_file[CLEFT_PATH_MAX];
     if (cleft_path_join(log_file, sizeof(log_file), admin_dir, "logs/HEAD") != CLEFT_OK) {
         return CLEFT_ERR_FORMAT;
     }
-    char nhex[CLEFT_OID_MAX_HEXSZ + 1];
-    cleft_oid_to_hex(commit_oid, nhex);
-    char msg[512];
-    int n = snprintf(msg, sizeof(msg), "checkout: moving from %s to %s", nhex, branch_desc);
-    if (n < 0 || (size_t)n >= sizeof(msg)) {
-        return CLEFT_ERR_FORMAT;
-    }
-    return append_reflog_entry(log_file, alg, NULL, commit_oid, msg, true);
+    return append_reflog_entry(log_file, alg, NULL, commit_oid, "reset: moving to HEAD", true);
 }
 
 static CLEFT_WT_COLD int run_attr_checkout_hybrid(
@@ -1834,6 +1827,8 @@ static CLEFT_WT_COLD const char *config_delegate_reason(
         r = "shared_repository";
     } else if (extra->has_attr_tree) {
         r = "attr_tree";
+    } else if (extra->ignore_stat) {
+        r = "ignore_stat";
     } else if (extra->has_worktree_rel_include) {
         r = "worktree_rel_include";
     } else if (cfg->has_include_if &&
@@ -1933,7 +1928,11 @@ static CLEFT_WT_COLD bool target_tree_has_delegated_hook(const cleft_config *cfg
     while (hp[0] == '.' && hp[1] == '/') {
         hp += 2;
     }
-    bool is_dot = hp[0] == '\0' || (hp[0] == '.' && hp[1] == '\0');
+    size_t hlen = strlen(hp);
+    while (hlen > 0 && hp[hlen - 1] == '/') {
+        hlen--;
+    }
+    bool is_dot = hlen == 0 || (hlen == 1 && hp[0] == '.');
     static const char *const names[2] = {"post-index-change", "reference-transaction"};
     char h[2][CLEFT_PATH_MAX];
     bool ok[2];
@@ -1951,6 +1950,11 @@ static CLEFT_WT_COLD bool target_tree_has_delegated_hook(const cleft_config *cfg
             continue;
         }
         if ((ok[0] && strcmp(pe->path, h[0]) == 0) || (ok[1] && strcmp(pe->path, h[1]) == 0)) {
+            return true;
+        }
+        if (!is_dot && S_ISLNK(pe->mode) && pe->path_len > 0 && pe->path_len <= hlen &&
+            memcmp(hp, pe->path, pe->path_len) == 0 &&
+            (pe->path_len == hlen || hp[pe->path_len] == '/')) {
             return true;
         }
     }
@@ -2123,9 +2127,9 @@ static CLEFT_WT_COLD int register_worktree_native(
         if (join_branch_reflog_path(repo->common_dir, target_full_ref, full_log, sizeof(full_log))) {
             struct stat log_st;
             bool log_exists = stat(full_log, &log_st) == 0;
-            bool want_log = cfg_extra->log_all_ref_updates_explicit
+            bool want_log = log_exists || (cfg_extra->log_all_ref_updates_explicit
                 ? cfg_extra->log_all_ref_updates
-                : (!cfg->is_bare || log_exists);
+                : !cfg->is_bare);
             if (want_log) {
                 char rmsg[512];
                 const char *from_desc = opts->commit_ish != NULL ? opts->commit_ish : "HEAD";
@@ -2155,7 +2159,7 @@ static CLEFT_WT_COLD int register_worktree_native(
     (void)unlink(rs->wt_lock_path);
     rs->wt_lock_held = false;
 
-    (void)write_reflog_head(rs->admin_dir, cfg->hash_alg, target_commit, detach ? "HEAD" : target_short_branch);
+    (void)write_reflog_head(rs->admin_dir, cfg->hash_alg, target_commit);
 
     if (cfg->worktree_config) {
         char src_wt_cfg[CLEFT_PATH_MAX];
@@ -2515,7 +2519,8 @@ pre_odb_delegate:
         }
         if (src_extra.has_custom_fetch &&
             src_extra.auto_setup_merge != CLEFT_ASM_FALSE &&
-            strncmp(resolved_branch_ref, "refs/remotes/", 13) == 0) {
+            ((strncmp(resolved_branch_ref, "refs/", 5) == 0 && strncmp(resolved_branch_ref, "refs/heads/", 11) != 0) ||
+             (opts->commit_ish != NULL && strncmp(opts->commit_ish, "refs/", 5) == 0))) {
             odb_del_reason = "custom_fetch_tracking";
             goto odb_delegate;
         }

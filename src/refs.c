@@ -223,11 +223,14 @@ static CLEFT_REF_COLD int resolve_simple_name(const char *git_dir, const char *c
     }
     for (int i = 0; i < 6; i++) {
         char cand[CLEFT_PATH_MAX];
+        char sym[CLEFT_PATH_MAX];
+        sym[0] = '\0';
         if (format_ref_cand(i, name, cand, sizeof(cand)) &&
-            cleft_refs_resolve_ref(git_dir, common_dir, alg, cand, oid_out) == CLEFT_OK) {
-            if (branch_out != NULL &&
-                (strncmp(cand, "refs/heads/", 11) == 0 || strncmp(cand, "refs/remotes/", 13) == 0)) {
-                cleft_copy_cstr(branch_out, branch_sz, cand);
+            resolve_ref_depth(git_dir, common_dir, alg, cand, 0, oid_out, sym, sizeof(sym)) == CLEFT_OK) {
+            if (branch_out != NULL && strncmp(cand, "refs/", 5) == 0 && strncmp(cand, "refs/tags/", 10) != 0) {
+                const char *out_ref = (strncmp(cand, "refs/remotes/", 13) == 0 &&
+                                       strncmp(sym, "refs/remotes/", 13) == 0) ? sym : cand;
+                cleft_copy_cstr(branch_out, branch_sz, out_ref);
             }
             return CLEFT_OK;
         }
@@ -251,13 +254,17 @@ CLEFT_REF_COLD bool cleft_refs_is_ambiguous_name(const char *git_dir, const char
 
 static CLEFT_REF_COLD int resolve_via_git_rev_parse(const char *worktree_dir, cleft_hash_alg alg, const char *spec, cleft_oid *commit_oid_out) {
     char query[CLEFT_PATH_MAX];
-    int n = snprintf(query, sizeof(query), "%s^{commit}", spec);
-    if (n < 0 || (size_t)n >= sizeof(query)) {
-        return CLEFT_ERR_FORMAT;
+    const char *q = spec;
+    if (spec[0] != ':') {
+        int n = snprintf(query, sizeof(query), "%s^{commit}", spec);
+        if (n < 0 || (size_t)n >= sizeof(query)) {
+            return CLEFT_ERR_FORMAT;
+        }
+        q = query;
     }
     cleft_buf out;
     cleft_buf_init(&out);
-    const char *argv[] = {"rev-parse", "--verify", "--quiet", query, NULL};
+    const char *argv[] = {"rev-parse", "--verify", "--quiet", q, NULL};
     int rc = cleft_run_git(worktree_dir, argv, &out, NULL, NULL, 0);
     if (rc != 0 || out.len == 0) {
         cleft_buf_free(&out);

@@ -44,6 +44,15 @@ CLEFT_CFG_COLD bool cleft_config_parse_bool(const char *v, bool fallback) {
     return r < 0 ? fallback : (r != 0);
 }
 
+static CLEFT_CFG_COLD bool has_posix_bracket(const char *s) {
+    for (const char *p = s; p != NULL && *p != '\0'; p++) {
+        if (p[0] == '[' && (p[1] == ':' || p[1] == '=' || p[1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static CLEFT_CFG_COLD void copy_path_cfg(char *dst, size_t dst_sz, const char *val) {
     (void)cleft_resolve_tilde_path(val, NULL, false, dst, dst_sz);
 }
@@ -176,7 +185,7 @@ static CLEFT_CFG_COLD void apply_config_kv(
     if (sec < 0 || (sec >= 4 && subsection != NULL && *subsection != '\0')) {
         return;
     }
-    static const cfg_bool_ent k_bools[12] = {
+    static const cfg_bool_ent k_bools[13] = {
         {"bare", (uint16_t)offsetof(cleft_config, is_bare), 4, 2},
         {"ignorecase", (uint16_t)offsetof(cleft_config, ignore_case), 4, 2},
         {"filemode", (uint16_t)offsetof(cleft_config, file_mode), 4, 2},
@@ -185,12 +194,13 @@ static CLEFT_CFG_COLD void apply_config_kv(
         {"sparsecheckout", (uint16_t)offsetof(cleft_config, sparse_checkout), 4, 2},
         {"sparsecheckoutcone", (uint16_t)offsetof(cleft_config, sparse_checkout_cone), 4, 2},
         {"fsmonitor", (uint16_t)offsetof(cleft_config, has_fsmonitor), 4, 1},
+        {"ignorestat", (uint16_t)offsetof(cleft_config_extra, ignore_stat), 4, 3},
         {"worktreeconfig", (uint16_t)offsetof(cleft_config, worktree_config), 5, 0},
         {"userelativepaths", (uint16_t)offsetof(cleft_config, relative_worktrees), 6, 0},
         {"guessremote", (uint16_t)offsetof(cleft_config_extra, guess_remote), 6, 3},
         {"autoinclude", (uint16_t)offsetof(cleft_config, auto_include), 8, 2}
     };
-    for (size_t i = 0; i < 12; i++) {
+    for (size_t i = 0; i < 13; i++) {
         if ((int)k_bools[i].sec == sec && cleft_str_eq_ci(key, k_bools[i].key)) {
             if (k_bools[i].mode == 3) {
                 if (extra != NULL) {
@@ -214,7 +224,12 @@ static CLEFT_CFG_COLD void apply_config_kv(
             }
             break;
         case 1:
-            if (subsection != NULL && cleft_str_prefix_ci(subsection, "onbranch:")) {
+            if (has_posix_bracket(subsection)) {
+                cfg->has_include_if = true;
+                if (extra != NULL) {
+                    extra->has_onbranch_include = true;
+                }
+            } else if (subsection != NULL && cleft_str_prefix_ci(subsection, "onbranch:")) {
                 if (extra != NULL) {
                     extra->has_onbranch_include = true;
                     if (rel_inc) {
@@ -394,7 +409,7 @@ static CLEFT_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *ct
     }
     char section[128] = {0};
     char subsection[256] = {0};
-    size_t i = 0;
+    size_t i = (len >= 3 && raw[0] == 0xefu && raw[1] == 0xbbu && raw[2] == 0xbfu) ? 3 : 0;
     while (i < len) {
         while (i < len && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) {
             i++;
