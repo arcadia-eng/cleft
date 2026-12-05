@@ -9,6 +9,7 @@ typedef struct {
     bool log_all_ref_updates_explicit;
     bool log_all_ref_updates;
     bool has_onbranch_include;
+    bool guess_remote;
 } cleft_config_extra;
 
 void cleft_config_init(cleft_config *cfg);

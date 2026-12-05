@@ -63,8 +63,12 @@ int cleft_plan_build(
     cleft_plan *plan
 );
 
+#define CLEFT_ATTR_RULE_CHECKOUT 1u
+#define CLEFT_ATTR_RULE_TEXT_CLEAN 2u
+
 void cleft_plan_free(cleft_plan *plan);
 int cleft_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t blen);
-bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, const char *path);
+bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path);
+unsigned cleft_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checkout);
 
 #endif

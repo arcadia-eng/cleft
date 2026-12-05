@@ -49,7 +49,7 @@ HDRS := $(wildcard src/*.h)
 SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
-COLD_OBJS := src/main.o src/worktree.o src/config.o src/refs.o src/util.o
+COLD_OBJS := src/main.o src/worktree.o src/config.o src/refs.o src/util.o src/odb.o src/tree.o src/index.o src/inflate.o src/cow_darwin.o src/cow_linux.o
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=

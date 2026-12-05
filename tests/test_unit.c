@@ -431,24 +431,93 @@ static void test_index_certifiable_and_nsec(void) {
 static void test_sparse_rules(void) {
     const char *cone = "/*\n!/*/\n/src/\n!/src/*/\n/src/a/\n";
     size_t clen = strlen(cone);
-    assert(cleft_sparse_match_rules(cone, clen, true, "root.txt"));
-    assert(cleft_sparse_match_rules(cone, clen, true, "src/top.txt"));
-    assert(cleft_sparse_match_rules(cone, clen, true, "src/a/f.txt"));
-    assert(cleft_sparse_match_rules(cone, clen, true, "src/a/sub/g.txt"));
-    assert(!cleft_sparse_match_rules(cone, clen, true, "src/b/f.txt"));
-    assert(!cleft_sparse_match_rules(cone, clen, true, "docs/d.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, false, "root.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, false, "src/top.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, false, "src/a/f.txt"));
+    assert(cleft_sparse_match_rules(cone, clen, true, false, "src/a/sub/g.txt"));
+    assert(!cleft_sparse_match_rules(cone, clen, true, false, "src/b/f.txt"));
+    assert(!cleft_sparse_match_rules(cone, clen, true, false, "docs/d.txt"));
 
     const char *noncone = "src/*.c\ndocs/\na/**/m.txt\n";
     size_t nlen = strlen(noncone);
-    assert(cleft_sparse_match_rules(noncone, nlen, false, "src/x.c"));
-    assert(!cleft_sparse_match_rules(noncone, nlen, false, "src/sub/g.c"));
-    assert(cleft_sparse_match_rules(noncone, nlen, false, "docs/f.txt"));
-    assert(cleft_sparse_match_rules(noncone, nlen, false, "packages/docs/f.txt"));
-    assert(cleft_sparse_match_rules(noncone, nlen, false, "packages/docs/deep/z.txt"));
-    assert(cleft_sparse_match_rules(noncone, nlen, false, "a/m.txt"));
-    assert(cleft_sparse_match_rules(noncone, nlen, false, "a/b/c/m.txt"));
-    assert(!cleft_sparse_match_rules(noncone, nlen, false, "other.txt"));
-    g_passed += 2;
+    assert(cleft_sparse_match_rules(noncone, nlen, false, false, "src/x.c"));
+    assert(!cleft_sparse_match_rules(noncone, nlen, false, false, "src/sub/g.c"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, false, "docs/f.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, false, "packages/docs/f.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, false, "packages/docs/deep/z.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, false, "a/m.txt"));
+    assert(cleft_sparse_match_rules(noncone, nlen, false, false, "a/b/c/m.txt"));
+    assert(!cleft_sparse_match_rules(noncone, nlen, false, false, "other.txt"));
+
+    assert(!cleft_sparse_match_rules("", 0, false, false, "root.txt"));
+    assert(!cleft_sparse_match_rules("# empty\n\n", 9, false, false, "Docs/guide.md"));
+    assert(cleft_sparse_match_rules("", 0, true, false, "root.txt"));
+    assert(!cleft_sparse_match_rules("", 0, true, false, "Docs/guide.md"));
+
+    const char *md_neg_docs = "*.md\n!/Docs/\n";
+    assert(cleft_sparse_match_rules(md_neg_docs, strlen(md_neg_docs), false, false, "Docs/guide.md"));
+    assert(cleft_sparse_match_rules(md_neg_docs, strlen(md_neg_docs), false, false, "Docs/sub/deep.md"));
+    assert(!cleft_sparse_match_rules(md_neg_docs, strlen(md_neg_docs), false, false, "Docs/info.txt"));
+    assert(cleft_sparse_match_rules(md_neg_docs, strlen(md_neg_docs), false, false, "root.md"));
+
+    const char *star_neg_docs = "/*\n!/Docs/\n";
+    assert(!cleft_sparse_match_rules(star_neg_docs, strlen(star_neg_docs), false, false, "Docs/guide.md"));
+    assert(!cleft_sparse_match_rules(star_neg_docs, strlen(star_neg_docs), false, false, "Docs/sub/deep.md"));
+    assert(cleft_sparse_match_rules(star_neg_docs, strlen(star_neg_docs), false, false, "a/b.txt"));
+    assert(cleft_sparse_match_rules(star_neg_docs, strlen(star_neg_docs), false, false, "root.txt"));
+
+    const char *docs_neg_md = "/Docs/\n!*.md\n";
+    assert(!cleft_sparse_match_rules(docs_neg_md, strlen(docs_neg_md), false, false, "Docs/guide.md"));
+    assert(cleft_sparse_match_rules(docs_neg_md, strlen(docs_neg_md), false, false, "Docs/info.txt"));
+
+    const char *nested_reinc = "/a/\n!/a/b/\n/a/b/c/\n";
+    assert(cleft_sparse_match_rules(nested_reinc, strlen(nested_reinc), false, false, "a/b/c/g.txt"));
+    assert(!cleft_sparse_match_rules(nested_reinc, strlen(nested_reinc), false, false, "a/b/f.txt"));
+    assert(cleft_sparse_match_rules(nested_reinc, strlen(nested_reinc), false, false, "a/top.txt"));
+
+    const char *ic_cone = "/*\n!/*/\n/docs/\n!/docs/*/\n/docs/sub/\n";
+    assert(cleft_sparse_match_rules(ic_cone, strlen(ic_cone), true, true, "Docs/guide.md"));
+    assert(cleft_sparse_match_rules(ic_cone, strlen(ic_cone), true, true, "Docs/SUB/deep.md"));
+    assert(!cleft_sparse_match_rules(ic_cone, strlen(ic_cone), true, true, "Docs/Other/x.md"));
+    assert(!cleft_sparse_match_rules(ic_cone, strlen(ic_cone), true, false, "Docs/guide.md"));
+
+    const char *ic_noncone = "docs/\n";
+    assert(cleft_sparse_match_rules(ic_noncone, strlen(ic_noncone), false, true, "Docs/guide.md"));
+    assert(!cleft_sparse_match_rules(ic_noncone, strlen(ic_noncone), false, false, "Docs/guide.md"));
+    assert(cleft_sparse_match_rules("*.MD\n", 5, false, true, "Docs/guide.md"));
+    assert(cleft_sparse_match_rules("*.md\n!/docs/\n", 14, false, true, "Docs/guide.md"));
+    assert(!cleft_sparse_match_rules("/*\n!/docs/\n", 12, false, true, "Docs/guide.md"));
+    g_passed += 6;
+}
+
+static void test_attr_blob_rules(void) {
+    const char *next_attrs = "* text=auto eol=lf\n";
+    assert(cleft_attr_blob_rules((const uint8_t *)next_attrs, strlen(next_attrs), false) == CLEFT_ATTR_RULE_TEXT_CLEAN);
+    assert(cleft_attr_blob_rules((const uint8_t *)next_attrs, strlen(next_attrs), true) == CLEFT_ATTR_RULE_CHECKOUT);
+
+    const char *text_only = "*.txt text\n*.sh eol=lf\n*.cmd crlf=input\n";
+    assert(cleft_attr_blob_rules((const uint8_t *)text_only, strlen(text_only), false) == CLEFT_ATTR_RULE_TEXT_CLEAN);
+    assert((cleft_attr_blob_rules((const uint8_t *)text_only, strlen(text_only), true) & CLEFT_ATTR_RULE_CHECKOUT) != 0u);
+
+    const char *mixed = "* text=auto eol=lf\n*.bin filter=lfs\n";
+    assert((cleft_attr_blob_rules((const uint8_t *)mixed, strlen(mixed), false) & CLEFT_ATTR_RULE_CHECKOUT) != 0u);
+
+    const char *crlf_eol = "*.bat eol=crlf\n";
+    assert((cleft_attr_blob_rules((const uint8_t *)crlf_eol, strlen(crlf_eol), false) & CLEFT_ATTR_RULE_CHECKOUT) != 0u);
+
+    const char *ident_attr = "*.txt ident\n";
+    assert((cleft_attr_blob_rules((const uint8_t *)ident_attr, strlen(ident_attr), false) & CLEFT_ATTR_RULE_CHECKOUT) != 0u);
+
+    const char *wte_attr = "*.txt working-tree-encoding=UTF-16\n";
+    assert((cleft_attr_blob_rules((const uint8_t *)wte_attr, strlen(wte_attr), false) & CLEFT_ATTR_RULE_CHECKOUT) != 0u);
+
+    const char *macro_attr = "[attr]custom ident\n*.txt custom\n";
+    assert((cleft_attr_blob_rules((const uint8_t *)macro_attr, strlen(macro_attr), false) & CLEFT_ATTR_RULE_CHECKOUT) != 0u);
+
+    const char *noop_attr = "# comment\n*.png binary\n*.bin -text !eol -crlf\n";
+    assert(cleft_attr_blob_rules((const uint8_t *)noop_attr, strlen(noop_attr), false) == 0u);
+    assert(cleft_attr_blob_rules((const uint8_t *)noop_attr, strlen(noop_attr), true) == 0u);
+    g_passed += 4;
 }
 
 static void test_inflate_zero_byte(void) {
@@ -566,6 +635,7 @@ int main(void) {
     test_index_v4_roundtrip();
     test_index_certifiable_and_nsec();
     test_sparse_rules();
+    test_attr_blob_rules();
     test_odb_replace_alternates_v1_idx();
     test_relpath();
     test_config_auto_include();

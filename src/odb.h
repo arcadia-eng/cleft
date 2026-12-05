@@ -62,6 +62,8 @@ typedef struct {
     size_t pack_count;
     size_t pack_cap;
     cleft_midx *midx;
+    pthread_rwlock_t packs_lock;
+    uint64_t pack_gen;
     pthread_mutex_t cache_mu;
     cleft_delta_cache_entry cache[CLEFT_DELTA_CACHE_SLOTS];
     size_t cache_bytes;
@@ -71,5 +73,6 @@ typedef struct {
 int cleft_odb_open(cleft_odb *odb, const char *common_dir, cleft_hash_alg alg);
 void cleft_odb_close(cleft_odb *odb);
 int cleft_odb_read(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out);
+int cleft_odb_blob_size(cleft_odb *odb, const cleft_oid *oid, uint64_t *size_out);
 
 #endif

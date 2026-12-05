@@ -1003,6 +1003,15 @@ int cleft_cow_materialize(
     cleft_stats *stats,
     volatile sig_atomic_t *cancel_flag
 ) {
+    if (plan->has_case_collisions) {
+        for (size_t i = 0; i < plan->count; i++) {
+            const cleft_target_entry *te = &plan->entries[i];
+            if (te->case_collision && te->action == CLEFT_ACT_ATTR_CHECKOUT) {
+                return CLEFT_ERR_FALLBACK;
+            }
+        }
+    }
+
     int dst_root_fd = open(dest_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dst_root_fd < 0) {
         return CLEFT_ERR_IO;
