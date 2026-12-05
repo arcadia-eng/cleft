@@ -16,11 +16,11 @@ typedef enum {
 } cleft_entry_action;
 
 typedef struct {
-    char root_dir[CLEFT_PATH_MAX];
-    char index_path[CLEFT_PATH_MAX];
+    bool loaded;
     dev_t dev;
     cleft_index index;
-    bool loaded;
+    char root_dir[CLEFT_PATH_MAX];
+    char index_path[CLEFT_PATH_MAX];
 } cleft_donor_wt;
 
 typedef struct {
