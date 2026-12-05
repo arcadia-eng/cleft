@@ -16,6 +16,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__clang__)
+#define CLEFT_TREE_COLD __attribute__((cold, minsize))
+#else
+#define CLEFT_TREE_COLD __attribute__((cold))
+#endif
+
 typedef struct {
     const uint8_t *oid_bytes;
     uint8_t oid_len;
@@ -436,7 +442,7 @@ typedef struct {
     size_t nrules;
 } cone_ruleset;
 
-static void free_cone_ruleset(cone_ruleset *cs) {
+static CLEFT_TREE_COLD void free_cone_ruleset(cone_ruleset *cs) {
     if (cs->dirs != NULL) {
         for (size_t i = 0; i < cs->nrules; i++) {
             free(cs->dirs[i]);
@@ -448,7 +454,7 @@ static void free_cone_ruleset(cone_ruleset *cs) {
     memset(cs, 0, sizeof(*cs));
 }
 
-static bool cone_unescape_dir(const char *p, size_t len, char *out, size_t out_sz, size_t *out_len) {
+static CLEFT_TREE_COLD bool cone_unescape_dir(const char *p, size_t len, char *out, size_t out_sz, size_t *out_len) {
     if (len == 0 || out_sz == 0) {
         return false;
     }
@@ -483,7 +489,7 @@ static bool cone_unescape_dir(const char *p, size_t len, char *out, size_t out_s
     return true;
 }
 
-static bool build_cone_ruleset(const sparse_rule *rules, size_t nrules, bool has_empty_slash, cone_ruleset *cs) {
+static CLEFT_TREE_COLD bool build_cone_ruleset(const sparse_rule *rules, size_t nrules, bool has_empty_slash, cone_ruleset *cs) {
     memset(cs, 0, sizeof(*cs));
     if (has_empty_slash) {
         return false;
@@ -564,7 +570,7 @@ fail:
     return false;
 }
 
-static int sparse_last_match_exact(const char *path, bool is_dir, const sparse_rule *rules, size_t nrules) {
+static CLEFT_TREE_COLD int sparse_last_match_exact(const char *path, bool is_dir, const sparse_rule *rules, size_t nrules) {
     for (size_t i = nrules; i > 0; i--) {
         const sparse_rule *r = &rules[i - 1];
         if (cleft_gitignore_match_path(r->pat, path, r->anchored, is_dir, r->dir_only)) {
@@ -574,7 +580,7 @@ static int sparse_last_match_exact(const char *path, bool is_dir, const sparse_r
     return 0;
 }
 
-static bool sparse_match_cone(const char *path, const cone_ruleset *cs, bool ignore_case) {
+static CLEFT_TREE_COLD bool sparse_match_cone(const char *path, const cone_ruleset *cs, bool ignore_case) {
     if (cs->full_cone) {
         return true;
     }
@@ -606,7 +612,7 @@ static bool sparse_match_cone(const char *path, const cone_ruleset *cs, bool ign
     return false;
 }
 
-static bool sparse_match_noncone(const char *path, const sparse_rule *rules, size_t nrules, bool ignore_case) {
+static CLEFT_TREE_COLD bool sparse_match_noncone(const char *path, const sparse_rule *rules, size_t nrules, bool ignore_case) {
     if (nrules == 0) {
         return false;
     }
@@ -634,7 +640,7 @@ static bool sparse_match_noncone(const char *path, const sparse_rule *rules, siz
     return false;
 }
 
-static bool pattern_has_posix_bracket(const char *p, size_t len) {
+static CLEFT_TREE_COLD bool pattern_has_posix_bracket(const char *p, size_t len) {
     bool in_bracket = false;
     for (size_t i = 0; i < len; i++) {
         if (p[i] == '\\' && i + 1 < len) {
@@ -663,7 +669,7 @@ static bool pattern_has_posix_bracket(const char *p, size_t len) {
     return false;
 }
 
-static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_case, sparse_rule **rules_out, bool *has_empty_slash_out) {
+static CLEFT_TREE_COLD size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_case, sparse_rule **rules_out, bool *has_empty_slash_out) {
     if (has_empty_slash_out != NULL) {
         *has_empty_slash_out = false;
     }
@@ -747,7 +753,7 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
     return nrules;
 }
 
-static void free_sparse_rules(sparse_rule *rules, size_t nrules) {
+static CLEFT_TREE_COLD void free_sparse_rules(sparse_rule *rules, size_t nrules) {
     for (size_t r = 0; r < nrules; r++) {
         free(rules[r].pat);
     }
@@ -769,19 +775,21 @@ bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool con
     return keep;
 }
 
-static int apply_sparse_checkout(const cleft_config *cfg, const char *src_git_dir, const char *common_dir, cleft_plan *plan) {
+static CLEFT_TREE_COLD int apply_sparse_checkout(const cleft_config *cfg, const char *src_git_dir, const char *common_dir, cleft_plan *plan) {
     if (!cfg->sparse_checkout) {
         return CLEFT_OK;
     }
     char spath[CLEFT_PATH_MAX];
     uint8_t *raw = NULL;
     size_t len = 0;
-    if (cleft_path_join(spath, sizeof(spath), src_git_dir, "info/sparse-checkout") != CLEFT_OK ||
-        cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
-        if (cleft_path_join(spath, sizeof(spath), common_dir, "info/sparse-checkout") != CLEFT_OK ||
-            cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
-            return CLEFT_OK;
+    const char *sdirs[2] = {src_git_dir, common_dir};
+    for (int k = 0; k < 2 && raw == NULL; k++) {
+        if (cleft_path_join(spath, sizeof(spath), sdirs[k], "info/sparse-checkout") == CLEFT_OK) {
+            (void)cleft_read_entire_file(spath, &raw, &len);
         }
+    }
+    if (raw == NULL) {
+        return CLEFT_OK;
     }
     sparse_rule *rules = NULL;
     bool has_empty_slash = false;
@@ -854,7 +862,7 @@ static bool path_has_non_ascii(const char *p, size_t len) {
     return false;
 }
 
-static void detect_case_collisions(cleft_plan *plan) {
+static CLEFT_TREE_COLD void detect_case_collisions(cleft_plan *plan) {
     if (plan->count < 2) {
         return;
     }
@@ -963,11 +971,11 @@ unsigned cleft_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checko
     return mask;
 }
 
-static bool resolve_attr_file_path(const char *raw_path, const char *base_dir, char *out, size_t out_sz) {
+static CLEFT_TREE_COLD bool resolve_attr_file_path(const char *raw_path, const char *base_dir, char *out, size_t out_sz) {
     return cleft_resolve_tilde_path(raw_path, base_dir, true, out, out_sz);
 }
 
-static bool global_attributes_path(const cleft_config *cfg, const char *base_dir, char *out, size_t out_sz) {
+static CLEFT_TREE_COLD bool global_attributes_path(const cleft_config *cfg, const char *base_dir, char *out, size_t out_sz) {
     if (cfg->attributes_file[0] != '\0') {
         return resolve_attr_file_path(cfg->attributes_file, base_dir, out, out_sz);
     }
@@ -982,7 +990,7 @@ static bool global_attributes_path(const cleft_config *cfg, const char *base_dir
     return false;
 }
 
-static unsigned attr_file_rules(const char *path, bool crlf_checkout) {
+static CLEFT_TREE_COLD unsigned attr_file_rules(const char *path, bool crlf_checkout) {
     uint8_t *raw = NULL;
     size_t len = 0;
     if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
@@ -993,7 +1001,7 @@ static unsigned attr_file_rules(const char *path, bool crlf_checkout) {
     return mask;
 }
 
-static unsigned attr_oid_rules(cleft_odb *odb, const cleft_oid *oid, bool crlf_checkout) {
+static CLEFT_TREE_COLD unsigned attr_oid_rules(cleft_odb *odb, const cleft_oid *oid, bool crlf_checkout) {
     cleft_obj_type type = CLEFT_OBJ_NONE;
     uint8_t *buf = NULL;
     size_t len = 0;
@@ -1011,7 +1019,7 @@ typedef enum {
     ENV_BOOL_INVALID = -1
 } env_bool_state;
 
-static env_bool_state git_attr_nosystem_state(void) {
+static CLEFT_TREE_COLD env_bool_state git_attr_nosystem_state(void) {
     const char *v = getenv("GIT_ATTR_NOSYSTEM");
     if (v == NULL || v[0] == '\0') {
         return ENV_BOOL_FALSE;
@@ -1020,7 +1028,7 @@ static env_bool_state git_attr_nosystem_state(void) {
     return r < 0 ? ENV_BOOL_INVALID : (r != 0 ? ENV_BOOL_TRUE : ENV_BOOL_FALSE);
 }
 
-static unsigned attr_reg_file_dedup(
+static CLEFT_TREE_COLD unsigned attr_reg_file_dedup(
     const char *path,
     bool crlf_checkout,
     struct stat *seen,
@@ -1042,7 +1050,7 @@ static unsigned attr_reg_file_dedup(
     return attr_file_rules(path, crlf_checkout);
 }
 
-static bool find_git_in_path(char *dir_out, size_t dir_sz, char *bin_out, size_t bin_sz) {
+static CLEFT_TREE_COLD bool find_git_in_path(char *dir_out, size_t dir_sz, char *bin_out, size_t bin_sz) {
     const char *path_env = getenv("PATH");
     if (path_env == NULL || path_env[0] == '\0') {
         return false;
@@ -1074,13 +1082,13 @@ static bool find_git_in_path(char *dir_out, size_t dir_sz, char *bin_out, size_t
     return false;
 }
 
-static unsigned system_attr_rules(bool crlf_checkout) {
+static CLEFT_TREE_COLD unsigned system_attr_rules(bool crlf_checkout) {
     if (git_attr_nosystem_state() == ENV_BOOL_TRUE) {
         return 0u;
     }
-    struct stat seen[3];
+    struct stat seen[5];
     size_t seen_count = 0;
-    unsigned mask = attr_reg_file_dedup("/etc/gitattributes", crlf_checkout, seen, &seen_count, 3);
+    unsigned mask = attr_reg_file_dedup("/etc/gitattributes", crlf_checkout, seen, &seen_count, 5);
     if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
         return mask;
     }
@@ -1089,24 +1097,33 @@ static unsigned system_attr_rules(bool crlf_checkout) {
     if (!find_git_in_path(dir_buf, sizeof(dir_buf), git_bin, sizeof(git_bin))) {
         return mask;
     }
-    char cand[CLEFT_PATH_MAX];
-    if (cleft_path_join(cand, sizeof(cand), dir_buf, "../etc/gitattributes") == CLEFT_OK) {
-        mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, &seen_count, 3);
-        if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
-            return mask;
+    for (int pass = 0; pass < 2 && (mask & CLEFT_ATTR_RULE_CHECKOUT) == 0u; pass++) {
+        if (pass == 1) {
+            char real_bin[CLEFT_PATH_MAX];
+            if (cleft_path_realpath(git_bin, real_bin, sizeof(real_bin)) != CLEFT_OK ||
+                strcmp(real_bin, git_bin) == 0 ||
+                cleft_path_dirname(real_bin, dir_buf, sizeof(dir_buf)) != CLEFT_OK) {
+                break;
+            }
         }
-    }
-    char real_bin[CLEFT_PATH_MAX];
-    if (cleft_path_realpath(git_bin, real_bin, sizeof(real_bin)) == CLEFT_OK &&
-        strcmp(real_bin, git_bin) != 0 &&
-        cleft_path_dirname(real_bin, dir_buf, sizeof(dir_buf)) == CLEFT_OK &&
-        cleft_path_join(cand, sizeof(cand), dir_buf, "../etc/gitattributes") == CLEFT_OK) {
-        mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, &seen_count, 3);
+        size_t len = strlen(dir_buf);
+        while (len > 1 && dir_buf[len - 1] == '/') {
+            len--;
+        }
+        bool is_core = (len >= 17 && memcmp(dir_buf + len - 17, "/libexec/git-core", 17) == 0) ||
+                       (len >= 13 && memcmp(dir_buf + len - 13, "/lib/git-core", 13) == 0);
+        for (int i = 0; i < (is_core ? 2 : 1) && (mask & CLEFT_ATTR_RULE_CHECKOUT) == 0u; i++) {
+            char cand[CLEFT_PATH_MAX];
+            const char *rel = "../../etc/gitattributes";
+            if (cleft_path_join(cand, sizeof(cand), dir_buf, i == 0 ? rel + 3 : rel) == CLEFT_OK) {
+                mask |= attr_reg_file_dedup(cand, crlf_checkout, seen, &seen_count, 5);
+            }
+        }
     }
     return mask;
 }
 
-static unsigned repo_external_attr_rules(const cleft_config *cfg, const char *common_dir, const char *wt_dir) {
+static CLEFT_TREE_COLD unsigned repo_external_attr_rules(const cleft_config *cfg, const char *common_dir, const char *wt_dir) {
     bool crlf_checkout = cfg->autocrlf || cfg->eol_crlf;
     unsigned mask = crlf_checkout ? CLEFT_ATTR_RULE_CHECKOUT : 0u;
     if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
@@ -1130,7 +1147,7 @@ static unsigned repo_external_attr_rules(const cleft_config *cfg, const char *co
     return mask;
 }
 
-static unsigned index_attr_rules(cleft_odb *odb, const cleft_index *index, unsigned external_rules, bool crlf_checkout) {
+static CLEFT_TREE_COLD unsigned index_attr_rules(cleft_odb *odb, const cleft_index *index, unsigned external_rules, bool crlf_checkout) {
     unsigned mask = external_rules;
     if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
         return mask;
@@ -1147,7 +1164,7 @@ static unsigned index_attr_rules(cleft_odb *odb, const cleft_index *index, unsig
     return mask;
 }
 
-static bool read_git_dir_branch(const char *git_dir, char *branch_out, size_t branch_sz) {
+static CLEFT_TREE_COLD bool read_git_dir_branch(const char *git_dir, char *branch_out, size_t branch_sz) {
     branch_out[0] = '\0';
     char buf[CLEFT_PATH_MAX];
     if (git_dir == NULL || git_dir[0] == '\0' ||
@@ -1160,7 +1177,7 @@ static bool read_git_dir_branch(const char *git_dir, char *branch_out, size_t br
     return true;
 }
 
-static void load_donor_config(
+static CLEFT_TREE_COLD void load_donor_config(
     const cleft_config *fallback_cfg,
     const char *common_dir,
     const cleft_donor_wt *donor,
@@ -1180,7 +1197,7 @@ static void load_donor_config(
     }
 }
 
-static bool attr_config_requires_fallback(const cleft_config *cfg) {
+static CLEFT_TREE_COLD bool attr_config_requires_fallback(const cleft_config *cfg) {
     const char *attr_src = getenv("GIT_ATTR_SOURCE");
     if (attr_src != NULL && attr_src[0] != '\0') {
         return true;
@@ -1197,7 +1214,7 @@ static bool attr_config_requires_fallback(const cleft_config *cfg) {
     return false;
 }
 
-static int apply_gitattributes(
+static CLEFT_TREE_COLD int apply_gitattributes(
     const cleft_config *cfg,
     cleft_odb *odb,
     const char *common_dir,
@@ -1205,9 +1222,6 @@ static int apply_gitattributes(
     const cleft_oid *target_commit_oid,
     cleft_plan *plan
 ) {
-    if (attr_config_requires_fallback(cfg)) {
-        return CLEFT_ERR_FALLBACK;
-    }
     bool crlf_checkout = cfg->autocrlf || cfg->eol_crlf;
     unsigned rules = repo_external_attr_rules(cfg, common_dir, src_wt_dir);
     if ((rules & CLEFT_ATTR_RULE_CHECKOUT) == 0u && plan->has_gitattributes) {
@@ -1251,7 +1265,7 @@ static int apply_gitattributes(
 
     char resolved_attr[CLEFT_PATH_MAX];
     char attr_cfg_arg[CLEFT_PATH_MAX + 32];
-    bool has_attr_cfg = false;
+    const char *af = NULL;
     if (cfg->attributes_file[0] != '\0') {
         if (resolve_attr_file_path(cfg->attributes_file, src_wt_dir, resolved_attr, sizeof(resolved_attr))) {
             char abs_attr[CLEFT_PATH_MAX];
@@ -1259,16 +1273,17 @@ static int apply_gitattributes(
                 cleft_path_make_abs(resolved_attr, abs_attr, sizeof(abs_attr)) == CLEFT_OK) {
                 cleft_copy_cstr(resolved_attr, sizeof(resolved_attr), abs_attr);
             }
-            snprintf(attr_cfg_arg, sizeof(attr_cfg_arg), "core.attributesFile=%s", resolved_attr);
-            has_attr_cfg = true;
+            af = resolved_attr;
         }
     } else {
         struct stat ast;
-        const char *af = (global_attributes_path(cfg, src_wt_dir, resolved_attr, sizeof(resolved_attr)) &&
-                          stat(resolved_attr, &ast) == 0)
+        af = (global_attributes_path(cfg, src_wt_dir, resolved_attr, sizeof(resolved_attr)) &&
+              stat(resolved_attr, &ast) == 0)
             ? resolved_attr : "/dev/null";
+    }
+    bool has_attr_cfg = af != NULL;
+    if (has_attr_cfg) {
         snprintf(attr_cfg_arg, sizeof(attr_cfg_arg), "core.attributesFile=%s", af);
-        has_attr_cfg = true;
     }
     const char *argv_all[] = {
         "-c", attr_cfg_arg,

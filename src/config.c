@@ -39,9 +39,19 @@ void cleft_config_init(cleft_config *cfg) {
     cfg->hash_alg = CLEFT_HASH_SHA1;
 }
 
-CLEFT_CFG_COLD bool cleft_config_parse_bool(const char *v, bool fallback) {
+static CLEFT_CFG_COLD bool parse_cfg_bool(const char *v, bool fallback, cleft_config_extra *extra) {
     int r = cleft_parse_git_bool(v, false);
-    return r < 0 ? fallback : (r != 0);
+    if (r < 0) {
+        if (extra != NULL) {
+            extra->has_invalid_config = true;
+        }
+        return fallback;
+    }
+    return r != 0;
+}
+
+CLEFT_CFG_COLD bool cleft_config_parse_bool(const char *v, bool fallback) {
+    return parse_cfg_bool(v, fallback, NULL);
 }
 
 static CLEFT_CFG_COLD bool has_posix_bracket(const char *s) {
@@ -202,14 +212,15 @@ static CLEFT_CFG_COLD void apply_config_kv(
     };
     for (size_t i = 0; i < 13; i++) {
         if ((int)k_bools[i].sec == sec && cleft_str_eq_ci(key, k_bools[i].key)) {
+            cleft_config_extra *inv = k_bools[i].sec != 8 ? extra : NULL;
             if (k_bools[i].mode == 3) {
                 if (extra != NULL) {
-                    *(bool *)((char *)extra + k_bools[i].off) = cleft_config_parse_bool(val, false);
+                    *(bool *)((char *)extra + k_bools[i].off) = parse_cfg_bool(val, false, inv);
                 }
             } else {
                 bool *dst = (bool *)((char *)cfg + k_bools[i].off);
                 bool fb = k_bools[i].mode == 2 ? *dst : (k_bools[i].mode != 0);
-                *dst = cleft_config_parse_bool(val, fb);
+                *dst = parse_cfg_bool(val, fb, inv);
             }
             return;
         }
@@ -287,12 +298,12 @@ static CLEFT_CFG_COLD void apply_config_kv(
                 }
             }
             if (cleft_str_eq_ci(key, "autocrlf")) {
-                cfg->autocrlf = cleft_config_parse_bool(val, false) || (val != NULL && cleft_str_eq_ci(val, "input"));
+                cfg->autocrlf = (val != NULL && cleft_str_eq_ci(val, "input")) || parse_cfg_bool(val, false, extra);
             } else if (cleft_str_eq_ci(key, "eol")) {
                 cfg->eol_crlf = val != NULL && cleft_str_eq_ci(val, "crlf");
             } else if (extra != NULL && cleft_str_eq_ci(key, "logallrefupdates")) {
                 extra->log_all_ref_updates_explicit = true;
-                extra->log_all_ref_updates = (val != NULL && cleft_str_eq_ci(val, "always")) || cleft_config_parse_bool(val, true);
+                extra->log_all_ref_updates = (val != NULL && cleft_str_eq_ci(val, "always")) || parse_cfg_bool(val, true, extra);
             } else if (extra != NULL && cleft_str_eq_ci(key, "sharedrepository")) {
                 extra->shared_repository = !(val != NULL && cleft_str_eq_ci(val, "umask")) && cleft_config_parse_bool(val, true);
             }
@@ -326,7 +337,7 @@ static CLEFT_CFG_COLD void apply_config_kv(
                         return;
                     }
                 }
-                extra->auto_setup_merge = cleft_config_parse_bool(val, true) ? CLEFT_ASM_TRUE : CLEFT_ASM_FALSE;
+                extra->auto_setup_merge = parse_cfg_bool(val, true, extra) ? CLEFT_ASM_TRUE : CLEFT_ASM_FALSE;
             }
             break;
         case 10:
@@ -418,9 +429,7 @@ static CLEFT_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *ct
             break;
         }
         if (raw[i] == '#' || raw[i] == ';') {
-            while (i < len && raw[i] != '\n') {
-                i++;
-            }
+            i = cfg_skip_eol(raw, i, len);
             continue;
         }
         if (raw[i] == '[') {
@@ -614,7 +623,7 @@ static CLEFT_CFG_COLD int load_config_via_git(const char *worktree_dir, cfg_pars
     return CLEFT_OK;
 }
 
-static CLEFT_CFG_COLD void parse_joined_config_file(const char *dir, const char *rel, cfg_parse_ctx *ctx) {
+static CLEFT_CFG_COLD __attribute__((noinline)) void parse_joined_config_file(const char *dir, const char *rel, cfg_parse_ctx *ctx) {
     char path[CLEFT_PATH_MAX];
     if (dir != NULL && dir[0] != '\0' && cleft_path_join(path, sizeof(path), dir, rel) == CLEFT_OK) {
         parse_config_file(path, ctx, 0);
