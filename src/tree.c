@@ -9,6 +9,7 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -441,24 +442,159 @@ static const char *fold_path_ascii(const char *path, bool ignore_case, char *buf
     return buf;
 }
 
-static bool sparse_rule_matches_path(const char *path, const sparse_rule *r) {
-    char dir_buf[CLEFT_PATH_MAX];
-    const char *slash = strchr(path, '/');
-    while (slash != NULL) {
-        size_t dlen = (size_t)(slash - path);
-        if (dlen > 0 && dlen < sizeof(dir_buf)) {
-            memcpy(dir_buf, path, dlen);
-            dir_buf[dlen] = '\0';
-            if (cleft_gitignore_match_path(r->pat, dir_buf, r->anchored, true, r->dir_only)) {
-                return true;
-            }
+typedef enum {
+    CONE_RULE_NONE = 0,
+    CONE_RULE_RECURSIVE = 1,
+    CONE_RULE_PARENT = 2
+} cone_rule_kind;
+
+typedef struct {
+    bool full_cone;
+    cone_rule_kind *kinds;
+    char **dirs;
+    size_t *dir_lens;
+    size_t nrules;
+} cone_ruleset;
+
+static void free_cone_ruleset(cone_ruleset *cs) {
+    if (cs->dirs != NULL) {
+        for (size_t i = 0; i < cs->nrules; i++) {
+            free(cs->dirs[i]);
         }
-        slash = strchr(slash + 1, '/');
     }
-    if (r->dir_only) {
+    free(cs->dirs);
+    free(cs->dir_lens);
+    free(cs->kinds);
+    memset(cs, 0, sizeof(*cs));
+}
+
+static bool cone_unescape_dir(const char *p, size_t len, char *out, size_t out_sz, size_t *out_len) {
+    if (len == 0 || out_sz == 0) {
         return false;
     }
-    return cleft_gitignore_match_path(r->pat, path, r->anchored, false, false);
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = p[i];
+        if (c == '\\') {
+            if (i + 1 >= len) {
+                return false;
+            }
+            char next = p[i + 1];
+            if (next != '\\' && next != '*' && next != '?' && next != '[') {
+                return false;
+            }
+            if (w + 1 >= out_sz) {
+                return false;
+            }
+            out[w++] = next;
+            i++;
+            continue;
+        }
+        if (c == '*' || c == '?' || c == '[') {
+            return false;
+        }
+        if (w + 1 >= out_sz) {
+            return false;
+        }
+        out[w++] = c;
+    }
+    out[w] = '\0';
+    *out_len = w;
+    return true;
+}
+
+static bool build_cone_ruleset(const sparse_rule *rules, size_t nrules, bool has_empty_slash, cone_ruleset *cs) {
+    memset(cs, 0, sizeof(*cs));
+    if (has_empty_slash) {
+        return false;
+    }
+    if (nrules == 0) {
+        return true;
+    }
+    cs->nrules = nrules;
+    cs->kinds = calloc(nrules, sizeof(*cs->kinds));
+    cs->dirs = calloc(nrules, sizeof(*cs->dirs));
+    cs->dir_lens = calloc(nrules, sizeof(*cs->dir_lens));
+    if (cs->kinds == NULL || cs->dirs == NULL || cs->dir_lens == NULL) {
+        free_cone_ruleset(cs);
+        return false;
+    }
+    char unesc[CLEFT_PATH_MAX];
+    for (size_t i = 0; i < nrules; i++) {
+        const sparse_rule *r = &rules[i];
+        if (!r->leading_slash) {
+            free_cone_ruleset(cs);
+            return false;
+        }
+        if (r->pat_len == 1 && r->pat[0] == '*') {
+            if (!r->negated && !r->dir_only) {
+                cs->full_cone = true;
+                continue;
+            }
+            if (r->negated && r->dir_only) {
+                cs->full_cone = false;
+                continue;
+            }
+            if (!r->negated && r->dir_only) {
+                continue;
+            }
+            free_cone_ruleset(cs);
+            return false;
+        }
+        if (!r->dir_only) {
+            free_cone_ruleset(cs);
+            return false;
+        }
+        size_t ulen = 0;
+        if (!r->negated) {
+            if (!cone_unescape_dir(r->pat, r->pat_len, unesc, sizeof(unesc), &ulen)) {
+                free_cone_ruleset(cs);
+                return false;
+            }
+            for (size_t j = 0; j < i; j++) {
+                if (cs->kinds[j] == CONE_RULE_PARENT &&
+                    cs->dir_lens[j] == ulen &&
+                    memcmp(cs->dirs[j], unesc, ulen) == 0) {
+                    free_cone_ruleset(cs);
+                    return false;
+                }
+            }
+            char *copy = malloc(ulen + 1);
+            if (copy == NULL) {
+                free_cone_ruleset(cs);
+                return false;
+            }
+            memcpy(copy, unesc, ulen + 1);
+            cs->dirs[i] = copy;
+            cs->dir_lens[i] = ulen;
+            cs->kinds[i] = CONE_RULE_RECURSIVE;
+            continue;
+        }
+        if (r->pat_len < 3 || r->pat[r->pat_len - 1] != '*' || r->pat[r->pat_len - 2] != '/') {
+            free_cone_ruleset(cs);
+            return false;
+        }
+        if (!cone_unescape_dir(r->pat, r->pat_len - 2, unesc, sizeof(unesc), &ulen)) {
+            free_cone_ruleset(cs);
+            return false;
+        }
+        bool matched_recursive = false;
+        for (size_t j = i; j > 0; j--) {
+            size_t idx = j - 1;
+            if (cs->kinds[idx] == CONE_RULE_RECURSIVE &&
+                cs->dir_lens[idx] == ulen &&
+                memcmp(cs->dirs[idx], unesc, ulen) == 0) {
+                cs->kinds[idx] = CONE_RULE_PARENT;
+                matched_recursive = true;
+                break;
+            }
+        }
+        if (!matched_recursive) {
+            free_cone_ruleset(cs);
+            return false;
+        }
+    }
+    return true;
 }
 
 static int sparse_last_match_exact(const char *path, bool is_dir, const sparse_rule *rules, size_t nrules) {
@@ -471,48 +607,36 @@ static int sparse_last_match_exact(const char *path, bool is_dir, const sparse_r
     return 0;
 }
 
-static bool sparse_match_cone(const char *path, const sparse_rule *rules, size_t nrules, bool ignore_case) {
+static bool sparse_match_cone(const char *path, const cone_ruleset *cs, bool ignore_case) {
+    if (cs->full_cone) {
+        return true;
+    }
     char folded[CLEFT_PATH_MAX];
     const char *p = fold_path_ascii(path, ignore_case, folded, sizeof(folded));
-    bool is_top_level = strchr(p, '/') == NULL;
-    if (nrules == 0) {
-        return is_top_level;
+    const char *last_slash = strrchr(p, '/');
+    if (last_slash == NULL) {
+        return true;
     }
-    bool included = false;
-    for (size_t i = 0; i < nrules; i++) {
-        const sparse_rule *r = &rules[i];
-        if (r->anchored && r->pat_len == 1 && r->pat[0] == '*') {
-            if (!r->dir_only && !r->negated) {
-                included = true;
-                continue;
-            }
-            if (r->dir_only && r->negated) {
-                if (!is_top_level) {
-                    included = false;
-                }
-                continue;
-            }
-        }
-        if (r->anchored && r->dir_only && r->negated &&
-            r->pat_len >= 2 && r->pat[r->pat_len - 1] == '*' && r->pat[r->pat_len - 2] == '/' &&
-            !pattern_has_meta(r->pat, r->pat_len - 1)) {
-            size_t prefix_len = r->pat_len - 1;
-            if (strncmp(p, r->pat, prefix_len) == 0 && strchr(p + prefix_len, '/') != NULL) {
-                included = false;
-            }
+    size_t parent_len = (size_t)(last_slash - p);
+    for (size_t i = 0; i < cs->nrules; i++) {
+        cone_rule_kind kind = cs->kinds[i];
+        if (kind == CONE_RULE_NONE) {
             continue;
         }
-        if (r->anchored && r->dir_only && !r->has_meta) {
-            if (strncmp(p, r->pat, r->pat_len) == 0 && p[r->pat_len] == '/') {
-                included = !r->negated;
+        size_t dlen = cs->dir_lens[i];
+        if (kind == CONE_RULE_PARENT) {
+            if (dlen == parent_len && memcmp(p, cs->dirs[i], dlen) == 0) {
+                return true;
             }
-            continue;
-        }
-        if (sparse_rule_matches_path(p, r)) {
-            included = !r->negated;
+        } else if (kind == CONE_RULE_RECURSIVE) {
+            if (dlen <= parent_len &&
+                memcmp(p, cs->dirs[i], dlen) == 0 &&
+                p[dlen] == '/') {
+                return true;
+            }
         }
     }
-    return included;
+    return false;
 }
 
 static bool sparse_match_noncone(const char *path, const sparse_rule *rules, size_t nrules, bool ignore_case) {
@@ -572,92 +696,10 @@ static bool pattern_has_posix_bracket(const char *p, size_t len) {
     return false;
 }
 
-static bool cone_dir_is_valid(const char *p, size_t len) {
-    if (len == 0) {
-        return false;
+static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_case, sparse_rule **rules_out, bool *has_empty_slash_out) {
+    if (has_empty_slash_out != NULL) {
+        *has_empty_slash_out = false;
     }
-    for (size_t i = 0; i < len; i++) {
-        char c = p[i];
-        if (c == '\\') {
-            if (i + 1 >= len) {
-                return false;
-            }
-            char next = p[i + 1];
-            if (next != '\\' && next != '*' && next != '?' && next != '[') {
-                return false;
-            }
-            i++;
-            continue;
-        }
-        if (c == '*' || c == '?' || c == '[') {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool sparse_rules_are_valid_cone(const sparse_rule *rules, size_t nrules) {
-    if (nrules == 0) {
-        return true;
-    }
-    bool *active = calloc(nrules, sizeof(bool));
-    if (active == NULL) {
-        return false;
-    }
-    bool valid = true;
-    for (size_t i = 0; i < nrules; i++) {
-        const sparse_rule *r = &rules[i];
-        if (!r->leading_slash) {
-            valid = false;
-            break;
-        }
-        if (r->pat_len == 1 && r->pat[0] == '*') {
-            if (!r->negated || r->dir_only) {
-                continue;
-            }
-            valid = false;
-            break;
-        }
-        if (!r->dir_only) {
-            valid = false;
-            break;
-        }
-        if (!r->negated) {
-            if (!cone_dir_is_valid(r->pat, r->pat_len)) {
-                valid = false;
-                break;
-            }
-            active[i] = true;
-            continue;
-        }
-        if (r->pat_len < 3 || r->pat[r->pat_len - 1] != '*' || r->pat[r->pat_len - 2] != '/') {
-            valid = false;
-            break;
-        }
-        size_t pref_len = r->pat_len - 2;
-        if (!cone_dir_is_valid(r->pat, pref_len)) {
-            valid = false;
-            break;
-        }
-        bool matched_recursive = false;
-        for (size_t j = i; j > 0; j--) {
-            size_t idx = j - 1;
-            if (active[idx] && rules[idx].pat_len == pref_len &&
-                memcmp(rules[idx].pat, r->pat, pref_len) == 0) {
-                active[idx] = false;
-                matched_recursive = true;
-            }
-        }
-        if (!matched_recursive) {
-            valid = false;
-            break;
-        }
-    }
-    free(active);
-    return valid;
-}
-
-static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_case, sparse_rule **rules_out) {
     sparse_rule *rules = NULL;
     size_t nrules = 0;
     size_t cap = 0;
@@ -710,6 +752,9 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
             l--;
         }
         if (l == 0) {
+            if (has_empty_slash_out != NULL) {
+                *has_empty_slash_out = true;
+            }
             continue;
         }
         if (!anchored && memchr(raw + start, '/', l) != NULL) {
@@ -759,11 +804,15 @@ static void free_sparse_rules(sparse_rule *rules, size_t nrules) {
 
 bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path) {
     sparse_rule *rules = NULL;
-    size_t nrules = parse_sparse_rules((const uint8_t *)rules_text, rules_len, ignore_case, &rules);
-    bool use_cone = cone && sparse_rules_are_valid_cone(rules, nrules);
+    bool has_empty_slash = false;
+    size_t nrules = parse_sparse_rules((const uint8_t *)rules_text, rules_len, ignore_case, &rules, &has_empty_slash);
+    cone_ruleset cs;
+    memset(&cs, 0, sizeof(cs));
+    bool use_cone = cone && build_cone_ruleset(rules, nrules, has_empty_slash, &cs);
     bool keep = use_cone
-        ? sparse_match_cone(path, rules, nrules, ignore_case)
+        ? sparse_match_cone(path, &cs, ignore_case)
         : sparse_match_noncone(path, rules, nrules, ignore_case);
+    free_cone_ruleset(&cs);
     free_sparse_rules(rules, nrules);
     return keep;
 }
@@ -783,9 +832,12 @@ static int apply_sparse_checkout(const cleft_config *cfg, const char *src_git_di
         }
     }
     sparse_rule *rules = NULL;
-    size_t nrules = parse_sparse_rules(raw, len, cfg->ignore_case, &rules);
+    bool has_empty_slash = false;
+    size_t nrules = parse_sparse_rules(raw, len, cfg->ignore_case, &rules, &has_empty_slash);
     free(raw);
-    bool use_cone = cfg->sparse_checkout_cone && sparse_rules_are_valid_cone(rules, nrules);
+    cone_ruleset cs;
+    memset(&cs, 0, sizeof(cs));
+    bool use_cone = cfg->sparse_checkout_cone && build_cone_ruleset(rules, nrules, has_empty_slash, &cs);
     if (!use_cone) {
         for (size_t r = 0; r < nrules; r++) {
             if (pattern_has_posix_bracket(rules[r].pat, rules[r].pat_len)) {
@@ -797,12 +849,13 @@ static int apply_sparse_checkout(const cleft_config *cfg, const char *src_git_di
     for (size_t k = 0; k < plan->count; k++) {
         cleft_target_entry *te = &plan->entries[k];
         bool keep = use_cone
-            ? sparse_match_cone(te->path, rules, nrules, cfg->ignore_case)
+            ? sparse_match_cone(te->path, &cs, cfg->ignore_case)
             : sparse_match_noncone(te->path, rules, nrules, cfg->ignore_case);
         if (!keep) {
             te->action = CLEFT_ACT_SKIP_SPARSE;
         }
     }
+    free_cone_ruleset(&cs);
     free_sparse_rules(rules, nrules);
     return CLEFT_OK;
 }
@@ -1038,21 +1091,84 @@ static unsigned attr_oid_rules(cleft_odb *odb, const cleft_oid *oid, bool crlf_c
     return mask;
 }
 
+typedef enum {
+    ENV_BOOL_FALSE = 0,
+    ENV_BOOL_TRUE = 1,
+    ENV_BOOL_INVALID = -1
+} env_bool_state;
+
+static bool str_eq_ascii_ci(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = (unsigned char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = (unsigned char)(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static env_bool_state git_attr_nosystem_state(void) {
+    const char *v = getenv("GIT_ATTR_NOSYSTEM");
+    if (v == NULL || v[0] == '\0') {
+        return ENV_BOOL_FALSE;
+    }
+    if (str_eq_ascii_ci(v, "true") || str_eq_ascii_ci(v, "yes") || str_eq_ascii_ci(v, "on")) {
+        return ENV_BOOL_TRUE;
+    }
+    if (str_eq_ascii_ci(v, "false") || str_eq_ascii_ci(v, "no") || str_eq_ascii_ci(v, "off")) {
+        return ENV_BOOL_FALSE;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long n = strtoll(v, &end, 0);
+    if (end != v && errno == 0) {
+        if (*end == 'k' || *end == 'K' || *end == 'm' || *end == 'M' || *end == 'g' || *end == 'G') {
+            end++;
+        }
+        if (*end == '\0') {
+            return n != 0 ? ENV_BOOL_TRUE : ENV_BOOL_FALSE;
+        }
+    }
+    return ENV_BOOL_INVALID;
+}
+
+static unsigned system_attr_rules(bool crlf_checkout) {
+    if (git_attr_nosystem_state() == ENV_BOOL_TRUE) {
+        return 0u;
+    }
+    struct stat st;
+    if (stat("/etc/gitattributes", &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0u;
+    }
+    return attr_file_rules("/etc/gitattributes", crlf_checkout);
+}
+
 static unsigned repo_external_attr_rules(const cleft_config *cfg, const char *common_dir, const char *wt_dir) {
     bool crlf_checkout = cfg->autocrlf || cfg->eol_crlf;
     unsigned mask = crlf_checkout ? CLEFT_ATTR_RULE_CHECKOUT : 0u;
     if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
         return mask;
     }
+    mask |= system_attr_rules(crlf_checkout);
+    if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
+        return mask;
+    }
     char attr_path[CLEFT_PATH_MAX];
-    if (common_dir != NULL && common_dir[0] != '\0' &&
-        cleft_path_join(attr_path, sizeof(attr_path), common_dir, "info/attributes") == CLEFT_OK) {
+    if (global_attributes_path(cfg, wt_dir, attr_path, sizeof(attr_path))) {
         mask |= attr_file_rules(attr_path, crlf_checkout);
         if ((mask & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
             return mask;
         }
     }
-    if (global_attributes_path(cfg, wt_dir, attr_path, sizeof(attr_path))) {
+    if (common_dir != NULL && common_dir[0] != '\0' &&
+        cleft_path_join(attr_path, sizeof(attr_path), common_dir, "info/attributes") == CLEFT_OK) {
         mask |= attr_file_rules(attr_path, crlf_checkout);
     }
     return mask;
@@ -1130,6 +1246,9 @@ static void load_donor_config(
 static bool attr_config_requires_fallback(const cleft_config *cfg) {
     const char *attr_src = getenv("GIT_ATTR_SOURCE");
     if (attr_src != NULL && attr_src[0] != '\0') {
+        return true;
+    }
+    if (git_attr_nosystem_state() == ENV_BOOL_INVALID) {
         return true;
     }
     if (cfg->attributes_file[0] != '\0' &&
