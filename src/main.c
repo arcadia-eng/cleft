@@ -25,40 +25,6 @@ static CLEFT_MAIN_COLD void print_usage(void) {
     );
 }
 
-typedef struct {
-    const char *name;
-    uint16_t val_off;
-    uint16_t exp_off;
-    uint8_t flags;
-} add_bool_opt;
-
-static CLEFT_MAIN_COLD int parse_opt_value(
-    int argc,
-    char **argv,
-    int *i,
-    const char *opt_name,
-    const char **val_out
-) {
-    const char *a = argv[*i];
-    size_t nlen = strlen(opt_name);
-    if (strncmp(a, opt_name, nlen) != 0) {
-        return 0;
-    }
-    if (a[nlen] == '=') {
-        *val_out = a + nlen + 1;
-        return 1;
-    }
-    if (a[nlen] != '\0') {
-        return 0;
-    }
-    if (*i + 1 >= argc) {
-        fprintf(stderr, "error: option '%s' requires a value\n", opt_name);
-        return -1;
-    }
-    *val_out = argv[++(*i)];
-    return 1;
-}
-
 static CLEFT_MAIN_COLD __attribute__((noinline)) int delegate_cli_add(
     int argc,
     char **argv,
@@ -67,13 +33,15 @@ static CLEFT_MAIN_COLD __attribute__((noinline)) int delegate_cli_add(
     bool json_out,
     const char *reason
 ) {
+    static const char *const k_scan[3] = {"--", "--require-cow", "--json"};
     for (int i = scan_start; i < argc; i++) {
-        if (strcmp(argv[i], "--") == 0) {
+        int si = cleft_str_index(argv[i], k_scan, 3, false);
+        if (si == 0) {
             break;
         }
-        if (strcmp(argv[i], "--require-cow") == 0) {
+        if (si == 1) {
             require_cow = true;
-        } else if (strcmp(argv[i], "--json") == 0) {
+        } else if (si == 2) {
             json_out = true;
         }
     }
@@ -91,20 +59,17 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
     opts.orig_argv = argv;
 
     bool end_of_opts = false;
-    bool seen_b = false;
-    bool seen_B = false;
+    unsigned bmask = 0;
     int pos_count = 0;
 
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
-        if (!end_of_opts && strcmp(a, "--") == 0) {
-            end_of_opts = true;
-            continue;
-        }
         if (!end_of_opts && a[0] == '-' && a[1] != '\0') {
+            if (a[1] == '-' && a[2] == '\0') {
+                end_of_opts = true;
+                continue;
+            }
             if (a[1] != '-') {
-                bool ok = true;
-                int next_i = i;
                 for (size_t j = 1; a[j] != '\0'; j++) {
                     char c = a[j];
                     if (c == 'f') {
@@ -114,95 +79,91 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     } else if (c == 'q') {
                         opts.quiet = true;
                     } else if (c == 'b' || c == 'B') {
-                        if (c == 'B') {
-                            seen_B = true;
-                            opts.force_branch = true;
-                        } else {
-                            seen_b = true;
-                            opts.force_branch = false;
-                        }
+                        bmask |= c == 'B' ? 2u : 1u;
+                        opts.force_branch = c == 'B';
                         if (a[j + 1] != '\0') {
                             opts.new_branch = a + j + 1;
+                        } else if (++i < argc) {
+                            opts.new_branch = argv[i];
                         } else {
-                            if (next_i + 1 >= argc) {
-                                fprintf(stderr, "error: switch '%c' requires a value\n", c);
-                                return 129;
-                            }
-                            opts.new_branch = argv[++next_i];
+                            fprintf(stderr, "error: switch '%c' requires a value\n", c);
+                            return 129;
                         }
                         break;
                     } else {
-                        ok = false;
-                        break;
+                    delegate_flag:
+                        return delegate_cli_add(argc, argv, i + 1, opts.require_cow, opts.json_output, "flag_delegated");
                     }
                 }
-                if (!ok) {
-                delegate_flag:
-                    return delegate_cli_add(argc, argv, i + 1, opts.require_cow, opts.json_output, "flag_delegated");
-                }
-                i = next_i;
                 continue;
             }
-            static const add_bool_opt k_bool_opts[11] = {
-                {"detach", (uint16_t)offsetof(cleft_add_opts, detach), UINT16_MAX, 0},
-                {"quiet", (uint16_t)offsetof(cleft_add_opts, quiet), UINT16_MAX, 0},
-                {"checkout", (uint16_t)offsetof(cleft_add_opts, no_checkout), UINT16_MAX, 3},
-                {"lock", (uint16_t)offsetof(cleft_add_opts, lock), UINT16_MAX, 0},
-                {"orphan", (uint16_t)offsetof(cleft_add_opts, orphan), UINT16_MAX, 0},
-                {"track", (uint16_t)offsetof(cleft_add_opts, track_value), (uint16_t)offsetof(cleft_add_opts, track_explicit), 1},
-                {"guess-remote", (uint16_t)offsetof(cleft_add_opts, guess_remote_value), (uint16_t)offsetof(cleft_add_opts, guess_remote_explicit), 1},
-                {"relative-paths", (uint16_t)offsetof(cleft_add_opts, relative_paths_value), (uint16_t)offsetof(cleft_add_opts, relative_paths_explicit), 1},
-                {"include", (uint16_t)offsetof(cleft_add_opts, include_ignored), (uint16_t)offsetof(cleft_add_opts, include_explicit), 1},
-                {"require-cow", (uint16_t)offsetof(cleft_add_opts, require_cow), UINT16_MAX, 0},
-                {"json", (uint16_t)offsetof(cleft_add_opts, json_output), UINT16_MAX, 0}
+            static const char *const k_bool_names[12] = {
+                "force", "detach", "quiet", "lock", "orphan", "require-cow", "json",
+                "checkout", "track", "guess-remote", "relative-paths", "include"
             };
-            bool matched = false;
-            if (strcmp(a, "--force") == 0) {
-                opts.force++;
-                matched = true;
-            } else {
-                bool neg = strncmp(a + 2, "no-", 3) == 0;
-                const char *bare = a + (neg ? 5 : 2);
-                for (size_t k = 0; k < 11; k++) {
-                    if ((!neg || (k_bool_opts[k].flags & 1u) != 0u) && strcmp(bare, k_bool_opts[k].name) == 0) {
-                        bool inv = (k_bool_opts[k].flags & 2u) != 0u;
-                        *(bool *)((char *)&opts + k_bool_opts[k].val_off) = neg ? inv : !inv;
-                        if (k_bool_opts[k].exp_off != UINT16_MAX) {
-                            *(bool *)((char *)&opts + k_bool_opts[k].exp_off) = true;
-                        }
-                        matched = true;
-                        break;
+            static const uint8_t k_val_off[11] = {
+                (uint8_t)offsetof(cleft_add_opts, detach),
+                (uint8_t)offsetof(cleft_add_opts, quiet),
+                (uint8_t)offsetof(cleft_add_opts, lock),
+                (uint8_t)offsetof(cleft_add_opts, orphan),
+                (uint8_t)offsetof(cleft_add_opts, require_cow),
+                (uint8_t)offsetof(cleft_add_opts, json_output),
+                (uint8_t)offsetof(cleft_add_opts, no_checkout),
+                (uint8_t)offsetof(cleft_add_opts, track_value),
+                (uint8_t)offsetof(cleft_add_opts, guess_remote_value),
+                (uint8_t)offsetof(cleft_add_opts, relative_paths_value),
+                (uint8_t)offsetof(cleft_add_opts, include_ignored)
+            };
+            _Static_assert(offsetof(cleft_add_opts, track_explicit) + 1 == offsetof(cleft_add_opts, track_value), "layout");
+            _Static_assert(offsetof(cleft_add_opts, guess_remote_explicit) + 1 == offsetof(cleft_add_opts, guess_remote_value), "layout");
+            _Static_assert(offsetof(cleft_add_opts, relative_paths_explicit) + 1 == offsetof(cleft_add_opts, relative_paths_value), "layout");
+            _Static_assert(offsetof(cleft_add_opts, include_explicit) + 1 == offsetof(cleft_add_opts, include_ignored), "layout");
+            bool neg = strncmp(a + 2, "no-", 3) == 0;
+            int bi = cleft_str_index(a + (neg ? 5 : 2), k_bool_names, 12, false);
+            if (bi >= 0 && (!neg || bi >= 7)) {
+                if (bi == 0) {
+                    opts.force++;
+                } else {
+                    bool *slot = (bool *)((char *)&opts + k_val_off[bi - 1]);
+                    *slot = bi == 7 ? neg : !neg;
+                    if (bi >= 8) {
+                        slot[-1] = true;
                     }
                 }
+                continue;
             }
             static const char *const k_val_opts[3] = {"--reason", "--verify", "--index-version"};
-            for (int k = 0; !matched && k < 3; k++) {
-                const char *v = NULL;
-                int pr = parse_opt_value(argc, argv, &i, k_val_opts[k], &v);
-                if (pr < 0) {
+            bool matched = false;
+            for (int k = 0; k < 3; k++) {
+                size_t nlen = strlen(k_val_opts[k]);
+                if (strncmp(a, k_val_opts[k], nlen) != 0 || (a[nlen] != '=' && a[nlen] != '\0')) {
+                    continue;
+                }
+                const char *v = a[nlen] == '=' ? a + nlen + 1 : (++i < argc ? argv[i] : NULL);
+                if (v == NULL) {
+                    fprintf(stderr, "error: option '%s' requires a value\n", k_val_opts[k]);
                     return 129;
                 }
-                if (pr > 0) {
-                    if (k == 0) {
-                        opts.lock_reason = v;
-                    } else if (k == 1) {
-                        static const char *const k_vm[2] = {"stat", "hash"};
-                        int vm = cleft_str_index(v, k_vm, 2, false);
-                        if (vm < 0) {
-                            fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
-                            return 129;
-                        }
-                        opts.verify_mode = vm == 1 ? CLEFT_VERIFY_HASH : CLEFT_VERIFY_STAT;
-                    } else {
-                        int iv = (int)strtol(v, NULL, 10);
-                        if (iv < 2 || iv > 4) {
-                            fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
-                            return 129;
-                        }
-                        opts.index_version_override = iv;
+                if (k == 0) {
+                    opts.lock_reason = v;
+                } else if (k == 1) {
+                    static const char *const k_vm[2] = {"stat", "hash"};
+                    int vm = cleft_str_index(v, k_vm, 2, false);
+                    if (vm < 0) {
+                        fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
+                        return 129;
                     }
-                    matched = true;
+                    opts.verify_mode = (cleft_verify_mode)vm;
+                } else {
+                    int iv = (int)strtol(v, NULL, 10);
+                    if (iv < 2 || iv > 4) {
+                        fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
+                        return 129;
+                    }
+                    opts.index_version_override = iv;
                 }
+                matched = true;
+                break;
             }
             if (!matched) {
                 goto delegate_flag;
@@ -219,12 +180,14 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         pos_count++;
     }
 
-    if ((seen_b && seen_B) || (opts.detach && opts.new_branch != NULL)) {
-        fprintf(stderr, "fatal: %s\n", "options '-b', '-B', and '--detach' cannot be used together");
-        return 128;
+    const char *fatal_msg = NULL;
+    if (bmask == 3u || (opts.detach && opts.new_branch != NULL)) {
+        fatal_msg = "options '-b', '-B', and '--detach' cannot be used together";
+    } else if (opts.lock_reason != NULL && !opts.lock) {
+        fatal_msg = "the option '--reason' requires '--lock'";
     }
-    if (opts.lock_reason != NULL && !opts.lock) {
-        fprintf(stderr, "fatal: %s\n", "the option '--reason' requires '--lock'");
+    if (fatal_msg != NULL) {
+        cleft_dedupe_emit_error(false, fatal_msg);
         return 128;
     }
     if (pos_count == 0) {
@@ -236,13 +199,13 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
 CLEFT_MAIN_COLD int main(int argc, char **argv) {
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == 'C') {
-        const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : NULL;
-        if (dir == NULL) {
-            if (argi + 1 >= argc) {
+        const char *dir = argv[argi] + 2;
+        if (*dir == '\0') {
+            if (++argi >= argc) {
                 fprintf(stderr, "No directory given for -C.\n");
                 return 129;
             }
-            dir = argv[++argi];
+            dir = argv[argi];
         }
         argi++;
         if (dir[0] != '\0' && chdir(dir) != 0) {

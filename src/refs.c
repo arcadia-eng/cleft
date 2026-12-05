@@ -22,10 +22,11 @@
 #endif
 
 static CLEFT_REF_COLD bool is_per_wt_ref(const char *refname) {
-    if (strncmp(refname, "refs/bisect/", 12) == 0 ||
-        strncmp(refname, "refs/worktree/", 14) == 0 ||
-        strncmp(refname, "refs/rewritten/", 15) == 0) {
-        return true;
+    if (strncmp(refname, "refs/", 5) == 0) {
+        const char *s = refname + 5;
+        return strncmp(s, "bisect/", 7) == 0 ||
+               strncmp(s, "worktree/", 9) == 0 ||
+               strncmp(s, "rewritten/", 10) == 0;
     }
     if (refname[0] == '\0') {
         return false;
@@ -72,15 +73,13 @@ static CLEFT_REF_COLD int resolve_ref_depth(
         int err = errno;
         if (err != ENOENT && err != ENOTDIR && err != EISDIR) {
             rc = err == ENOMEM ? CLEFT_ERR_NOMEM : CLEFT_ERR_IO;
-            break;
-        }
-        if (per_wt) {
+        } else if (per_wt) {
             rc = CLEFT_ERR_NOTFOUND;
-            break;
-        }
-        rc = cleft_scan_packed_refs(common_dir, ref, 0, (int)alg, oid_out);
-        if (rc != CLEFT_OK && rc != CLEFT_ERR_FORMAT && rc != CLEFT_ERR_NOMEM) {
-            rc = CLEFT_ERR_NOTFOUND;
+        } else {
+            rc = cleft_scan_packed_refs(common_dir, ref, 0, (int)alg, oid_out);
+            if (rc != CLEFT_OK && rc != CLEFT_ERR_FORMAT && rc != CLEFT_ERR_NOMEM) {
+                rc = CLEFT_ERR_NOTFOUND;
+            }
         }
         break;
     }
@@ -146,24 +145,22 @@ static CLEFT_REF_COLD int peel_to_commit(
             if (l == 0) {
                 break;
             }
-            int r;
-            if (otype == CLEFT_OBJ_TAG) {
-                r = parse_oid_hdr(line, l, "object ", odb->hash_alg, &cur);
-                if (r != 0) {
-                    found = r > 0;
-                    break;
-                }
-            } else if (!found && (r = parse_oid_hdr(line, l, "tree ", odb->hash_alg, tree_oid_out)) != 0) {
+            int r = !found
+                ? parse_oid_hdr(line, l, otype == CLEFT_OBJ_TAG ? "object " : "tree ",
+                                odb->hash_alg, otype == CLEFT_OBJ_TAG ? &cur : tree_oid_out)
+                : 0;
+            if (r != 0) {
                 found = r > 0;
-                if (r < 0) {
+                if (r < 0 || otype == CLEFT_OBJ_TAG) {
                     break;
                 }
-            } else if (!got_parent && (r = parse_oid_hdr(line, l, "parent ", odb->hash_alg, first_parent_out)) != 0) {
+            } else if (otype == CLEFT_OBJ_COMMIT && !got_parent) {
+                r = parse_oid_hdr(line, l, "parent ", odb->hash_alg, first_parent_out);
                 if (r < 0) {
                     found = false;
                     break;
                 }
-                got_parent = true;
+                got_parent = r > 0;
             }
         }
         free(data);
@@ -200,11 +197,8 @@ static CLEFT_REF_COLD int scan_ref_cands(
     static const char *const prefixes[6] = {
         "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"
     };
-    if (branch_out != NULL && branch_sz > 0) {
-        branch_out[0] = '\0';
-    }
     if (!check_ambig) {
-        if (strcmp(name, "HEAD") == 0 || strcmp(name, "@") == 0) {
+        if (strcmp(name, "HEAD") == 0 || (name[0] == '@' && name[1] == '\0')) {
             return cleft_refs_read_head(git_dir, common_dir, alg, oid_out, NULL, 0);
         }
         if (cleft_oid_from_hex(name, strlen(name), alg, oid_out) == CLEFT_OK) {
@@ -260,7 +254,7 @@ CLEFT_REF_COLD int cleft_refs_is_ambiguous_name(const char *git_dir, const char 
     return rc == CLEFT_ERR_IO ? -1 : 1;
 }
 
-CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_resolve_commitish(
+CLEFT_REF_COLD int cleft_refs_resolve_commitish(
     const char *git_dir,
     const char *common_dir,
     const char *worktree_dir,
@@ -296,7 +290,7 @@ CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_resolve_commitish(
                 }
             }
         } else if (strchr(spec, ':') == NULL && strstr(spec, "@{") == NULL &&
-                   strstr(spec, "..") == NULL && strcmp(spec, "@") != 0) {
+                   strstr(spec, "..") == NULL && !(spec[0] == '@' && spec[1] == '\0')) {
             cand_name = spec;
         }
         int s_rc = cand_name != NULL
@@ -305,23 +299,20 @@ CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_resolve_commitish(
             : CLEFT_ERR_NOTFOUND;
         free(owned_base);
         if (s_rc == CLEFT_OK) {
-            cleft_oid cur = base_oid;
-            cleft_oid tree_oid;
             cleft_oid parent_oid;
             bool has_parent = false;
             for (unsigned long s = 0;; s++) {
-                if (peel_to_commit(odb, &cur, &cur, &tree_oid, &parent_oid, &has_parent) != CLEFT_OK) {
+                if (peel_to_commit(odb, &base_oid, &base_oid, tree_oid_out, &parent_oid, &has_parent) != CLEFT_OK) {
                     break;
                 }
                 if (s == steps) {
-                    *commit_oid_out = cur;
-                    *tree_oid_out = tree_oid;
+                    *commit_oid_out = base_oid;
                     return CLEFT_OK;
                 }
                 if (!has_parent) {
                     return CLEFT_ERR_NOTFOUND;
                 }
-                cur = parent_oid;
+                base_oid = parent_oid;
             }
         }
     }
@@ -329,21 +320,17 @@ CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_resolve_commitish(
     cleft_buf qbuf;
     cleft_buf_init(&qbuf);
     const char *q = spec;
-    if (spec[0] != ':') {
-        if (cleft_buf_appendf(&qbuf, "%s^{commit}", spec) != CLEFT_OK) {
-            cleft_buf_free(&qbuf);
-            return CLEFT_ERR_NOTFOUND;
-        }
-        q = qbuf.data;
-    }
-    cleft_buf out;
-    cleft_buf_init(&out);
-    const char *argv[] = {"rev-parse", "--verify", "--quiet", q, NULL};
     int prc = CLEFT_ERR_NOTFOUND;
-    if (cleft_run_git_trimmed(worktree_dir, argv, false, &out)) {
-        prc = cleft_oid_from_hex(out.data, strlen(out.data), odb->hash_alg, &base_oid);
+    if (spec[0] == ':' ||
+        (cleft_buf_appendf(&qbuf, "%s^{commit}", spec) == CLEFT_OK && (q = qbuf.data) != NULL)) {
+        const char *argv[] = {"rev-parse", "--verify", "--quiet", q, NULL};
+        cleft_buf out;
+        cleft_buf_init(&out);
+        if (cleft_run_git_trimmed(worktree_dir, argv, false, &out)) {
+            prc = cleft_oid_from_hex(out.data, strlen(out.data), odb->hash_alg, &base_oid);
+        }
+        cleft_buf_free(&out);
     }
-    cleft_buf_free(&out);
     cleft_buf_free(&qbuf);
     if (prc != CLEFT_OK) {
         return CLEFT_ERR_NOTFOUND;
@@ -353,7 +340,7 @@ CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_resolve_commitish(
 
 CLEFT_REF_COLD bool cleft_refs_is_valid_branch_name(const char *branch) {
     if (branch == NULL || branch[0] == '\0' || branch[0] == '-' ||
-        strcmp(branch, "@") == 0 || strcmp(branch, "HEAD") == 0) {
+        (branch[0] == '@' && branch[1] == '\0') || strcmp(branch, "HEAD") == 0) {
         return false;
     }
     size_t len = strlen(branch);
@@ -372,7 +359,7 @@ CLEFT_REF_COLD bool cleft_refs_is_valid_branch_name(const char *branch) {
             comp_start = i + 1;
             continue;
         }
-        if (c < 0x20u || c == 0x7fu || strchr(" ~^:?*[\\", (int)c) != NULL ||
+        if (c <= 0x20u || c == 0x7fu || strchr("~^:?*[\\", (int)c) != NULL ||
             (c == '.' && branch[i + 1] == '.') ||
             (c == '@' && branch[i + 1] == '{')) {
             return false;
@@ -445,12 +432,11 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *
     if (buf == NULL) {
         return *ep == ENOMEM;
     }
-    bool ok = false;
+    const char *want = full_ref;
     if (mode == 2 && buf[0] != '\0' && strncmp(buf, "refs/heads/", 11) != 0) {
-        ok = strncmp(full_ref, "refs/heads/", 11) == 0 && strcmp(buf, full_ref + 11) == 0;
-    } else if (mode != 2 || buf[0] != '\0') {
-        ok = strcmp(buf, full_ref) == 0;
+        want = strncmp(full_ref, "refs/heads/", 11) == 0 ? full_ref + 11 : NULL;
     }
+    bool ok = want != NULL && (mode != 2 || buf[0] != '\0') && strcmp(buf, want) == 0;
     free(buf);
     return ok;
 }
@@ -497,7 +483,7 @@ static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *w
     return matched;
 }
 
-CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_check_branch_checked_out_ex(
+CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(
     const char *common_dir,
     const char *full_ref,
     bool check_main_head,
@@ -552,42 +538,43 @@ CLEFT_REF_COLD int cleft_refs_write_branch(const char *common_dir, const char *f
     }
     cleft_buf lock;
     cleft_buf_init(&lock);
-    int rc = CLEFT_ERR_IO;
+    int rc = CLEFT_OK;
     char *slash = strrchr(ref_path, '/');
     if (slash != NULL && slash > ref_path) {
         *slash = '\0';
         rc = cleft_mkdir_p(ref_path, 0777);
         *slash = '/';
-    } else {
-        rc = CLEFT_OK;
     }
-    if (rc == CLEFT_OK && cleft_buf_appendf(&lock, "%s.lock", ref_path) != CLEFT_OK) {
+    if (rc != CLEFT_OK) {
+        goto done;
+    }
+    if (cleft_buf_appendf(&lock, "%s.lock", ref_path) != CLEFT_OK) {
         rc = CLEFT_ERR_FORMAT;
+        goto done;
     }
-    if (rc == CLEFT_OK) {
-        int fd = open(lock.data, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
-        if (fd < 0) {
-            rc = CLEFT_ERR_EXISTS;
-        } else {
-            char hex[CLEFT_OID_MAX_HEXSZ + 2];
-            cleft_oid_to_hex(oid, hex);
-            size_t hlen = (size_t)oid->len * 2;
-            hex[hlen++] = '\n';
-            rc = cleft_write_all(fd, hex, hlen);
-            if (close(fd) != 0 && rc == CLEFT_OK) {
-                rc = CLEFT_ERR_IO;
-            }
-            if (rc == CLEFT_OK && !allow_overwrite && cleft_refs_branch_exists(common_dir, full_ref)) {
-                rc = CLEFT_ERR_EXISTS;
-            }
-            if (rc == CLEFT_OK && rename(lock.data, ref_path) != 0) {
-                rc = CLEFT_ERR_IO;
-            }
-            if (rc != CLEFT_OK) {
-                unlink(lock.data);
-            }
-        }
+    int fd = open(lock.data, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        rc = CLEFT_ERR_EXISTS;
+        goto done;
     }
+    char hex[CLEFT_OID_MAX_HEXSZ + 2];
+    cleft_oid_to_hex(oid, hex);
+    size_t hlen = (size_t)oid->len * 2;
+    hex[hlen++] = '\n';
+    rc = cleft_write_all(fd, hex, hlen);
+    if (close(fd) != 0 && rc == CLEFT_OK) {
+        rc = CLEFT_ERR_IO;
+    }
+    if (rc == CLEFT_OK && !allow_overwrite && cleft_refs_branch_exists(common_dir, full_ref)) {
+        rc = CLEFT_ERR_EXISTS;
+    }
+    if (rc == CLEFT_OK && rename(lock.data, ref_path) != 0) {
+        rc = CLEFT_ERR_IO;
+    }
+    if (rc != CLEFT_OK) {
+        unlink(lock.data);
+    }
+done:
     cleft_buf_free(&lock);
     free(ref_path);
     return rc;

@@ -4,10 +4,10 @@
 #include "cleft.h"
 
 typedef struct {
+    bool is_bare;
     char top_level[CLEFT_PATH_MAX];
     char git_dir[CLEFT_PATH_MAX];
     char common_dir[CLEFT_PATH_MAX];
-    bool is_bare;
 } cleft_repo;
 
 int cleft_repo_discover(const char *start_dir, cleft_repo *repo);
