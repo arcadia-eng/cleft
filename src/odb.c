@@ -76,56 +76,47 @@ static CLEFT_ODB_COLD int add_pack_from_dir(cleft_odb *odb, const char *pack_dir
     if (mmap_readonly(cand.idx_path, &cand.idx_map, &cand.idx_len) != CLEFT_OK) {
         return CLEFT_OK;
     }
-    if (cand.idx_len >= 8 + 256 * 4 && memcmp(cand.idx_map, "\xfftOc", 4) == 0) {
+    int rc = CLEFT_ERR_UNSUPPORTED;
+    if (cand.idx_len >= 8 + 256 * 4 && cleft_get_be32(cand.idx_map) == 0xff744f63u) {
         if (cleft_get_be32(cand.idx_map + 4) != 2u) {
-            munmap(cand.idx_map, cand.idx_len);
-            return CLEFT_ERR_UNSUPPORTED;
+            goto fail;
         }
         cand.idx_version = 2;
         cand.obj_count = cleft_get_be32(cand.idx_map + 8 + 255 * 4);
     } else if (odb->hash_alg == CLEFT_HASH_SHA1 && cand.idx_len >= 256u * 4u + 40u) {
         uint32_t prev = 0;
-        bool valid_fanout = true;
         for (size_t i = 0; i < 256; i++) {
             uint32_t cur = cleft_get_be32(cand.idx_map + i * 4);
             if (cur < prev) {
-                valid_fanout = false;
-                break;
+                goto fail;
             }
             prev = cur;
         }
-        if (!valid_fanout || cand.idx_len != 256u * 4u + (size_t)prev * 24u + 40u) {
-            munmap(cand.idx_map, cand.idx_len);
-            return CLEFT_ERR_UNSUPPORTED;
+        if (cand.idx_len != 256u * 4u + (size_t)prev * 24u + 40u) {
+            goto fail;
         }
         cand.idx_version = 1;
         cand.obj_count = prev;
     } else {
-        munmap(cand.idx_map, cand.idx_len);
-        return CLEFT_ERR_UNSUPPORTED;
+        goto fail;
     }
-    if (mmap_readonly(cand.pack_path, &cand.pack_map, &cand.pack_len) != CLEFT_OK) {
-        munmap(cand.idx_map, cand.idx_len);
-        return CLEFT_OK;
+    rc = CLEFT_OK;
+    if (mmap_readonly(cand.pack_path, &cand.pack_map, &cand.pack_len) != CLEFT_OK ||
+        cand.pack_len < 12 || cleft_get_be32(cand.pack_map) != 0x5041434bu) {
+        goto fail;
     }
-    if (cand.pack_len < 12 || memcmp(cand.pack_map, "PACK", 4) != 0) {
-        munmap(cand.pack_map, cand.pack_len);
-        munmap(cand.idx_map, cand.idx_len);
-        return CLEFT_OK;
-    }
-    if (odb->pack_count == odb->pack_cap) {
-        size_t next_cap = odb->pack_cap == 0 ? 16 : odb->pack_cap * 2;
-        cleft_pack *np = realloc(odb->packs, next_cap * sizeof(cleft_pack));
-        if (np == NULL) {
-            munmap(cand.pack_map, cand.pack_len);
-            munmap(cand.idx_map, cand.idx_len);
-            return CLEFT_ERR_NOMEM;
-        }
-        odb->packs = np;
-        odb->pack_cap = next_cap;
+    if (!cleft_vec_grow((void **)&odb->packs, &odb->pack_cap, odb->pack_count + 1, sizeof(cleft_pack), 16)) {
+        rc = CLEFT_ERR_NOMEM;
+        goto fail;
     }
     odb->packs[odb->pack_count++] = cand;
     return CLEFT_OK;
+fail:
+    if (cand.pack_map != NULL) {
+        munmap(cand.pack_map, cand.pack_len);
+    }
+    munmap(cand.idx_map, cand.idx_len);
+    return rc;
 }
 
 static CLEFT_ODB_COLD int scan_pack_dir(cleft_odb *odb, const char *obj_dir) {
@@ -163,22 +154,14 @@ static CLEFT_ODB_COLD void load_midx(cleft_odb *odb, const char *obj_dir) {
     if (mmap_readonly(midx_path, &map, &len) != CLEFT_OK) {
         return;
     }
-    if (len < 12 || memcmp(map, "MIDX", 4) != 0 || map[4] != 1) {
-        munmap(map, len);
-        return;
-    }
-    uint8_t hash_ver = map[5];
+    cleft_midx *mx = NULL;
     uint8_t want_ver = odb->hash_alg == CLEFT_HASH_SHA256 ? 2 : 1;
-    if (hash_ver != want_ver) {
-        munmap(map, len);
-        return;
+    uint8_t chunk_count = len >= 12 ? map[6] : 0;
+    if (len < 12 || cleft_get_be32(map) != 0x4d494458u || map[4] != 1 ||
+        map[5] != want_ver || 12u + ((size_t)chunk_count + 1u) * 12u > len) {
+        goto fail;
     }
-    uint8_t chunk_count = map[6];
     uint32_t pack_count = cleft_get_be32(map + 8);
-    if (12u + ((size_t)chunk_count + 1u) * 12u > len) {
-        munmap(map, len);
-        return;
-    }
     const uint8_t *pnam = NULL;
     size_t pnam_len = 0;
     const uint8_t *oidf = NULL;
@@ -191,32 +174,30 @@ static CLEFT_ODB_COLD void load_midx(cleft_odb *odb, const char *obj_dir) {
         uint64_t off = cleft_get_be64(ce + 4);
         uint64_t next_off = cleft_get_be64(ce + 16);
         if (off > len || next_off > len || next_off < off) {
-            munmap(map, len);
-            return;
+            goto fail;
         }
         size_t clen = (size_t)(next_off - off);
-        if (memcmp(ce, "PNAM", 4) == 0) {
+        uint32_t tag = cleft_get_be32(ce);
+        if (tag == 0x504e414du) {
             pnam = map + off;
             pnam_len = clen;
-        } else if (memcmp(ce, "OIDF", 4) == 0 && clen == 256 * 4) {
+        } else if (tag == 0x4f494446u && clen == 256 * 4) {
             oidf = map + off;
-        } else if (memcmp(ce, "OIDL", 4) == 0) {
+        } else if (tag == 0x4f49444cu) {
             oidl = map + off;
-        } else if (memcmp(ce, "OOFF", 4) == 0) {
+        } else if (tag == 0x4f4f4646u) {
             ooff = map + off;
-        } else if (memcmp(ce, "LOFF", 4) == 0) {
+        } else if (tag == 0x4c4f4646u) {
             loff = map + off;
             loff_len = clen;
         }
     }
     if (pnam == NULL || oidf == NULL || oidl == NULL || ooff == NULL) {
-        munmap(map, len);
-        return;
+        goto fail;
     }
-    cleft_midx *mx = calloc(1, sizeof(*mx));
+    mx = calloc(1, sizeof(*mx));
     if (mx == NULL) {
-        munmap(map, len);
-        return;
+        goto fail;
     }
     mx->map = map;
     mx->len = len;
@@ -229,19 +210,14 @@ static CLEFT_ODB_COLD void load_midx(cleft_odb *odb, const char *obj_dir) {
     mx->obj_count = cleft_get_be32(oidf + 255 * 4);
     mx->pack_map_idx = malloc((size_t)pack_count * sizeof(size_t));
     if (mx->pack_map_idx == NULL) {
-        free(mx);
-        munmap(map, len);
-        return;
+        goto fail;
     }
     char pack_dir[CLEFT_PATH_MAX];
     (void)cleft_path_join(pack_dir, sizeof(pack_dir), obj_dir, "pack");
     size_t pos = 0;
     for (uint32_t pi = 0; pi < pack_count; pi++) {
         if (pos >= pnam_len) {
-            free(mx->pack_map_idx);
-            free(mx);
-            munmap(map, len);
-            return;
+            goto fail;
         }
         const char *idx_name = (const char *)(pnam + pos);
         size_t slen = strnlen(idx_name, pnam_len - pos);
@@ -256,14 +232,18 @@ static CLEFT_ODB_COLD void load_midx(cleft_odb *odb, const char *obj_dir) {
             }
         }
         if (found == SIZE_MAX) {
-            free(mx->pack_map_idx);
-            free(mx);
-            munmap(map, len);
-            return;
+            goto fail;
         }
         mx->pack_map_idx[pi] = found;
     }
     odb->midx = mx;
+    return;
+fail:
+    if (mx != NULL) {
+        free(mx->pack_map_idx);
+        free(mx);
+    }
+    munmap(map, len);
 }
 
 static CLEFT_ODB_COLD void free_midx(cleft_odb *odb) {
@@ -332,24 +312,15 @@ static CLEFT_ODB_COLD bool has_replace_refs(const char *common_dir) {
     if (prc == CLEFT_OK) {
         size_t i = 0;
         bool found = false;
-        while (i < len) {
-            size_t start = i;
-            while (i < len && raw[i] != '\n') {
-                i++;
-            }
-            size_t l = i - start;
-            if (i < len) {
-                i++;
-            }
-            while (l > 0 && raw[start + l - 1] == '\r') {
-                l--;
-            }
-            if (l == 0 || raw[start] == '#' || raw[start] == '^') {
+        const uint8_t *line = NULL;
+        size_t l = 0;
+        while (cleft_next_line(raw, len, &i, &line, &l)) {
+            if (l == 0 || line[0] == '#' || line[0] == '^') {
                 continue;
             }
-            const uint8_t *sp = memchr(raw + start, ' ', l);
+            const uint8_t *sp = memchr(line, ' ', l);
             if (sp != NULL) {
-                size_t rem = l - (size_t)(sp - (raw + start)) - 1;
+                size_t rem = l - (size_t)(sp - line) - 1;
                 if (rem >= 13 && memcmp(sp + 1, "refs/replace/", 13) == 0) {
                     found = true;
                     break;
@@ -394,18 +365,10 @@ static CLEFT_ODB_COLD bool unquote_alt_line(const char *src, size_t len, char *o
                 }
                 emit = (char)(v & 0xffu);
             } else {
-                switch (e) {
-                    case 'a': emit = '\a'; break;
-                    case 'b': emit = '\b'; break;
-                    case 'f': emit = '\f'; break;
-                    case 'n': emit = '\n'; break;
-                    case 'r': emit = '\r'; break;
-                    case 't': emit = '\t'; break;
-                    case 'v': emit = '\v'; break;
-                    case '\\': emit = '\\'; break;
-                    case '"': emit = '"'; break;
-                    default: emit = e; break;
-                }
+                static const char k_ef[] = "abfnrtv\\\"";
+                static const char k_et[] = "\a\b\f\n\r\t\v\\\"";
+                const char *hit = strchr(k_ef, (int)e);
+                emit = hit != NULL ? k_et[hit - k_ef] : e;
             }
         }
         if (opos + 1 >= out_sz) {
@@ -431,44 +394,24 @@ static CLEFT_ODB_COLD bool alt_visited_has(const alt_visited *v, const char *p) 
     return false;
 }
 
-static CLEFT_ODB_COLD int alt_visited_add(alt_visited *v, const char *p) {
-    if (v->count == v->cap) {
-        size_t ncap = v->cap == 0 ? 16 : v->cap * 2;
-        char **ni = realloc(v->items, ncap * sizeof(char *));
-        if (ni == NULL) {
-            return CLEFT_ERR_NOMEM;
-        }
-        v->items = ni;
-        v->cap = ncap;
+static CLEFT_ODB_COLD int odb_strvec_push(char ***items, size_t *count, size_t *cap, const char *s, size_t init_cap) {
+    if (!cleft_vec_grow((void **)items, cap, *count + 1, sizeof(char *), init_cap)) {
+        return CLEFT_ERR_NOMEM;
     }
-    size_t plen = strlen(p);
-    char *copy = malloc(plen + 1);
+    char *copy = strdup(s);
     if (copy == NULL) {
         return CLEFT_ERR_NOMEM;
     }
-    memcpy(copy, p, plen + 1);
-    v->items[v->count++] = copy;
+    (*items)[(*count)++] = copy;
     return CLEFT_OK;
 }
 
+static CLEFT_ODB_COLD int alt_visited_add(alt_visited *v, const char *p) {
+    return odb_strvec_push(&v->items, &v->count, &v->cap, p, 16);
+}
+
 static CLEFT_ODB_COLD int odb_push_alt(cleft_odb *odb, const char *dir) {
-    if (odb->alt_count == odb->alt_cap) {
-        size_t ncap = odb->alt_cap == 0 ? 8 : odb->alt_cap * 2;
-        char **na = realloc(odb->alt_dirs, ncap * sizeof(char *));
-        if (na == NULL) {
-            return CLEFT_ERR_NOMEM;
-        }
-        odb->alt_dirs = na;
-        odb->alt_cap = ncap;
-    }
-    size_t dlen = strlen(dir);
-    char *copy = malloc(dlen + 1);
-    if (copy == NULL) {
-        return CLEFT_ERR_NOMEM;
-    }
-    memcpy(copy, dir, dlen + 1);
-    odb->alt_dirs[odb->alt_count++] = copy;
-    return CLEFT_OK;
+    return odb_strvec_push(&odb->alt_dirs, &odb->alt_count, &odb->alt_cap, dir, 8);
 }
 
 static CLEFT_ODB_COLD int load_alternates_rec(cleft_odb *odb, const char *obj_dir, int depth, alt_visited *vis);
@@ -512,39 +455,27 @@ static CLEFT_ODB_COLD int load_alternates_rec(cleft_odb *odb, const char *obj_di
     }
     int rc = CLEFT_OK;
     size_t i = 0;
-    while (i < len && rc == CLEFT_OK) {
-        size_t start = i;
-        while (i < len && raw[i] != '\n') {
-            i++;
-        }
-        size_t l = i - start;
-        if (i < len) {
-            i++;
-        }
-        while (l > 0 && raw[start + l - 1] == '\r') {
-            l--;
-        }
-        if (l == 0 || raw[start] == '#') {
+    const uint8_t *lp = NULL;
+    size_t l = 0;
+    while (rc == CLEFT_OK && cleft_next_line(raw, len, &i, &lp, &l)) {
+        if (l == 0 || lp[0] == '#') {
             continue;
         }
         char line[CLEFT_PATH_MAX];
-        if (raw[start] == '"') {
-            if (!unquote_alt_line((const char *)(raw + start), l, line, sizeof(line))) {
-                continue;
-            }
-            if (line[0] == '\0') {
+        if (lp[0] == '"') {
+            if (!unquote_alt_line((const char *)lp, l, line, sizeof(line)) || line[0] == '\0') {
                 continue;
             }
         } else {
             if (l >= sizeof(line)) {
                 continue;
             }
-            memcpy(line, raw + start, l);
+            memcpy(line, lp, l);
             line[l] = '\0';
         }
         char resolved[CLEFT_PATH_MAX];
         if (line[0] == '/') {
-            snprintf(resolved, sizeof(resolved), "%s", line);
+            cleft_copy_cstr(resolved, sizeof(resolved), line);
         } else {
             if (cleft_path_join(resolved, sizeof(resolved), obj_dir, line) != CLEFT_OK) {
                 continue;
@@ -1058,6 +989,52 @@ static int parse_pack_entry_hdr(const cleft_pack *p, uint64_t offset, cleft_obj_
 
 static int read_by_oid(cleft_odb *odb, const cleft_oid *oid, int depth, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out);
 
+static int parse_pack_delta_base(
+    const cleft_pack *p,
+    cleft_hash_alg alg,
+    cleft_obj_type otype,
+    uint64_t offset,
+    size_t *pos_io,
+    uint64_t *base_offset_out,
+    cleft_oid *base_oid_out
+) {
+    size_t pos = *pos_io;
+    if (otype == CLEFT_OBJ_OFS_DELTA) {
+        if (pos >= p->pack_len) {
+            return CLEFT_ERR_FORMAT;
+        }
+        uint8_t b = p->pack_map[pos++];
+        uint64_t neg = (uint64_t)(b & 0x7fu);
+        while ((b & 0x80u) != 0u) {
+            if (pos >= p->pack_len) {
+                return CLEFT_ERR_FORMAT;
+            }
+            b = p->pack_map[pos++];
+            neg = ((neg + 1u) << 7) | (uint64_t)(b & 0x7fu);
+        }
+        if (base_offset_out != NULL) {
+            if (neg > offset) {
+                return CLEFT_ERR_FORMAT;
+            }
+            *base_offset_out = offset - neg;
+        }
+    } else if (otype == CLEFT_OBJ_REF_DELTA) {
+        size_t rawsz = cleft_oid_rawsz(alg);
+        if (pos + rawsz > p->pack_len) {
+            return CLEFT_ERR_FORMAT;
+        }
+        if (base_oid_out != NULL) {
+            base_oid_out->len = (uint8_t)rawsz;
+            memcpy(base_oid_out->bytes, p->pack_map + pos, rawsz);
+        }
+        pos += rawsz;
+    } else {
+        return CLEFT_ERR_FORMAT;
+    }
+    *pos_io = pos;
+    return CLEFT_OK;
+}
+
 static int read_pack_at_offset(cleft_odb *odb, size_t pack_idx, uint64_t offset, int depth, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
     if (depth > 512) {
         return CLEFT_ERR_FORMAT;
@@ -1093,32 +1070,7 @@ static int read_pack_at_offset(cleft_odb *odb, size_t pack_idx, uint64_t offset,
     }
     uint64_t base_offset = 0;
     cleft_oid base_oid = {0};
-    if (otype == CLEFT_OBJ_OFS_DELTA) {
-        if (pos >= p->pack_len) {
-            return CLEFT_ERR_FORMAT;
-        }
-        uint8_t b = p->pack_map[pos++];
-        uint64_t neg = (uint64_t)(b & 0x7fu);
-        while ((b & 0x80u) != 0u) {
-            if (pos >= p->pack_len) {
-                return CLEFT_ERR_FORMAT;
-            }
-            b = p->pack_map[pos++];
-            neg = ((neg + 1u) << 7) | (uint64_t)(b & 0x7fu);
-        }
-        if (neg > offset) {
-            return CLEFT_ERR_FORMAT;
-        }
-        base_offset = offset - neg;
-    } else if (otype == CLEFT_OBJ_REF_DELTA) {
-        size_t rawsz = cleft_oid_rawsz(odb->hash_alg);
-        if (pos + rawsz > p->pack_len) {
-            return CLEFT_ERR_FORMAT;
-        }
-        base_oid.len = (uint8_t)rawsz;
-        memcpy(base_oid.bytes, p->pack_map + pos, rawsz);
-        pos += rawsz;
-    } else {
+    if (parse_pack_delta_base(p, odb->hash_alg, otype, offset, &pos, &base_offset, &base_oid) != CLEFT_OK) {
         return CLEFT_ERR_FORMAT;
     }
     uint8_t *delta = NULL;
@@ -1280,69 +1232,17 @@ static int read_loose_from_dir(const char *obj_dir, const char *hex, cleft_obj_t
     return CLEFT_OK;
 }
 
-static int read_by_oid(cleft_odb *odb, const cleft_oid *oid, int depth, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
-    size_t pack_idx = 0;
-    uint64_t offset = 0;
-    if (lookup_in_midx(odb, oid, &pack_idx, &offset)) {
-        return read_pack_at_offset(odb, pack_idx, offset, depth, type_out, data_out, len_out);
+static bool odb_find_in_packs(const cleft_odb *odb, const cleft_oid *oid, size_t *pack_idx_out, uint64_t *offset_out) {
+    if (lookup_in_midx(odb, oid, pack_idx_out, offset_out)) {
+        return true;
     }
     for (size_t i = 0; i < odb->pack_count; i++) {
-        if (lookup_in_idx(&odb->packs[i], oid, &offset)) {
-            return read_pack_at_offset(odb, i, offset, depth, type_out, data_out, len_out);
+        if (lookup_in_idx(&odb->packs[i], oid, offset_out)) {
+            *pack_idx_out = i;
+            return true;
         }
     }
-    char hex[CLEFT_OID_MAX_HEXSZ + 1];
-    cleft_oid_to_hex(oid, hex);
-    int rc = read_loose_from_dir(odb->objects_dir, hex, type_out, data_out, len_out);
-    if (rc != CLEFT_ERR_NOTFOUND) {
-        return rc;
-    }
-    for (size_t i = 0; i < odb->alt_count; i++) {
-        rc = read_loose_from_dir(odb->alt_dirs[i], hex, type_out, data_out, len_out);
-        if (rc != CLEFT_ERR_NOTFOUND) {
-            return rc;
-        }
-    }
-    return CLEFT_ERR_NOTFOUND;
-}
-
-static CLEFT_ODB_COLD bool odb_rescan_packs(cleft_odb *odb, uint64_t seen_gen) {
-    pthread_rwlock_wrlock(&odb->packs_lock);
-    if (odb->pack_gen != seen_gen) {
-        pthread_rwlock_unlock(&odb->packs_lock);
-        return false;
-    }
-    (void)scan_pack_dir(odb, odb->objects_dir);
-    for (size_t i = 0; i < odb->alt_count; i++) {
-        (void)scan_pack_dir(odb, odb->alt_dirs[i]);
-    }
-    free_midx(odb);
-    load_midx(odb, odb->objects_dir);
-    odb->pack_gen++;
-    pthread_rwlock_unlock(&odb->packs_lock);
-    return true;
-}
-
-int cleft_odb_read(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
-    pthread_rwlock_rdlock(&odb->packs_lock);
-    uint64_t gen = odb->pack_gen;
-    int rc = read_by_oid(odb, oid, 0, type_out, data_out, len_out);
-    pthread_rwlock_unlock(&odb->packs_lock);
-    if (rc != CLEFT_ERR_NOTFOUND) {
-        return rc;
-    }
-    bool rescanned = odb_rescan_packs(odb, gen);
-    pthread_rwlock_rdlock(&odb->packs_lock);
-    uint64_t gen2 = odb->pack_gen;
-    rc = read_by_oid(odb, oid, 0, type_out, data_out, len_out);
-    pthread_rwlock_unlock(&odb->packs_lock);
-    if (rc == CLEFT_ERR_NOTFOUND && !rescanned) {
-        (void)odb_rescan_packs(odb, gen2);
-        pthread_rwlock_rdlock(&odb->packs_lock);
-        rc = read_by_oid(odb, oid, 0, type_out, data_out, len_out);
-        pthread_rwlock_unlock(&odb->packs_lock);
-    }
-    return rc;
+    return false;
 }
 
 static int blob_size_in_pack(const cleft_odb *odb, size_t pack_idx, uint64_t offset, uint64_t *size_out) {
@@ -1357,24 +1257,7 @@ static int blob_size_in_pack(const cleft_odb *odb, size_t pack_idx, uint64_t off
         *size_out = size;
         return CLEFT_OK;
     }
-    if (otype == CLEFT_OBJ_OFS_DELTA) {
-        if (pos >= p->pack_len) {
-            return CLEFT_ERR_FORMAT;
-        }
-        uint8_t b = p->pack_map[pos++];
-        while ((b & 0x80u) != 0u) {
-            if (pos >= p->pack_len) {
-                return CLEFT_ERR_FORMAT;
-            }
-            b = p->pack_map[pos++];
-        }
-    } else if (otype == CLEFT_OBJ_REF_DELTA) {
-        size_t rawsz = cleft_oid_rawsz(odb->hash_alg);
-        if (pos + rawsz > p->pack_len) {
-            return CLEFT_ERR_FORMAT;
-        }
-        pos += rawsz;
-    } else {
+    if (parse_pack_delta_base(p, odb->hash_alg, otype, offset, &pos, NULL, NULL) != CLEFT_OK) {
         return CLEFT_ERR_FORMAT;
     }
     uint8_t hdr[32];
@@ -1439,25 +1322,29 @@ static int blob_size_loose_from_dir(const char *obj_dir, const char *hex, uint64
     return CLEFT_OK;
 }
 
-static int blob_size_by_oid(const cleft_odb *odb, const cleft_oid *oid, uint64_t *size_out) {
+static int odb_query_by_oid(
+    cleft_odb *odb,
+    const cleft_oid *oid,
+    int depth,
+    cleft_obj_type *type_out,
+    uint8_t **data_out,
+    size_t *len_out,
+    uint64_t *size_out
+) {
     size_t pack_idx = 0;
     uint64_t offset = 0;
-    if (lookup_in_midx(odb, oid, &pack_idx, &offset)) {
-        return blob_size_in_pack(odb, pack_idx, offset, size_out);
-    }
-    for (size_t i = 0; i < odb->pack_count; i++) {
-        if (lookup_in_idx(&odb->packs[i], oid, &offset)) {
-            return blob_size_in_pack(odb, i, offset, size_out);
-        }
+    if (odb_find_in_packs(odb, oid, &pack_idx, &offset)) {
+        return size_out != NULL
+            ? blob_size_in_pack(odb, pack_idx, offset, size_out)
+            : read_pack_at_offset(odb, pack_idx, offset, depth, type_out, data_out, len_out);
     }
     char hex[CLEFT_OID_MAX_HEXSZ + 1];
     cleft_oid_to_hex(oid, hex);
-    int rc = blob_size_loose_from_dir(odb->objects_dir, hex, size_out);
-    if (rc != CLEFT_ERR_NOTFOUND) {
-        return rc;
-    }
-    for (size_t i = 0; i < odb->alt_count; i++) {
-        rc = blob_size_loose_from_dir(odb->alt_dirs[i], hex, size_out);
+    for (size_t i = 0; i <= odb->alt_count; i++) {
+        const char *dir = i == 0 ? odb->objects_dir : odb->alt_dirs[i - 1];
+        int rc = size_out != NULL
+            ? blob_size_loose_from_dir(dir, hex, size_out)
+            : read_loose_from_dir(dir, hex, type_out, data_out, len_out);
         if (rc != CLEFT_ERR_NOTFOUND) {
             return rc;
         }
@@ -1465,24 +1352,55 @@ static int blob_size_by_oid(const cleft_odb *odb, const cleft_oid *oid, uint64_t
     return CLEFT_ERR_NOTFOUND;
 }
 
-int cleft_odb_blob_size(cleft_odb *odb, const cleft_oid *oid, uint64_t *size_out) {
-    pthread_rwlock_rdlock(&odb->packs_lock);
-    uint64_t gen = odb->pack_gen;
-    int rc = blob_size_by_oid(odb, oid, size_out);
-    pthread_rwlock_unlock(&odb->packs_lock);
-    if (rc != CLEFT_ERR_NOTFOUND) {
-        return rc;
-    }
-    bool rescanned = odb_rescan_packs(odb, gen);
-    pthread_rwlock_rdlock(&odb->packs_lock);
-    uint64_t gen2 = odb->pack_gen;
-    rc = blob_size_by_oid(odb, oid, size_out);
-    pthread_rwlock_unlock(&odb->packs_lock);
-    if (rc == CLEFT_ERR_NOTFOUND && !rescanned) {
-        (void)odb_rescan_packs(odb, gen2);
-        pthread_rwlock_rdlock(&odb->packs_lock);
-        rc = blob_size_by_oid(odb, oid, size_out);
+static int read_by_oid(cleft_odb *odb, const cleft_oid *oid, int depth, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
+    return odb_query_by_oid(odb, oid, depth, type_out, data_out, len_out, NULL);
+}
+
+static CLEFT_ODB_COLD bool odb_rescan_packs(cleft_odb *odb, uint64_t seen_gen) {
+    pthread_rwlock_wrlock(&odb->packs_lock);
+    if (odb->pack_gen != seen_gen) {
         pthread_rwlock_unlock(&odb->packs_lock);
+        return false;
     }
-    return rc;
+    (void)scan_pack_dir(odb, odb->objects_dir);
+    for (size_t i = 0; i < odb->alt_count; i++) {
+        (void)scan_pack_dir(odb, odb->alt_dirs[i]);
+    }
+    free_midx(odb);
+    load_midx(odb, odb->objects_dir);
+    odb->pack_gen++;
+    pthread_rwlock_unlock(&odb->packs_lock);
+    return true;
+}
+
+static int odb_query_with_rescan(
+    cleft_odb *odb,
+    const cleft_oid *oid,
+    cleft_obj_type *type_out,
+    uint8_t **data_out,
+    size_t *len_out,
+    uint64_t *size_out
+) {
+    bool rescanned = false;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        pthread_rwlock_rdlock(&odb->packs_lock);
+        uint64_t gen = odb->pack_gen;
+        int rc = odb_query_by_oid(odb, oid, 0, type_out, data_out, len_out, size_out);
+        pthread_rwlock_unlock(&odb->packs_lock);
+        if (rc != CLEFT_ERR_NOTFOUND || attempt == 2 || (attempt == 1 && rescanned)) {
+            return rc;
+        }
+        if (odb_rescan_packs(odb, gen)) {
+            rescanned = true;
+        }
+    }
+    return CLEFT_ERR_NOTFOUND;
+}
+
+int cleft_odb_read(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
+    return odb_query_with_rescan(odb, oid, type_out, data_out, len_out, NULL);
+}
+
+int cleft_odb_blob_size(cleft_odb *odb, const cleft_oid *oid, uint64_t *size_out) {
+    return odb_query_with_rescan(odb, oid, NULL, NULL, NULL, size_out);
 }

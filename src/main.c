@@ -3,6 +3,7 @@
 #include "worktree.h"
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,46 +33,72 @@ static CLEFT_MAIN_COLD void print_usage(void) {
     );
 }
 
-static bool is_passthrough_subcmd(const char *cmd) {
-    return strcmp(cmd, "list") == 0 ||
-           strcmp(cmd, "lock") == 0 ||
-           strcmp(cmd, "unlock") == 0 ||
-           strcmp(cmd, "move") == 0 ||
-           strcmp(cmd, "remove") == 0 ||
-           strcmp(cmd, "repair") == 0 ||
-           strcmp(cmd, "prune") == 0;
-}
-
-static CLEFT_MAIN_COLD int refuse_require_cow_cli(bool json_out, const char *reason) {
-    if (json_out) {
-        cleft_buf j;
-        cleft_buf_init(&j);
-        (void)cleft_buf_append_str(&j, "{\"ok\":false,\"backend\":\"cleft\",\"exit_code\":128,\"fallback_reason\":");
-        cleft_json_append_escaped(&j, reason);
-        (void)cleft_buf_append_str(&j, ",\"error\":");
-        char msg[320];
-        snprintf(msg, sizeof(msg), "--require-cow: refusing fallback to git worktree add (%s)", reason);
-        cleft_json_append_escaped(&j, msg);
-        (void)cleft_buf_append_str(&j, "}\n");
-        (void)fwrite(j.data, 1, j.len, stdout);
-        cleft_buf_free(&j);
-    } else {
-        fprintf(stderr, "fatal: --require-cow: refusing fallback to git worktree add (%s)\n", reason);
+static bool str_in_list(const char *s, const char *const *list, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (strcmp(s, list[i]) == 0) {
+            return true;
+        }
     }
-    return 128;
+    return false;
 }
 
-static void scan_remaining_cleft_flags(int argc, char **argv, int start, bool *require_cow, bool *json_out) {
-    for (int i = start; i < argc; i++) {
+typedef struct {
+    const char *name;
+    uint16_t val_off;
+    uint16_t exp_off;
+    bool val;
+} add_bool_opt;
+
+static CLEFT_MAIN_COLD int parse_opt_value(
+    int argc,
+    char **argv,
+    int *i,
+    const char *opt_name,
+    const char **val_out
+) {
+    const char *a = argv[*i];
+    size_t nlen = strlen(opt_name);
+    if (strncmp(a, opt_name, nlen) != 0) {
+        return 0;
+    }
+    if (a[nlen] == '=') {
+        *val_out = a + nlen + 1;
+        return 1;
+    }
+    if (a[nlen] != '\0') {
+        return 0;
+    }
+    if (*i + 1 >= argc) {
+        fprintf(stderr, "error: option '%s' requires a value\n", opt_name);
+        return -1;
+    }
+    *val_out = argv[++(*i)];
+    return 1;
+}
+
+static CLEFT_MAIN_COLD __attribute__((noinline)) int delegate_cli_add(
+    int argc,
+    char **argv,
+    int scan_start,
+    bool require_cow,
+    bool json_out,
+    const char *reason
+) {
+    for (int i = scan_start; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0) {
             break;
         }
         if (strcmp(argv[i], "--require-cow") == 0) {
-            *require_cow = true;
+            require_cow = true;
         } else if (strcmp(argv[i], "--json") == 0) {
-            *json_out = true;
+            json_out = true;
         }
     }
+    if (require_cow) {
+        return cleft_refuse_require_cow(json_out, reason);
+    }
+    cleft_exec_git_worktree(argc, argv);
+    return 127;
 }
 
 static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
@@ -133,97 +160,92 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     opts = saved;
                     seen_b = saved_b;
                     seen_B = saved_B;
-                    scan_remaining_cleft_flags(argc, argv, i + 1, &opts.require_cow, &opts.json_output);
-                    if (opts.require_cow) {
-                        return refuse_require_cow_cli(opts.json_output, "flag_delegated");
-                    }
-                    cleft_exec_git_worktree(argc, argv);
+                    return delegate_cli_add(argc, argv, i + 1, opts.require_cow, opts.json_output, "flag_delegated");
                 }
                 i = next_i;
                 continue;
             }
+            static const add_bool_opt k_bool_opts[16] = {
+                {"--detach", (uint16_t)offsetof(cleft_add_opts, detach), UINT16_MAX, true},
+                {"--quiet", (uint16_t)offsetof(cleft_add_opts, quiet), UINT16_MAX, true},
+                {"--checkout", (uint16_t)offsetof(cleft_add_opts, no_checkout), UINT16_MAX, false},
+                {"--no-checkout", (uint16_t)offsetof(cleft_add_opts, no_checkout), UINT16_MAX, true},
+                {"--lock", (uint16_t)offsetof(cleft_add_opts, lock), UINT16_MAX, true},
+                {"--orphan", (uint16_t)offsetof(cleft_add_opts, orphan), UINT16_MAX, true},
+                {"--track", (uint16_t)offsetof(cleft_add_opts, track_value), (uint16_t)offsetof(cleft_add_opts, track_explicit), true},
+                {"--no-track", (uint16_t)offsetof(cleft_add_opts, track_value), (uint16_t)offsetof(cleft_add_opts, track_explicit), false},
+                {"--guess-remote", (uint16_t)offsetof(cleft_add_opts, guess_remote_value), (uint16_t)offsetof(cleft_add_opts, guess_remote_explicit), true},
+                {"--no-guess-remote", (uint16_t)offsetof(cleft_add_opts, guess_remote_value), (uint16_t)offsetof(cleft_add_opts, guess_remote_explicit), false},
+                {"--relative-paths", (uint16_t)offsetof(cleft_add_opts, relative_paths_value), (uint16_t)offsetof(cleft_add_opts, relative_paths_explicit), true},
+                {"--no-relative-paths", (uint16_t)offsetof(cleft_add_opts, relative_paths_value), (uint16_t)offsetof(cleft_add_opts, relative_paths_explicit), false},
+                {"--include", (uint16_t)offsetof(cleft_add_opts, include_ignored), (uint16_t)offsetof(cleft_add_opts, include_explicit), true},
+                {"--no-include", (uint16_t)offsetof(cleft_add_opts, include_ignored), (uint16_t)offsetof(cleft_add_opts, include_explicit), false},
+                {"--require-cow", (uint16_t)offsetof(cleft_add_opts, require_cow), UINT16_MAX, true},
+                {"--json", (uint16_t)offsetof(cleft_add_opts, json_output), UINT16_MAX, true}
+            };
+            bool matched = false;
             if (strcmp(a, "--force") == 0) {
                 opts.force++;
-            } else if (strcmp(a, "--detach") == 0) {
-                opts.detach = true;
-            } else if (strcmp(a, "--quiet") == 0) {
-                opts.quiet = true;
-            } else if (strcmp(a, "--checkout") == 0) {
-                opts.no_checkout = false;
-            } else if (strcmp(a, "--no-checkout") == 0) {
-                opts.no_checkout = true;
-            } else if (strcmp(a, "--lock") == 0) {
-                opts.lock = true;
-            } else if (strcmp(a, "--orphan") == 0) {
-                opts.orphan = true;
-            } else if (strcmp(a, "--track") == 0) {
-                opts.track_explicit = true;
-                opts.track_value = true;
-            } else if (strcmp(a, "--no-track") == 0) {
-                opts.track_explicit = true;
-                opts.track_value = false;
-            } else if (strcmp(a, "--guess-remote") == 0) {
-                opts.guess_remote_explicit = true;
-                opts.guess_remote_value = true;
-            } else if (strcmp(a, "--no-guess-remote") == 0) {
-                opts.guess_remote_explicit = true;
-                opts.guess_remote_value = false;
-            } else if (strcmp(a, "--relative-paths") == 0) {
-                opts.relative_paths_explicit = true;
-                opts.relative_paths_value = true;
-            } else if (strcmp(a, "--no-relative-paths") == 0) {
-                opts.relative_paths_explicit = true;
-                opts.relative_paths_value = false;
-            } else if (strcmp(a, "--include") == 0) {
-                opts.include_explicit = true;
-                opts.include_ignored = true;
-            } else if (strcmp(a, "--no-include") == 0) {
-                opts.include_explicit = true;
-                opts.include_ignored = false;
-            } else if (strcmp(a, "--require-cow") == 0) {
-                opts.require_cow = true;
-            } else if (strcmp(a, "--json") == 0) {
-                opts.json_output = true;
-            } else if (strcmp(a, "--reason") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "error: option '--reason' requires a value\n");
-                    return 129;
-                }
-                opts.lock_reason = argv[++i];
-            } else if (strncmp(a, "--reason=", 9) == 0) {
-                opts.lock_reason = a + 9;
-            } else if (strcmp(a, "--verify") == 0 || strncmp(a, "--verify=", 9) == 0) {
-                const char *v = a[8] == '=' ? a + 9 : (i + 1 < argc ? argv[++i] : NULL);
-                if (v == NULL) {
-                    fprintf(stderr, "error: option '--verify' requires a value\n");
-                    return 129;
-                }
-                if (strcmp(v, "hash") == 0) {
-                    opts.verify_mode = CLEFT_VERIFY_HASH;
-                } else if (strcmp(v, "stat") == 0) {
-                    opts.verify_mode = CLEFT_VERIFY_STAT;
-                } else {
-                    fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
-                    return 129;
-                }
-            } else if (strcmp(a, "--index-version") == 0 || strncmp(a, "--index-version=", 16) == 0) {
-                const char *v = a[15] == '=' ? a + 16 : (i + 1 < argc ? argv[++i] : NULL);
-                if (v == NULL) {
-                    fprintf(stderr, "error: option '--index-version' requires a value\n");
-                    return 129;
-                }
-                int iv = atoi(v);
-                if (iv < 2 || iv > 4) {
-                    fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
-                    return 129;
-                }
-                opts.index_version_override = iv;
+                matched = true;
             } else {
-                scan_remaining_cleft_flags(argc, argv, i + 1, &opts.require_cow, &opts.json_output);
-                if (opts.require_cow) {
-                    return refuse_require_cow_cli(opts.json_output, "flag_delegated");
+                for (size_t k = 0; k < 16; k++) {
+                    if (strcmp(a, k_bool_opts[k].name) == 0) {
+                        *(bool *)((char *)&opts + k_bool_opts[k].val_off) = k_bool_opts[k].val;
+                        if (k_bool_opts[k].exp_off != UINT16_MAX) {
+                            *(bool *)((char *)&opts + k_bool_opts[k].exp_off) = true;
+                        }
+                        matched = true;
+                        break;
+                    }
                 }
-                cleft_exec_git_worktree(argc, argv);
+            }
+            if (!matched) {
+                const char *v = NULL;
+                int pr = parse_opt_value(argc, argv, &i, "--reason", &v);
+                if (pr < 0) {
+                    return 129;
+                }
+                if (pr > 0) {
+                    opts.lock_reason = v;
+                    matched = true;
+                }
+            }
+            if (!matched) {
+                const char *v = NULL;
+                int pr = parse_opt_value(argc, argv, &i, "--verify", &v);
+                if (pr < 0) {
+                    return 129;
+                }
+                if (pr > 0) {
+                    if (strcmp(v, "hash") == 0) {
+                        opts.verify_mode = CLEFT_VERIFY_HASH;
+                    } else if (strcmp(v, "stat") == 0) {
+                        opts.verify_mode = CLEFT_VERIFY_STAT;
+                    } else {
+                        fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
+                        return 129;
+                    }
+                    matched = true;
+                }
+            }
+            if (!matched) {
+                const char *v = NULL;
+                int pr = parse_opt_value(argc, argv, &i, "--index-version", &v);
+                if (pr < 0) {
+                    return 129;
+                }
+                if (pr > 0) {
+                    int iv = atoi(v);
+                    if (iv < 2 || iv > 4) {
+                        fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
+                        return 129;
+                    }
+                    opts.index_version_override = iv;
+                    matched = true;
+                }
+            }
+            if (!matched) {
+                return delegate_cli_add(argc, argv, i + 1, opts.require_cow, opts.json_output, "flag_delegated");
             }
             continue;
         }
@@ -232,11 +254,7 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         } else if (pos_count == 1) {
             opts.commit_ish = a;
         } else {
-            scan_remaining_cleft_flags(argc, argv, i + 1, &opts.require_cow, &opts.json_output);
-            if (opts.require_cow) {
-                return refuse_require_cow_cli(opts.json_output, "flag_delegated");
-            }
-            cleft_exec_git_worktree(argc, argv);
+            return delegate_cli_add(argc, argv, i + 1, opts.require_cow, opts.json_output, "flag_delegated");
         }
         pos_count++;
     }
@@ -250,10 +268,7 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         return 128;
     }
     if (pos_count == 0) {
-        if (opts.require_cow) {
-            return refuse_require_cow_cli(opts.json_output, "missing_path");
-        }
-        cleft_exec_git_worktree(argc, argv);
+        return delegate_cli_add(argc, argv, argc, opts.require_cow, opts.json_output, "missing_path");
     }
     return cleft_cmd_add(&opts);
 }
@@ -292,18 +307,21 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
     }
 
     const char *cmd = argv[1];
-    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0 || strcmp(cmd, "help") == 0) {
+    static const char *const k_help[3] = {"-h", "--help", "help"};
+    static const char *const k_ver[3] = {"-V", "--version", "version"};
+    static const char *const k_pass[7] = {"list", "lock", "unlock", "move", "remove", "repair", "prune"};
+    if (str_in_list(cmd, k_help, 3)) {
         print_usage();
         return 0;
     }
-    if (strcmp(cmd, "-V") == 0 || strcmp(cmd, "--version") == 0 || strcmp(cmd, "version") == 0) {
+    if (str_in_list(cmd, k_ver, 3)) {
         printf("cleft %s\n", CLEFT_VERSION);
         return 0;
     }
     if (strcmp(cmd, "add") == 0) {
         return parse_and_run_add(argc, argv);
     }
-    if (is_passthrough_subcmd(cmd)) {
+    if (str_in_list(cmd, k_pass, 7)) {
         cleft_exec_git_worktree(argc, argv);
     }
     if (strcmp(cmd, "doctor") == 0) {

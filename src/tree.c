@@ -130,14 +130,8 @@ static int plan_push(cleft_plan *plan, const char *path, size_t path_len, uint32
     if (!cleft_path_is_safe(path, path_len)) {
         return CLEFT_ERR_FORMAT;
     }
-    if (plan->count == plan->cap) {
-        size_t ncap = plan->cap == 0 ? 1024 : plan->cap * 2;
-        cleft_target_entry *ne = realloc(plan->entries, ncap * sizeof(cleft_target_entry));
-        if (ne == NULL) {
-            return CLEFT_ERR_NOMEM;
-        }
-        plan->entries = ne;
-        plan->cap = ncap;
+    if (!cleft_vec_grow((void **)&plan->entries, &plan->cap, plan->count + 1, sizeof(cleft_target_entry), 1024)) {
+        return CLEFT_ERR_NOMEM;
     }
     char *copy = cleft_arena_strndup(&plan->arena, path, path_len);
     if (copy == NULL) {
@@ -203,14 +197,9 @@ static int parse_tree_items(const uint8_t *buf, size_t len, cleft_hash_alg alg, 
             free(items);
             return CLEFT_ERR_FORMAT;
         }
-        if (cnt == cap) {
-            cap *= 2;
-            raw_tree_item *ni = realloc(items, cap * sizeof(raw_tree_item));
-            if (ni == NULL) {
-                free(items);
-                return CLEFT_ERR_NOMEM;
-            }
-            items = ni;
+        if (!cleft_vec_grow((void **)&items, &cap, cnt + 1, sizeof(raw_tree_item), 32)) {
+            free(items);
+            return CLEFT_ERR_NOMEM;
         }
         items[cnt].mode = mode;
         items[cnt].name = name;
@@ -411,17 +400,7 @@ typedef struct {
     bool dir_only;
     bool leading_slash;
     bool anchored;
-    bool has_meta;
 } sparse_rule;
-
-static bool pattern_has_meta(const char *p, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (p[i] == '*' || p[i] == '?' || p[i] == '[' || p[i] == '\\') {
-            return true;
-        }
-    }
-    return false;
-}
 
 static const char *fold_path_ascii(const char *path, bool ignore_case, char *buf, size_t buf_sz) {
     if (!ignore_case) {
@@ -516,67 +495,52 @@ static bool build_cone_ruleset(const sparse_rule *rules, size_t nrules, bool has
     cs->dirs = calloc(nrules, sizeof(*cs->dirs));
     cs->dir_lens = calloc(nrules, sizeof(*cs->dir_lens));
     if (cs->kinds == NULL || cs->dirs == NULL || cs->dir_lens == NULL) {
-        free_cone_ruleset(cs);
-        return false;
+        goto fail;
     }
     char unesc[CLEFT_PATH_MAX];
     for (size_t i = 0; i < nrules; i++) {
         const sparse_rule *r = &rules[i];
         if (!r->leading_slash) {
-            free_cone_ruleset(cs);
-            return false;
+            goto fail;
         }
         if (r->pat_len == 1 && r->pat[0] == '*') {
-            if (!r->negated && !r->dir_only) {
+            if (!r->dir_only) {
+                if (r->negated) {
+                    goto fail;
+                }
                 cs->full_cone = true;
-                continue;
-            }
-            if (r->negated && r->dir_only) {
+            } else if (r->negated) {
                 cs->full_cone = false;
-                continue;
             }
-            if (!r->negated && r->dir_only) {
-                continue;
-            }
-            free_cone_ruleset(cs);
-            return false;
+            continue;
         }
         if (!r->dir_only) {
-            free_cone_ruleset(cs);
-            return false;
+            goto fail;
         }
         size_t ulen = 0;
         if (!r->negated) {
             if (!cone_unescape_dir(r->pat, r->pat_len, unesc, sizeof(unesc), &ulen)) {
-                free_cone_ruleset(cs);
-                return false;
+                goto fail;
             }
             for (size_t j = 0; j < i; j++) {
                 if (cs->kinds[j] == CONE_RULE_PARENT &&
                     cs->dir_lens[j] == ulen &&
                     memcmp(cs->dirs[j], unesc, ulen) == 0) {
-                    free_cone_ruleset(cs);
-                    return false;
+                    goto fail;
                 }
             }
-            char *copy = malloc(ulen + 1);
+            char *copy = cleft_strdup_n(unesc, ulen);
             if (copy == NULL) {
-                free_cone_ruleset(cs);
-                return false;
+                goto fail;
             }
-            memcpy(copy, unesc, ulen + 1);
             cs->dirs[i] = copy;
             cs->dir_lens[i] = ulen;
             cs->kinds[i] = CONE_RULE_RECURSIVE;
             continue;
         }
-        if (r->pat_len < 3 || r->pat[r->pat_len - 1] != '*' || r->pat[r->pat_len - 2] != '/') {
-            free_cone_ruleset(cs);
-            return false;
-        }
-        if (!cone_unescape_dir(r->pat, r->pat_len - 2, unesc, sizeof(unesc), &ulen)) {
-            free_cone_ruleset(cs);
-            return false;
+        if (r->pat_len < 3 || r->pat[r->pat_len - 1] != '*' || r->pat[r->pat_len - 2] != '/' ||
+            !cone_unescape_dir(r->pat, r->pat_len - 2, unesc, sizeof(unesc), &ulen)) {
+            goto fail;
         }
         bool matched_recursive = false;
         for (size_t j = i; j > 0; j--) {
@@ -590,11 +554,13 @@ static bool build_cone_ruleset(const sparse_rule *rules, size_t nrules, bool has
             }
         }
         if (!matched_recursive) {
-            free_cone_ruleset(cs);
-            return false;
+            goto fail;
         }
     }
     return true;
+fail:
+    free_cone_ruleset(cs);
+    return false;
 }
 
 static int sparse_last_match_exact(const char *path, bool is_dir, const sparse_rule *rules, size_t nrules) {
@@ -707,18 +673,10 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
     if (len >= 3 && raw[0] == 0xEFu && raw[1] == 0xBBu && raw[2] == 0xBFu) {
         i = 3;
     }
-    while (i < len) {
-        size_t start = i;
-        while (i < len && raw[i] != '\n') {
-            i++;
-        }
-        size_t l = i - start;
-        if (i < len) {
-            i++;
-        }
-        while (l > 0 && raw[start + l - 1] == '\r') {
-            l--;
-        }
+    const uint8_t *line_p = NULL;
+    size_t l = 0;
+    while (cleft_next_line(raw, len, &i, &line_p, &l)) {
+        size_t start = (size_t)(line_p - raw);
         while (l > 0 && raw[start + l - 1] == ' ') {
             size_t bs = 0;
             while (bs + 1 < l && raw[start + l - 2 - bs] == '\\') {
@@ -760,19 +718,13 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
         if (!anchored && memchr(raw + start, '/', l) != NULL) {
             anchored = true;
         }
-        if (nrules == cap) {
-            cap = cap == 0 ? 32 : cap * 2;
-            sparse_rule *nr = realloc(rules, cap * sizeof(sparse_rule));
-            if (nr == NULL) {
-                break;
-            }
-            rules = nr;
+        if (!cleft_vec_grow((void **)&rules, &cap, nrules + 1, sizeof(sparse_rule), 32)) {
+            break;
         }
-        char *pat = malloc(l + 1);
+        char *pat = cleft_strdup_n((const char *)(raw + start), l);
         if (pat == NULL) {
             break;
         }
-        memcpy(pat, raw + start, l);
         if (ignore_case) {
             for (size_t k = 0; k < l; k++) {
                 unsigned char c = (unsigned char)pat[k];
@@ -788,7 +740,6 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
         rules[nrules].leading_slash = leading_slash;
         rules[nrules].anchored = anchored;
         rules[nrules].dir_only = dir_only;
-        rules[nrules].has_meta = pattern_has_meta(pat, l);
         nrules++;
     }
     *rules_out = rules;
@@ -951,25 +902,17 @@ static unsigned attr_token_rules(const char *tok, size_t len, bool crlf_checkout
     if (len == 0 || tok[0] == '-' || tok[0] == '!') {
         return 0u;
     }
-    if (len >= 7 && memcmp(tok, "filter=", 7) == 0) {
-        return CLEFT_ATTR_RULE_CHECKOUT;
-    }
-    if (len >= 21 && memcmp(tok, "working-tree-encoding", 21) == 0) {
-        return CLEFT_ATTR_RULE_CHECKOUT;
-    }
-    if (len == 5 && memcmp(tok, "ident", 5) == 0) {
-        return CLEFT_ATTR_RULE_CHECKOUT;
-    }
     if (len == 6 && memcmp(tok, "eol=lf", 6) == 0) {
         return CLEFT_ATTR_RULE_TEXT_CLEAN;
     }
-    if (len >= 4 && memcmp(tok, "eol=", 4) == 0) {
+    if ((len >= 7 && memcmp(tok, "filter=", 7) == 0) ||
+        (len >= 21 && memcmp(tok, "working-tree-encoding", 21) == 0) ||
+        (len == 5 && memcmp(tok, "ident", 5) == 0) ||
+        (len >= 4 && memcmp(tok, "eol=", 4) == 0)) {
         return CLEFT_ATTR_RULE_CHECKOUT;
     }
-    if ((len == 4 && memcmp(tok, "text", 4) == 0) || (len > 5 && memcmp(tok, "text=", 5) == 0)) {
-        return crlf_checkout ? CLEFT_ATTR_RULE_CHECKOUT : CLEFT_ATTR_RULE_TEXT_CLEAN;
-    }
-    if ((len == 4 && memcmp(tok, "crlf", 4) == 0) || (len > 5 && memcmp(tok, "crlf=", 5) == 0)) {
+    if ((len == 4 || (len > 5 && tok[4] == '=')) &&
+        (memcmp(tok, "text", 4) == 0 || memcmp(tok, "crlf", 4) == 0)) {
         return crlf_checkout ? CLEFT_ATTR_RULE_CHECKOUT : CLEFT_ATTR_RULE_TEXT_CLEAN;
     }
     return 0u;
@@ -978,18 +921,10 @@ static unsigned attr_token_rules(const char *tok, size_t len, bool crlf_checkout
 unsigned cleft_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checkout) {
     unsigned mask = 0u;
     size_t i = 0;
-    while (i < len) {
-        size_t start = i;
-        while (i < len && data[i] != '\n') {
-            i++;
-        }
-        size_t l = i - start;
-        if (i < len) {
-            i++;
-        }
-        while (l > 0 && data[start + l - 1] == '\r') {
-            l--;
-        }
+    const uint8_t *line_p = NULL;
+    size_t l = 0;
+    while (cleft_next_line(data, len, &i, &line_p, &l)) {
+        size_t start = (size_t)(line_p - data);
         while (l > 0 && (data[start] == ' ' || data[start] == '\t')) {
             start++;
             l--;
@@ -1028,29 +963,7 @@ unsigned cleft_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checko
 }
 
 static bool resolve_attr_file_path(const char *raw_path, const char *base_dir, char *out, size_t out_sz) {
-    if (raw_path == NULL || raw_path[0] == '\0') {
-        return false;
-    }
-    if (raw_path[0] == '~' && (raw_path[1] == '/' || raw_path[1] == '\0')) {
-        const char *home = getenv("HOME");
-        if (home == NULL || home[0] == '\0') {
-            return false;
-        }
-        if (raw_path[1] == '/') {
-            return cleft_path_join(out, out_sz, home, raw_path + 2) == CLEFT_OK;
-        }
-        snprintf(out, out_sz, "%s", home);
-        return true;
-    }
-    if (raw_path[0] == '/') {
-        snprintf(out, out_sz, "%s", raw_path);
-        return true;
-    }
-    if (base_dir != NULL && base_dir[0] != '\0') {
-        return cleft_path_join(out, out_sz, base_dir, raw_path) == CLEFT_OK;
-    }
-    snprintf(out, out_sz, "%s", raw_path);
-    return true;
+    return cleft_resolve_tilde_path(raw_path, base_dir, true, out, out_sz);
 }
 
 static bool global_attributes_path(const cleft_config *cfg, const char *base_dir, char *out, size_t out_sz) {
@@ -1097,46 +1010,13 @@ typedef enum {
     ENV_BOOL_INVALID = -1
 } env_bool_state;
 
-static bool str_eq_ascii_ci(const char *a, const char *b) {
-    while (*a != '\0' && *b != '\0') {
-        unsigned char ca = (unsigned char)*a++;
-        unsigned char cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') {
-            ca = (unsigned char)(ca - 'A' + 'a');
-        }
-        if (cb >= 'A' && cb <= 'Z') {
-            cb = (unsigned char)(cb - 'A' + 'a');
-        }
-        if (ca != cb) {
-            return false;
-        }
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 static env_bool_state git_attr_nosystem_state(void) {
     const char *v = getenv("GIT_ATTR_NOSYSTEM");
     if (v == NULL || v[0] == '\0') {
         return ENV_BOOL_FALSE;
     }
-    if (str_eq_ascii_ci(v, "true") || str_eq_ascii_ci(v, "yes") || str_eq_ascii_ci(v, "on")) {
-        return ENV_BOOL_TRUE;
-    }
-    if (str_eq_ascii_ci(v, "false") || str_eq_ascii_ci(v, "no") || str_eq_ascii_ci(v, "off")) {
-        return ENV_BOOL_FALSE;
-    }
-    errno = 0;
-    char *end = NULL;
-    long long n = strtoll(v, &end, 0);
-    if (end != v && errno == 0) {
-        if (*end == 'k' || *end == 'K' || *end == 'm' || *end == 'M' || *end == 'g' || *end == 'G') {
-            end++;
-        }
-        if (*end == '\0') {
-            return n != 0 ? ENV_BOOL_TRUE : ENV_BOOL_FALSE;
-        }
-    }
-    return ENV_BOOL_INVALID;
+    int r = cleft_parse_git_bool(v, true);
+    return r < 0 ? ENV_BOOL_INVALID : (r != 0 ? ENV_BOOL_TRUE : ENV_BOOL_FALSE);
 }
 
 static unsigned system_attr_rules(bool crlf_checkout) {
@@ -1193,34 +1073,15 @@ static unsigned index_attr_rules(cleft_odb *odb, const cleft_index *index, unsig
 
 static bool read_git_dir_branch(const char *git_dir, char *branch_out, size_t branch_sz) {
     branch_out[0] = '\0';
-    if (git_dir == NULL || git_dir[0] == '\0') {
+    char buf[CLEFT_PATH_MAX];
+    if (git_dir == NULL || git_dir[0] == '\0' ||
+        !cleft_read_joined_trimmed_file(git_dir, "HEAD", buf, sizeof(buf)) ||
+        strncmp(buf, "ref: refs/heads/", 16) != 0 ||
+        buf[16] == '\0' || strlen(buf + 16) >= branch_sz) {
         return false;
     }
-    char head_path[CLEFT_PATH_MAX];
-    if (cleft_path_join(head_path, sizeof(head_path), git_dir, "HEAD") != CLEFT_OK) {
-        return false;
-    }
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (cleft_read_entire_file(head_path, &raw, &len) != CLEFT_OK) {
-        return false;
-    }
-    while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r' || raw[len - 1] == ' ' || raw[len - 1] == '\t')) {
-        len--;
-    }
-    static const char prefix[] = "ref: refs/heads/";
-    size_t plen = sizeof(prefix) - 1;
-    bool ok = false;
-    if (len > plen && memcmp(raw, prefix, plen) == 0) {
-        size_t blen = len - plen;
-        if (blen < branch_sz) {
-            memcpy(branch_out, raw + plen, blen);
-            branch_out[blen] = '\0';
-            ok = true;
-        }
-    }
-    free(raw);
-    return ok;
+    cleft_copy_cstr(branch_out, branch_sz, buf + 16);
+    return true;
 }
 
 static void load_donor_config(
@@ -1314,43 +1175,32 @@ static int apply_gitattributes(
 
     char resolved_attr[CLEFT_PATH_MAX];
     char attr_cfg_arg[CLEFT_PATH_MAX + 32];
-    const char *argv_src[20];
-    size_t ak = 0;
+    bool has_attr_cfg = false;
     if (cfg->attributes_file[0] != '\0') {
         if (resolve_attr_file_path(cfg->attributes_file, src_wt_dir, resolved_attr, sizeof(resolved_attr))) {
             char abs_attr[CLEFT_PATH_MAX];
             if (resolved_attr[0] != '/' &&
                 cleft_path_make_abs(resolved_attr, abs_attr, sizeof(abs_attr)) == CLEFT_OK) {
-                snprintf(resolved_attr, sizeof(resolved_attr), "%s", abs_attr);
+                cleft_copy_cstr(resolved_attr, sizeof(resolved_attr), abs_attr);
             }
             snprintf(attr_cfg_arg, sizeof(attr_cfg_arg), "core.attributesFile=%s", resolved_attr);
-            argv_src[ak++] = "-c";
-            argv_src[ak++] = attr_cfg_arg;
+            has_attr_cfg = true;
         }
     } else {
         struct stat ast;
-        if (global_attributes_path(cfg, src_wt_dir, resolved_attr, sizeof(resolved_attr)) &&
-            stat(resolved_attr, &ast) == 0) {
-            snprintf(attr_cfg_arg, sizeof(attr_cfg_arg), "core.attributesFile=%s", resolved_attr);
-        } else {
-            snprintf(attr_cfg_arg, sizeof(attr_cfg_arg), "core.attributesFile=/dev/null");
-        }
-        argv_src[ak++] = "-c";
-        argv_src[ak++] = attr_cfg_arg;
+        const char *af = (global_attributes_path(cfg, src_wt_dir, resolved_attr, sizeof(resolved_attr)) &&
+                          stat(resolved_attr, &ast) == 0)
+            ? resolved_attr : "/dev/null";
+        snprintf(attr_cfg_arg, sizeof(attr_cfg_arg), "core.attributesFile=%s", af);
+        has_attr_cfg = true;
     }
-    argv_src[ak++] = "-c";
-    argv_src[ak++] = cfg->ignore_case ? "core.ignoreCase=true" : "core.ignoreCase=false";
-    argv_src[ak++] = "check-attr";
-    argv_src[ak++] = source_arg;
-    argv_src[ak++] = "-z";
-    argv_src[ak++] = "--stdin";
-    argv_src[ak++] = "filter";
-    argv_src[ak++] = "ident";
-    argv_src[ak++] = "working-tree-encoding";
-    argv_src[ak++] = "eol";
-    argv_src[ak++] = "text";
-    argv_src[ak++] = "crlf";
-    argv_src[ak] = NULL;
+    const char *argv_all[] = {
+        "-c", attr_cfg_arg,
+        "-c", cfg->ignore_case ? "core.ignoreCase=true" : "core.ignoreCase=false",
+        "check-attr", source_arg, "-z", "--stdin",
+        "filter", "ident", "working-tree-encoding", "eol", "text", "crlf", NULL
+    };
+    const char *const *argv_src = has_attr_cfg ? argv_all : argv_all + 2;
 
     cleft_buf out;
     cleft_buf_init(&out);
@@ -1365,35 +1215,29 @@ static int apply_gitattributes(
     size_t cur_idx = 0;
     bool cur_needs_conv = false;
     bool cur_text_unset = false;
-    bool cur_text_set = false;
     const char *cur_path = NULL;
 
-    while (pos < out.len) {
-        const char *p = out.data + pos;
-        size_t plen = strlen(p);
-        pos += plen + 1;
-        if (pos >= out.len) {
+    for (;;) {
+        const char *tok[3] = {NULL, NULL, NULL};
+        int got = 0;
+        while (got < 3 && pos < out.len) {
+            tok[got++] = out.data + pos;
+            pos += strlen(out.data + pos) + 1;
+        }
+        if (got < 3) {
             break;
         }
-        const char *attr = out.data + pos;
-        size_t alen = strlen(attr);
-        pos += alen + 1;
-        if (pos >= out.len) {
-            break;
-        }
-        const char *val = out.data + pos;
-        size_t vlen = strlen(val);
-        pos += vlen + 1;
-
+        const char *p = tok[0];
+        const char *attr = tok[1];
+        const char *val = tok[2];
         if (cur_path == NULL || strcmp(cur_path, p) != 0) {
-            if (cur_path != NULL && (cur_needs_conv || ((cfg->autocrlf || cfg->eol_crlf) && !cur_text_unset))) {
+            if (cur_path != NULL && (cur_needs_conv || (crlf_checkout && !cur_text_unset))) {
                 plan->entries[cur_idx].action = CLEFT_ACT_ATTR_CHECKOUT;
                 plan->attr_checkout_count++;
             }
             cur_path = p;
             cur_needs_conv = false;
             cur_text_unset = false;
-            cur_text_set = false;
             while (cur_idx < plan->count && strcmp(plan->entries[cur_idx].path, p) != 0) {
                 cur_idx++;
             }
@@ -1401,30 +1245,22 @@ static int apply_gitattributes(
                 break;
             }
         }
-        bool is_active = strcmp(val, "unspecified") != 0 && strcmp(val, "unset") != 0;
-        if (strcmp(attr, "filter") == 0 && is_active) {
+        bool is_unset = strcmp(val, "unset") == 0;
+        bool is_active = !is_unset && strcmp(val, "unspecified") != 0;
+        if ((is_active && (strcmp(attr, "filter") == 0 || strcmp(attr, "working-tree-encoding") == 0)) ||
+            (strcmp(attr, "ident") == 0 && strcmp(val, "set") == 0) ||
+            (strcmp(attr, "eol") == 0 && strcmp(val, "crlf") == 0)) {
             cur_needs_conv = true;
-        } else if (strcmp(attr, "ident") == 0 && strcmp(val, "set") == 0) {
-            cur_needs_conv = true;
-        } else if (strcmp(attr, "working-tree-encoding") == 0 && is_active) {
-            cur_needs_conv = true;
-        } else if (strcmp(attr, "eol") == 0 && strcmp(val, "crlf") == 0) {
-            cur_needs_conv = true;
-        } else if (strcmp(attr, "text") == 0) {
-            if (strcmp(val, "unset") == 0) {
+        } else if (strcmp(attr, "text") == 0 || strcmp(attr, "crlf") == 0) {
+            if (is_unset) {
                 cur_text_unset = true;
-            } else if (is_active) {
-                cur_text_set = true;
+            } else if (is_active && attr[0] == 't' && crlf_checkout) {
+                cur_needs_conv = true;
             }
-        } else if (strcmp(attr, "crlf") == 0 && strcmp(val, "unset") == 0) {
-            cur_text_unset = true;
-        }
-        if (cur_text_set && (cfg->autocrlf || cfg->eol_crlf)) {
-            cur_needs_conv = true;
         }
     }
     if (cur_path != NULL && cur_idx < plan->count &&
-        (cur_needs_conv || ((cfg->autocrlf || cfg->eol_crlf) && !cur_text_unset))) {
+        (cur_needs_conv || (crlf_checkout && !cur_text_unset))) {
         plan->entries[cur_idx].action = CLEFT_ACT_ATTR_CHECKOUT;
         plan->attr_checkout_count++;
     }
@@ -1471,8 +1307,7 @@ int cleft_plan_build(
         plan
     );
     if (rc != CLEFT_OK) {
-        cleft_plan_free(plan);
-        return rc;
+        goto fail;
     }
 
     if (plan->count > 1) {
@@ -1492,8 +1327,7 @@ int cleft_plan_build(
 
     rc = apply_sparse_checkout(cfg, src_git_dir, common_dir, plan);
     if (rc != CLEFT_OK) {
-        cleft_plan_free(plan);
-        return rc;
+        goto fail;
     }
 
     const cleft_index *path_donor = NULL;
@@ -1506,9 +1340,9 @@ int cleft_plan_build(
     oid_map omap;
     memset(&omap, 0, sizeof(omap));
     if (total_donor_entries > 0) {
-        if (oid_map_init(&omap, total_donor_entries) != CLEFT_OK) {
-            cleft_plan_free(plan);
-            return CLEFT_ERR_NOMEM;
+        rc = oid_map_init(&omap, total_donor_entries);
+        if (rc != CLEFT_OK) {
+            goto fail;
         }
         for (size_t d = 0; d < donor_count; d++) {
             if (!donors[d].loaded) {
@@ -1593,6 +1427,7 @@ int cleft_plan_build(
 
     rc = apply_gitattributes(cfg, odb, common_dir, src_wt_dir, target_commit_oid, plan);
     if (rc != CLEFT_OK) {
+fail:
         cleft_plan_free(plan);
         return rc;
     }
