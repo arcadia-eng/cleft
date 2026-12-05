@@ -4,7 +4,6 @@
 #include "cleft.h"
 #include <dirent.h>
 #include <stdarg.h>
-#include <dirent.h>
 
 void cleft_buf_init(cleft_buf *b);
 void cleft_buf_free(cleft_buf *b);
