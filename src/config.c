@@ -281,7 +281,7 @@ static CLEFT_CFG_COLD void apply_config_kv(
             } else if (extra != NULL && subsection != NULL && *subsection != '\0') {
                 if (strchr(subsection, '/') != NULL) {
                     extra->has_custom_fetch = true;
-                } else if ((cleft_str_eq_ci(key, "fetch") || cleft_str_eq_ci(key, "url")) && val != NULL) {
+                } else if (cleft_str_eq_ci(key, "fetch") && val != NULL) {
                     size_t rlen = strlen(subsection);
                     bool found = false;
                     size_t pos = 0;
@@ -304,13 +304,11 @@ static CLEFT_CFG_COLD void apply_config_kv(
                             extra->has_custom_fetch = true;
                         }
                     }
-                    if (cleft_str_eq_ci(key, "fetch")) {
-                        char std_spec[512];
-                        int sn = snprintf(std_spec, sizeof(std_spec), "refs/heads/*:refs/remotes/%s/*", subsection);
-                        const char *fv = val[0] == '+' ? val + 1 : val;
-                        if (sn < 0 || (size_t)sn >= sizeof(std_spec) || strcmp(fv, std_spec) != 0) {
-                            extra->has_custom_fetch = true;
-                        }
+                    char std_spec[512];
+                    int sn = snprintf(std_spec, sizeof(std_spec), "refs/heads/*:refs/remotes/%s/*", subsection);
+                    const char *fv = val[0] == '+' ? val + 1 : val;
+                    if (sn < 0 || (size_t)sn >= sizeof(std_spec) || strcmp(fv, std_spec) != 0) {
+                        extra->has_custom_fetch = true;
                     }
                 }
             }
@@ -687,20 +685,15 @@ CLEFT_CFG_COLD int cleft_config_load_target(
             strcmp(pwd, phys) != 0 && stat(pwd, &st_p) == 0 && stat(phys, &st_c) == 0 &&
             st_p.st_dev == st_c.st_dev && st_p.st_ino == st_c.st_ino) {
             size_t wt_len = strlen(worktree_dir);
-            if (wt_len > 0 &&
-                strncmp(phys, worktree_dir, wt_len) == 0 && (phys[wt_len] == '\0' || phys[wt_len] == '/') &&
-                strncmp(match_git_dir, worktree_dir, wt_len) == 0 && (match_git_dir[wt_len] == '\0' || match_git_dir[wt_len] == '/')) {
-                const char *sub = phys + wt_len;
-                size_t sub_len = strlen(sub);
+            if (wt_len > 0 && strcmp(phys, worktree_dir) == 0 &&
+                strncmp(match_git_dir, worktree_dir, wt_len) == 0 &&
+                (match_git_dir[wt_len] == '\0' || match_git_dir[wt_len] == '/')) {
                 size_t pwd_len = strlen(pwd);
                 const char *gtail = match_git_dir + wt_len;
                 size_t gtail_len = strlen(gtail);
-                if (pwd_len >= sub_len && memcmp(pwd + pwd_len - sub_len, sub, sub_len) == 0) {
-                    size_t lwt_len = pwd_len - sub_len;
-                    if (lwt_len + gtail_len < sizeof(logical_git_dir)) {
-                        memcpy(logical_git_dir, pwd, lwt_len);
-                        memcpy(logical_git_dir + lwt_len, gtail, gtail_len + 1);
-                    }
+                if (pwd_len + gtail_len < sizeof(logical_git_dir)) {
+                    memcpy(logical_git_dir, pwd, pwd_len);
+                    memcpy(logical_git_dir + pwd_len, gtail, gtail_len + 1);
                 }
             }
         }

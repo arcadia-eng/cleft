@@ -2035,6 +2035,26 @@ git -C "$TMP_ROOT/r59_work/repo" config branch.autoSetupMerge simple
 assert_eq "$(git -C "$TMP_ROOT/r59_work/repo" for-each-ref --format='%(upstream:short)' refs/heads/alice/topic)" "" "slash remote simple mode must not track mismatched branch"
 "$CLEFT_BIN" -C "$TMP_ROOT/r59_work/repo" add -q "$TMP_ROOT/r59_auto" topic
 assert_eq "$(git -C "$TMP_ROOT/r59_work/repo" for-each-ref --format='%(upstream:short)' refs/heads/topic)" "forks/alice/topic" "slash remote unique DWIM must track forks/alice/topic"
-pass "59 symlinked PWD gitdir include, one-off refs/remotes/ reset, and slash-named remote tracking"
+mkdir -p "$TMP_ROOT/r59_work/repo/sub" "$TMP_ROOT/r59_subout"
+git config --file "$TMP_ROOT/r59_noguess.cfg" worktree.guessRemote false
+git config --file "$TMP_ROOT/r59_subglobal.cfg" worktree.guessRemote true
+git config --file "$TMP_ROOT/r59_subglobal.cfg" "includeIf.gitdir:$TMP_ROOT/r59_work/.path" "$TMP_ROOT/r59_noguess.cfg"
+git -C "$TMP_ROOT/r59_work/repo" remote rename forks/alice origin
+git -C "$TMP_ROOT/r59_work/repo" worktree remove "$TMP_ROOT/r59_auto"
+git -C "$TMP_ROOT/r59_work/repo" branch -D topic >/dev/null
+(
+    cd "$TMP_ROOT/r59_work/repo/sub"
+    GIT_CONFIG_GLOBAL="$TMP_ROOT/r59_subglobal.cfg" "$CLEFT_BIN" add -q "$TMP_ROOT/r59_subout/topic"
+)
+assert_eq "$(cat "$TMP_ROOT/r59_subout/topic/file")" "one" "symlinked subdir must not match logical gitdir include"
+
+git clone -q --bare "$SEED_R59" "$TMP_ROOT/r59_bare.git"
+git -C "$TMP_ROOT/r59_bare.git" worktree add -q -d "$TMP_ROOT/r59_bare_wt" main
+git -C "$TMP_ROOT/r59_bare_wt" fetch -q "$SEED_R59" topic:refs/remotes/origin/topic
+git -C "$TMP_ROOT/r59_bare_wt" branch trial59b main
+"$CLEFT_BIN" -C "$TMP_ROOT/r59_bare_wt" add -q -B trial59b "$TMP_ROOT/r59_bare_trial" origin/topic
+assert_eq "$(cat "$TMP_ROOT/r59_bare_trial/file")" "one" "bare clone without remote.origin.fetch must reset and create worktree"
+assert_eq "$(git -C "$TMP_ROOT/r59_bare_wt" for-each-ref --format='%(upstream:short)' refs/heads/trial59b)" "" "bare clone without fetch refspec must not set upstream"
+pass "59 symlinked PWD root/subdir gitdir includes, bare/one-off refs/remotes/ reset, and slash-named remote tracking"
 
 printf "\nAll %d parity test groups passed!\n" "$PASSED"
