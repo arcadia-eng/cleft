@@ -487,7 +487,53 @@ static void test_sparse_rules(void) {
     assert(cleft_sparse_match_rules("*.MD\n", 5, false, true, "Docs/guide.md"));
     assert(cleft_sparse_match_rules("*.md\n!/docs/\n", 14, false, true, "Docs/guide.md"));
     assert(!cleft_sparse_match_rules("/*\n!/docs/\n", 12, false, true, "Docs/guide.md"));
-    g_passed += 6;
+
+    const char bom_rules[] = "\xEF\xBB\xBF/app/\n/lib/   \n/sp\\ \n/sp2\\   \n/bs\\\\ \n";
+    size_t bom_len = sizeof(bom_rules) - 1;
+    assert(cleft_sparse_match_rules(bom_rules, bom_len, false, false, "app/start"));
+    assert(cleft_sparse_match_rules(bom_rules, bom_len, false, false, "lib/core"));
+    assert(cleft_sparse_match_rules(bom_rules, bom_len, false, false, "sp "));
+    assert(!cleft_sparse_match_rules(bom_rules, bom_len, false, false, "sp"));
+    assert(cleft_sparse_match_rules(bom_rules, bom_len, false, false, "sp2 "));
+    assert(!cleft_sparse_match_rules(bom_rules, bom_len, false, false, "sp2  "));
+    assert(cleft_sparse_match_rules(bom_rules, bom_len, false, false, "bs\\"));
+    assert(!cleft_sparse_match_rules(bom_rules, bom_len, false, false, "bs\\ "));
+
+    const char *bom_cone = "\xEF\xBB\xBF/*\n!/*/\n/app/ \n";
+    assert(cleft_sparse_match_rules(bom_cone, strlen(bom_cone), true, false, "root.txt"));
+    assert(cleft_sparse_match_rules(bom_cone, strlen(bom_cone), true, false, "app/start"));
+    assert(!cleft_sparse_match_rules(bom_cone, strlen(bom_cone), true, false, "other/x"));
+
+    const char *noncone_in_cone = "/api/build.sh\n!/api/\n";
+    assert(cleft_sparse_match_rules(noncone_in_cone, strlen(noncone_in_cone), true, false, "api/build.sh"));
+    assert(!cleft_sparse_match_rules(noncone_in_cone, strlen(noncone_in_cone), true, false, "api/other.txt"));
+    assert(!cleft_sparse_match_rules(noncone_in_cone, strlen(noncone_in_cone), true, false, "other/skip.txt"));
+
+    const char *unanchored_in_cone = "/*\n!/*/\napi/\n";
+    assert(cleft_sparse_match_rules(unanchored_in_cone, strlen(unanchored_in_cone), true, false, "sub/api/file.txt"));
+    assert(cleft_sparse_match_rules(unanchored_in_cone, strlen(unanchored_in_cone), true, false, "root.txt"));
+
+    const char *orphan_neg_cone = "/*\n!/*/\n!/api/*/\n/api/sub/\n";
+    assert(cleft_sparse_match_rules(orphan_neg_cone, strlen(orphan_neg_cone), true, false, "api/sub/a.txt"));
+    assert(!cleft_sparse_match_rules(orphan_neg_cone, strlen(orphan_neg_cone), true, false, "api/other/a.txt"));
+    assert(!cleft_sparse_match_rules(orphan_neg_cone, strlen(orphan_neg_cone), true, false, "api/top.txt"));
+
+    const char *escaped_cone = "/*\n!/*/\n/a\\*b/\n!/a\\*b/*/\n";
+    assert(cleft_sparse_match_rules(escaped_cone, strlen(escaped_cone), true, false, "a*b/top.txt"));
+    assert(!cleft_sparse_match_rules(escaped_cone, strlen(escaped_cone), true, false, "a*b/sub/x.txt"));
+
+    cleft_config cfg;
+    cleft_plan plan;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.attributes_file, sizeof(cfg.attributes_file), "../checkout.attrs");
+    assert(cleft_plan_build(&cfg, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, &plan) == CLEFT_ERR_FALLBACK);
+
+    memset(&cfg, 0, sizeof(cfg));
+    assert(setenv("GIT_ATTR_SOURCE", "policy", 1) == 0);
+    assert(cleft_plan_build(&cfg, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, &plan) == CLEFT_ERR_FALLBACK);
+    assert(unsetenv("GIT_ATTR_SOURCE") == 0);
+
+    g_passed += 10;
 }
 
 static void test_attr_blob_rules(void) {

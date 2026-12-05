@@ -139,7 +139,8 @@ static CLEFT_CFG_COLD __attribute__((noinline)) bool gitdir_pattern_matches(
         snprintf(expanded, sizeof(expanded), "**/%s", pattern);
     }
     size_t elen = strlen(expanded);
-    if (elen > 0 && expanded[elen - 1] == '/') {
+    bool trailing_slash = elen > 0 && expanded[elen - 1] == '/';
+    if (trailing_slash) {
         if (elen + 2 >= sizeof(expanded)) {
             return false;
         }
@@ -147,8 +148,9 @@ static CLEFT_CFG_COLD __attribute__((noinline)) bool gitdir_pattern_matches(
         expanded[elen++] = '*';
         expanded[elen] = '\0';
     }
+    const char *gd_cmp = git_dir;
+    char gd_lo[CLEFT_PATH_MAX];
     if (icase) {
-        char gd_lo[CLEFT_PATH_MAX];
         for (size_t i = 0; expanded[i] != '\0'; i++) {
             expanded[i] = (char)tolower((unsigned char)expanded[i]);
         }
@@ -158,9 +160,16 @@ static CLEFT_CFG_COLD __attribute__((noinline)) bool gitdir_pattern_matches(
             i++;
         }
         gd_lo[i] = '\0';
-        return cleft_gitignore_match_path(expanded, gd_lo, true, false, false);
+        gd_cmp = gd_lo;
     }
-    return cleft_gitignore_match_path(expanded, git_dir, true, false, false);
+    if (cleft_gitignore_match_path(expanded, gd_cmp, true, false, false)) {
+        return true;
+    }
+    if (trailing_slash && elen > 3) {
+        expanded[elen - 3] = '\0';
+        return cleft_gitignore_match_path(expanded, gd_cmp, true, false, false);
+    }
+    return false;
 }
 
 static void parse_config_file(const char *path, cfg_parse_ctx *ctx, int depth);
@@ -201,6 +210,9 @@ static CLEFT_CFG_COLD void apply_config_kv(
             return;
         }
         if (subsection != NULL && (str_prefix_ci(subsection, "gitdir:") || str_prefix_ci(subsection, "gitdir/i:"))) {
+            if (extra != NULL) {
+                extra->has_gitdir_include = true;
+            }
             bool icase = str_prefix_ci(subsection, "gitdir/i:");
             if (str_eq_ci(key, "path") && gitdir_pattern_matches(base_file, subsection + (icase ? 9 : 7), ctx->git_dir, icase)) {
                 include_config_path(base_file, val, ctx, depth);
@@ -240,15 +252,28 @@ static CLEFT_CFG_COLD void apply_config_kv(
     if (str_eq_ci(section, "branch")) {
         if (extra != NULL && str_eq_ci(key, "autosetupmerge")) {
             if (str_eq_ci(val, "false") || str_eq_ci(val, "no") || str_eq_ci(val, "off") || strcmp(val, "0") == 0) {
-                extra->auto_setup_merge_disabled = true;
-                extra->auto_setup_merge_always = false;
+                extra->auto_setup_merge = CLEFT_ASM_FALSE;
             } else if (str_eq_ci(val, "always")) {
-                extra->auto_setup_merge_disabled = false;
-                extra->auto_setup_merge_always = true;
+                extra->auto_setup_merge = CLEFT_ASM_ALWAYS;
+            } else if (str_eq_ci(val, "simple")) {
+                extra->auto_setup_merge = CLEFT_ASM_SIMPLE;
+            } else if (str_eq_ci(val, "inherit")) {
+                extra->auto_setup_merge = CLEFT_ASM_INHERIT;
             } else {
-                extra->auto_setup_merge_disabled = false;
-                extra->auto_setup_merge_always = false;
+                extra->auto_setup_merge = CLEFT_ASM_TRUE;
             }
+        }
+        return;
+    }
+    if (str_eq_ci(section, "checkout")) {
+        if (extra != NULL && str_eq_ci(key, "defaultremote")) {
+            snprintf(extra->default_remote, sizeof(extra->default_remote), "%s", val);
+        }
+        return;
+    }
+    if (str_eq_ci(section, "attr")) {
+        if (extra != NULL && str_eq_ci(key, "tree")) {
+            extra->has_attr_tree = val[0] != '\0';
         }
         return;
     }
@@ -264,7 +289,7 @@ static CLEFT_CFG_COLD void apply_config_kv(
         } else if (str_eq_ci(key, "symlinks")) {
             cfg->symlinks = parse_bool_val(val, cfg->symlinks);
         } else if (str_eq_ci(key, "autocrlf")) {
-            cfg->autocrlf = str_eq_ci(val, "true") || str_eq_ci(val, "input");
+            cfg->autocrlf = parse_bool_val(val, false) || str_eq_ci(val, "input");
         } else if (str_eq_ci(key, "eol")) {
             cfg->eol_crlf = str_eq_ci(val, "crlf");
         } else if (str_eq_ci(key, "sparsecheckout")) {
@@ -282,6 +307,11 @@ static CLEFT_CFG_COLD void apply_config_kv(
         } else if (extra != NULL && str_eq_ci(key, "logallrefupdates")) {
             extra->log_all_ref_updates_explicit = true;
             extra->log_all_ref_updates = str_eq_ci(val, "always") || parse_bool_val(val, true);
+        } else if (extra != NULL && str_eq_ci(key, "sharedrepository")) {
+            extra->shared_repository = val[0] != '\0' &&
+                !str_eq_ci(val, "false") && !str_eq_ci(val, "no") &&
+                !str_eq_ci(val, "off") && strcmp(val, "0") != 0 &&
+                !str_eq_ci(val, "umask");
         }
         return;
     }
@@ -484,6 +514,24 @@ static CLEFT_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *ct
 }
 
 static CLEFT_CFG_COLD void apply_env_config(cfg_parse_ctx *ctx) {
+    const char *cnt_s = getenv("GIT_CONFIG_COUNT");
+    if (cnt_s != NULL && cnt_s[0] != '\0') {
+        char *endp = NULL;
+        long cnt = strtol(cnt_s, &endp, 10);
+        if (endp != NULL && *endp == '\0' && cnt > 0 && cnt <= 4096) {
+            for (long idx = 0; idx < cnt; idx++) {
+                char kenv[48];
+                char venv[48];
+                snprintf(kenv, sizeof(kenv), "GIT_CONFIG_KEY_%ld", idx);
+                snprintf(venv, sizeof(venv), "GIT_CONFIG_VALUE_%ld", idx);
+                const char *k = getenv(kenv);
+                const char *v = getenv(venv);
+                if (k != NULL && k[0] != '\0') {
+                    apply_dotted_kv(ctx, NULL, k, strlen(k), v != NULL ? v : "");
+                }
+            }
+        }
+    }
     const char *params = getenv("GIT_CONFIG_PARAMETERS");
     if (params != NULL && params[0] != '\0') {
         const char *p = params;
@@ -530,24 +578,6 @@ static CLEFT_CFG_COLD void apply_env_config(cfg_parse_ctx *ctx) {
             cleft_buf_free(&tok);
         }
     }
-    const char *cnt_s = getenv("GIT_CONFIG_COUNT");
-    if (cnt_s != NULL && cnt_s[0] != '\0') {
-        char *endp = NULL;
-        long cnt = strtol(cnt_s, &endp, 10);
-        if (endp != NULL && *endp == '\0' && cnt > 0 && cnt <= 4096) {
-            for (long idx = 0; idx < cnt; idx++) {
-                char kenv[48];
-                char venv[48];
-                snprintf(kenv, sizeof(kenv), "GIT_CONFIG_KEY_%ld", idx);
-                snprintf(venv, sizeof(venv), "GIT_CONFIG_VALUE_%ld", idx);
-                const char *k = getenv(kenv);
-                const char *v = getenv(venv);
-                if (k != NULL && k[0] != '\0') {
-                    apply_dotted_kv(ctx, NULL, k, strlen(k), v != NULL ? v : "");
-                }
-            }
-        }
-    }
 }
 
 static CLEFT_CFG_COLD int load_config_via_git(const char *worktree_dir, cfg_parse_ctx *ctx) {
@@ -578,8 +608,9 @@ static CLEFT_CFG_COLD int load_config_via_git(const char *worktree_dir, cfg_pars
     return CLEFT_OK;
 }
 
-CLEFT_CFG_COLD int cleft_config_load_ex(
-    const char *git_dir,
+CLEFT_CFG_COLD int cleft_config_load_target(
+    const char *config_git_dir,
+    const char *match_git_dir,
     const char *common_dir,
     const char *worktree_dir,
     const char *target_branch,
@@ -593,8 +624,21 @@ CLEFT_CFG_COLD int cleft_config_load_ex(
     cfg_parse_ctx ctx;
     ctx.cfg = cfg;
     ctx.extra = extra;
-    ctx.git_dir = git_dir;
+    ctx.git_dir = match_git_dir;
     ctx.target_branch = target_branch;
+
+    const char *nosystem = getenv("GIT_CONFIG_NOSYSTEM");
+    bool skip_system = nosystem != NULL && nosystem[0] != '\0' && parse_bool_val(nosystem, false);
+    if (!skip_system) {
+        const char *sys_override = getenv("GIT_CONFIG_SYSTEM");
+        if (sys_override != NULL) {
+            if (sys_override[0] != '\0') {
+                parse_config_file(sys_override, &ctx, 0);
+            }
+        } else {
+            parse_config_file("/etc/gitconfig", &ctx, 0);
+        }
+    }
 
     const char *global_override = getenv("GIT_CONFIG_GLOBAL");
     const char *home = getenv("HOME");
@@ -623,13 +667,15 @@ CLEFT_CFG_COLD int cleft_config_load_ex(
     if (cleft_path_join(path, sizeof(path), common_dir, "config") == CLEFT_OK) {
         parse_config_file(path, &ctx, 0);
     }
-    if (cfg->worktree_config) {
-        if (cleft_path_join(path, sizeof(path), git_dir, "config.worktree") == CLEFT_OK) {
+    if (cfg->worktree_config && config_git_dir != NULL) {
+        if (cleft_path_join(path, sizeof(path), config_git_dir, "config.worktree") == CLEFT_OK) {
             parse_config_file(path, &ctx, 0);
         }
     }
     apply_env_config(&ctx);
-    if (cfg->has_include_if && worktree_dir != NULL && !(extra != NULL && extra->has_onbranch_include)) {
+    bool custom_target = config_git_dir != NULL && match_git_dir != NULL && strcmp(config_git_dir, match_git_dir) != 0;
+    if (cfg->has_include_if && worktree_dir != NULL && !custom_target &&
+        !(extra != NULL && extra->has_onbranch_include)) {
         (void)load_config_via_git(worktree_dir, &ctx);
     }
     if (!cfg->has_reftable && common_dir != NULL &&
@@ -640,6 +686,17 @@ CLEFT_CFG_COLD int cleft_config_load_ex(
         }
     }
     return CLEFT_OK;
+}
+
+CLEFT_CFG_COLD int cleft_config_load_ex(
+    const char *git_dir,
+    const char *common_dir,
+    const char *worktree_dir,
+    const char *target_branch,
+    cleft_config *cfg,
+    cleft_config_extra *extra
+) {
+    return cleft_config_load_target(git_dir, git_dir, common_dir, worktree_dir, target_branch, cfg, extra);
 }
 
 int cleft_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, cleft_config *cfg) {
