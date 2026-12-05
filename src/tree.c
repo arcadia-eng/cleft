@@ -408,6 +408,7 @@ typedef struct {
     size_t pat_len;
     bool negated;
     bool dir_only;
+    bool leading_slash;
     bool anchored;
     bool has_meta;
 } sparse_rule;
@@ -542,11 +543,128 @@ static bool sparse_match_noncone(const char *path, const sparse_rule *rules, siz
     return false;
 }
 
+static bool pattern_has_posix_bracket(const char *p, size_t len) {
+    bool in_bracket = false;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] == '\\' && i + 1 < len) {
+            i++;
+            continue;
+        }
+        if (!in_bracket) {
+            if (p[i] == '[') {
+                in_bracket = true;
+                if (i + 1 < len && (p[i + 1] == '!' || p[i + 1] == '^')) {
+                    i++;
+                }
+                if (i + 1 < len && p[i + 1] == ']') {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (p[i] == '[' && i + 1 < len && (p[i + 1] == ':' || p[i + 1] == '=' || p[i + 1] == '.')) {
+            return true;
+        }
+        if (p[i] == ']') {
+            in_bracket = false;
+        }
+    }
+    return false;
+}
+
+static bool cone_dir_is_valid(const char *p, size_t len) {
+    if (len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = p[i];
+        if (c == '\\') {
+            if (i + 1 >= len) {
+                return false;
+            }
+            char next = p[i + 1];
+            if (next != '\\' && next != '*' && next != '?' && next != '[') {
+                return false;
+            }
+            i++;
+            continue;
+        }
+        if (c == '*' || c == '?' || c == '[') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sparse_rules_are_valid_cone(const sparse_rule *rules, size_t nrules) {
+    if (nrules == 0) {
+        return true;
+    }
+    bool *active = calloc(nrules, sizeof(bool));
+    if (active == NULL) {
+        return false;
+    }
+    bool valid = true;
+    for (size_t i = 0; i < nrules; i++) {
+        const sparse_rule *r = &rules[i];
+        if (!r->leading_slash) {
+            valid = false;
+            break;
+        }
+        if (r->pat_len == 1 && r->pat[0] == '*') {
+            if (!r->negated || r->dir_only) {
+                continue;
+            }
+            valid = false;
+            break;
+        }
+        if (!r->dir_only) {
+            valid = false;
+            break;
+        }
+        if (!r->negated) {
+            if (!cone_dir_is_valid(r->pat, r->pat_len)) {
+                valid = false;
+                break;
+            }
+            active[i] = true;
+            continue;
+        }
+        if (r->pat_len < 3 || r->pat[r->pat_len - 1] != '*' || r->pat[r->pat_len - 2] != '/') {
+            valid = false;
+            break;
+        }
+        size_t pref_len = r->pat_len - 2;
+        if (!cone_dir_is_valid(r->pat, pref_len)) {
+            valid = false;
+            break;
+        }
+        bool matched_recursive = false;
+        for (size_t j = i; j > 0; j--) {
+            size_t idx = j - 1;
+            if (active[idx] && rules[idx].pat_len == pref_len &&
+                memcmp(rules[idx].pat, r->pat, pref_len) == 0) {
+                active[idx] = false;
+                matched_recursive = true;
+            }
+        }
+        if (!matched_recursive) {
+            valid = false;
+            break;
+        }
+    }
+    free(active);
+    return valid;
+}
+
 static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_case, sparse_rule **rules_out) {
     sparse_rule *rules = NULL;
     size_t nrules = 0;
     size_t cap = 0;
     size_t i = 0;
+    if (len >= 3 && raw[0] == 0xEFu && raw[1] == 0xBBu && raw[2] == 0xBFu) {
+        i = 3;
+    }
     while (i < len) {
         size_t start = i;
         while (i < len && raw[i] != '\n') {
@@ -557,6 +675,16 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
             i++;
         }
         while (l > 0 && raw[start + l - 1] == '\r') {
+            l--;
+        }
+        while (l > 0 && raw[start + l - 1] == ' ') {
+            size_t bs = 0;
+            while (bs + 1 < l && raw[start + l - 2 - bs] == '\\') {
+                bs++;
+            }
+            if ((bs & 1u) != 0u) {
+                break;
+            }
             l--;
         }
         if (l == 0 || raw[start] == '#') {
@@ -575,8 +703,9 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
         if (dir_only) {
             l--;
         }
-        bool anchored = l > 0 && raw[start] == '/';
-        if (anchored) {
+        bool leading_slash = l > 0 && raw[start] == '/';
+        bool anchored = leading_slash;
+        if (leading_slash) {
             start++;
             l--;
         }
@@ -611,6 +740,7 @@ static size_t parse_sparse_rules(const uint8_t *raw, size_t len, bool ignore_cas
         rules[nrules].pat = pat;
         rules[nrules].pat_len = l;
         rules[nrules].negated = neg;
+        rules[nrules].leading_slash = leading_slash;
         rules[nrules].anchored = anchored;
         rules[nrules].dir_only = dir_only;
         rules[nrules].has_meta = pattern_has_meta(pat, l);
@@ -630,16 +760,17 @@ static void free_sparse_rules(sparse_rule *rules, size_t nrules) {
 bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path) {
     sparse_rule *rules = NULL;
     size_t nrules = parse_sparse_rules((const uint8_t *)rules_text, rules_len, ignore_case, &rules);
-    bool keep = cone
+    bool use_cone = cone && sparse_rules_are_valid_cone(rules, nrules);
+    bool keep = use_cone
         ? sparse_match_cone(path, rules, nrules, ignore_case)
         : sparse_match_noncone(path, rules, nrules, ignore_case);
     free_sparse_rules(rules, nrules);
     return keep;
 }
 
-static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_dir, const char *common_dir, cleft_plan *plan) {
+static int apply_sparse_checkout(const cleft_config *cfg, const char *src_git_dir, const char *common_dir, cleft_plan *plan) {
     if (!cfg->sparse_checkout) {
-        return;
+        return CLEFT_OK;
     }
     char spath[CLEFT_PATH_MAX];
     uint8_t *raw = NULL;
@@ -648,15 +779,24 @@ static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_d
         cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
         if (cleft_path_join(spath, sizeof(spath), common_dir, "info/sparse-checkout") != CLEFT_OK ||
             cleft_read_entire_file(spath, &raw, &len) != CLEFT_OK) {
-            return;
+            return CLEFT_OK;
         }
     }
     sparse_rule *rules = NULL;
     size_t nrules = parse_sparse_rules(raw, len, cfg->ignore_case, &rules);
     free(raw);
+    bool use_cone = cfg->sparse_checkout_cone && sparse_rules_are_valid_cone(rules, nrules);
+    if (!use_cone) {
+        for (size_t r = 0; r < nrules; r++) {
+            if (pattern_has_posix_bracket(rules[r].pat, rules[r].pat_len)) {
+                free_sparse_rules(rules, nrules);
+                return CLEFT_ERR_FALLBACK;
+            }
+        }
+    }
     for (size_t k = 0; k < plan->count; k++) {
         cleft_target_entry *te = &plan->entries[k];
-        bool keep = cfg->sparse_checkout_cone
+        bool keep = use_cone
             ? sparse_match_cone(te->path, rules, nrules, cfg->ignore_case)
             : sparse_match_noncone(te->path, rules, nrules, cfg->ignore_case);
         if (!keep) {
@@ -664,6 +804,7 @@ static void apply_sparse_checkout(const cleft_config *cfg, const char *src_git_d
         }
     }
     free_sparse_rules(rules, nrules);
+    return CLEFT_OK;
 }
 
 static uint64_t fold_path_hash(const char *path, size_t len) {
@@ -986,6 +1127,20 @@ static void load_donor_config(
     }
 }
 
+static bool attr_config_requires_fallback(const cleft_config *cfg) {
+    const char *attr_src = getenv("GIT_ATTR_SOURCE");
+    if (attr_src != NULL && attr_src[0] != '\0') {
+        return true;
+    }
+    if (cfg->attributes_file[0] != '\0' &&
+        cfg->attributes_file[0] != '/' &&
+        !(cfg->attributes_file[0] == '~' &&
+          (cfg->attributes_file[1] == '/' || cfg->attributes_file[1] == '\0'))) {
+        return true;
+    }
+    return false;
+}
+
 static int apply_gitattributes(
     const cleft_config *cfg,
     cleft_odb *odb,
@@ -994,6 +1149,9 @@ static int apply_gitattributes(
     const cleft_oid *target_commit_oid,
     cleft_plan *plan
 ) {
+    if (attr_config_requires_fallback(cfg)) {
+        return CLEFT_ERR_FALLBACK;
+    }
     bool crlf_checkout = cfg->autocrlf || cfg->eol_crlf;
     unsigned rules = repo_external_attr_rules(cfg, common_dir, src_wt_dir);
     if ((rules & CLEFT_ATTR_RULE_CHECKOUT) == 0u && plan->has_gitattributes) {
@@ -1037,7 +1195,7 @@ static int apply_gitattributes(
 
     char resolved_attr[CLEFT_PATH_MAX];
     char attr_cfg_arg[CLEFT_PATH_MAX + 32];
-    const char *argv_src[16];
+    const char *argv_src[20];
     size_t ak = 0;
     if (cfg->attributes_file[0] != '\0') {
         if (resolve_attr_file_path(cfg->attributes_file, src_wt_dir, resolved_attr, sizeof(resolved_attr))) {
@@ -1061,6 +1219,8 @@ static int apply_gitattributes(
         argv_src[ak++] = "-c";
         argv_src[ak++] = attr_cfg_arg;
     }
+    argv_src[ak++] = "-c";
+    argv_src[ak++] = cfg->ignore_case ? "core.ignoreCase=true" : "core.ignoreCase=false";
     argv_src[ak++] = "check-attr";
     argv_src[ak++] = source_arg;
     argv_src[ak++] = "-z";
@@ -1168,6 +1328,9 @@ int cleft_plan_build(
     cleft_plan *plan
 ) {
     memset(plan, 0, sizeof(*plan));
+    if (attr_config_requires_fallback(cfg)) {
+        return CLEFT_ERR_FALLBACK;
+    }
     cleft_arena_init(&plan->arena, 262144);
 
     const cleft_index *src_idx = (donor_count > 0 && donors[0].loaded) ? &donors[0].index : NULL;
@@ -1208,7 +1371,11 @@ int cleft_plan_build(
         }
     }
 
-    apply_sparse_checkout(cfg, src_git_dir, common_dir, plan);
+    rc = apply_sparse_checkout(cfg, src_git_dir, common_dir, plan);
+    if (rc != CLEFT_OK) {
+        cleft_plan_free(plan);
+        return rc;
+    }
 
     const cleft_index *path_donor = NULL;
     size_t total_donor_entries = 0;
@@ -1217,19 +1384,10 @@ int cleft_plan_build(
             total_donor_entries += donors[d].index.count;
         }
     }
-    bool *donor_needs_size_check = NULL;
-    if (donor_count > 0) {
-        donor_needs_size_check = calloc(donor_count, sizeof(bool));
-        if (donor_needs_size_check == NULL) {
-            cleft_plan_free(plan);
-            return CLEFT_ERR_NOMEM;
-        }
-    }
     oid_map omap;
     memset(&omap, 0, sizeof(omap));
     if (total_donor_entries > 0) {
         if (oid_map_init(&omap, total_donor_entries) != CLEFT_OK) {
-            free(donor_needs_size_check);
             cleft_plan_free(plan);
             return CLEFT_ERR_NOMEM;
         }
@@ -1245,9 +1403,6 @@ int cleft_plan_build(
             unsigned donor_rules = index_attr_rules(odb, didx, donor_ext, donor_crlf);
             if ((donor_rules & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
                 continue;
-            }
-            if ((donor_rules & CLEFT_ATTR_RULE_TEXT_CLEAN) != 0u) {
-                donor_needs_size_check[d] = true;
             }
             if (d == 0) {
                 path_donor = didx;
@@ -1285,15 +1440,9 @@ int cleft_plan_build(
                 (pe->mode == 0100644u || pe->mode == 0100755u) &&
                 cleft_oid_eq(&pe->oid, &te->oid) &&
                 cleft_index_entry_is_certifiable(pe, &src_idx->index_mtime)) {
-                bool size_ok = true;
-                if (donor_needs_size_check != NULL && donor_needs_size_check[0]) {
-                    if (!have_blob_sz) {
-                        have_blob_sz = true;
-                        blob_sz_ok = cleft_odb_blob_size(odb, &te->oid, &blob_sz) == CLEFT_OK;
-                    }
-                    size_ok = blob_sz_ok && blob_sz == (uint64_t)pe->file_size;
-                }
-                if (size_ok) {
+                have_blob_sz = true;
+                blob_sz_ok = cleft_odb_blob_size(odb, &te->oid, &blob_sz) == CLEFT_OK;
+                if (blob_sz_ok && blob_sz == (uint64_t)pe->file_size) {
                     te->action = CLEFT_ACT_CLONE_PATH;
                     te->donor_wt_idx = 0;
                     te->donor_entry = pe;
@@ -1303,15 +1452,11 @@ int cleft_plan_build(
         }
         const oid_map_slot *slot = oid_map_find(&omap, &te->oid);
         if (slot != NULL) {
-            bool size_ok = true;
-            if (donor_needs_size_check != NULL && donor_needs_size_check[slot->donor_wt_idx]) {
-                if (!have_blob_sz) {
-                    have_blob_sz = true;
-                    blob_sz_ok = cleft_odb_blob_size(odb, &te->oid, &blob_sz) == CLEFT_OK;
-                }
-                size_ok = blob_sz_ok && blob_sz == (uint64_t)slot->entry->file_size;
+            if (!have_blob_sz) {
+                have_blob_sz = true;
+                blob_sz_ok = cleft_odb_blob_size(odb, &te->oid, &blob_sz) == CLEFT_OK;
             }
-            if (size_ok) {
+            if (blob_sz_ok && blob_sz == (uint64_t)slot->entry->file_size) {
                 te->action = CLEFT_ACT_CLONE_OID;
                 te->donor_wt_idx = slot->donor_wt_idx;
                 te->donor_entry = slot->entry;
@@ -1321,7 +1466,6 @@ int cleft_plan_build(
         te->action = CLEFT_ACT_MATERIALIZE;
     }
 
-    free(donor_needs_size_check);
     oid_map_free(&omap);
 
     if (cfg->ignore_case) {
