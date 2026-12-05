@@ -58,6 +58,13 @@ Remove stale worktree administrative records.
 .BI "include " "[\-\-json] path"
 Apply the current worktree's include file to an existing destination.
 .TP
+.B dedupe \fR[\fB\-\-apply\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR]
+Scan all worktrees in the current repository for clean, tracked,
+byte-identical regular files on the same filesystem that do not yet
+share copy-on-write extents.
+Runs in dry-run mode by default and prints candidate files and
+reclaimable bytes without modifying files.
+.TP
 .B doctor \fR[\fB\-\-json\fR]
 Probe the worktree filesystem, or the current directory outside a worktree.
 An unsupported filesystem is a probe result, not a command failure.
@@ -82,7 +89,7 @@ Enable or disable the include file, overriding the configuration.
 Select the format of the index written by cleft.
 .TP
 .B \-\-json
-Write a machine-readable result. Also accepted by include and doctor.
+Write a machine-readable result. Also accepted by include, dedupe and doctor.
 .TP
 .BI \-b " branch" "\fR,\fP \-B " branch
 Create a branch, or create or reset it, respectively.
@@ -117,6 +124,49 @@ Use relative or absolute worktree administrative links.
 .TP
 .B \-\-
 End option parsing before the path.
+.SH DEDUPE OPTIONS
+.TP
+.B \-\-apply
+Deduplicate candidate files in place instead of running a dry run.
+On Linux XFS and Btrfs, cleft uses
+.BR FIDEDUPERANGE .
+On macOS APFS, cleft runs an atomic
+.B clonefileat
+and rename, then updates the Git index stat metadata.
+.TP
+.B \-\-json
+Write a machine-readable JSON object with the fields
+.BR ok ,
+.BR dry_run ,
+.BR worktrees_scanned ,
+.BR files_scanned ,
+.BR candidate_files ,
+.BR deduped_files ,
+.BR skipped_already_shared ,
+.BR skipped_dirty ,
+.BR skipped_other ,
+.BR reclaimable_bytes ,
+.BR reclaimed_bytes ,
+.BR filesystem ,
+.BR cow_supported ,
+and
+.BR elapsed_ms .
+.TP
+.BR \-q ", " \-\-quiet
+Suppress human-readable output.
+.PP
+Deduplication groups tracked files matching their index entry by
+device, size, and Git blob OID, then verifies byte equality.
+It skips symlinks, symlinked parent directories, hardlinks, zero-byte
+and unallocated sparse files, dirty or modified files, cross-device
+paths, files with explicit ACLs, BSD flags, or custom xattrs on macOS,
+and files that already share extents.
+Byte totals count deduplicated logical extent bytes; actual freed disk
+blocks can be smaller under transparent filesystem compression or when
+external reflinks or snapshots hold references.
+On macOS APFS, avoid running
+.B --apply
+concurrently with editors writing to those worktrees.
 .SH FILES AND CONFIGURATION
 .B .cleftinclude
 in the source worktree lists paths or patterns, one per line, for local
@@ -137,6 +187,9 @@ The source and destination need compatible clone support on the same
 filesystem: APFS on macOS, or a reflink-capable filesystem such as
 Btrfs or XFS with reflinks enabled on Linux. By default, cleft delegates
 unsupported worktree additions to Git.
+On these filesystems,
+.B cleft dedupe \-\-apply
+can also deduplicate identical tracked files across existing worktrees.
 .SH ENVIRONMENT
 .TP
 .B PATH

@@ -43,7 +43,8 @@ CORE_SRCS := \
   src/tree.c \
   src/cow_linux.c \
   src/cow_darwin.c \
-  src/worktree.c
+  src/worktree.c \
+  src/dedupe.c
 
 HDRS := $(wildcard src/*.h)
 SRCS := $(CORE_SRCS) src/main.c

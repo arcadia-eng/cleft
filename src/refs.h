@@ -22,7 +22,7 @@ bool cleft_refs_is_valid_branch_name(const char *branch);
 bool cleft_refs_has_df_conflict(const char *common_dir, const char *full_ref);
 bool cleft_refs_branch_exists(const char *common_dir, const char *branch);
 bool cleft_refs_is_symref(const char *common_dir, const char *full_ref);
-bool cleft_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *name);
+int cleft_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *name);
 int cleft_refs_check_branch_checked_out(const char *common_dir, const char *full_ref, char *holder_out, size_t holder_sz);
 int cleft_refs_check_branch_checked_out_ex(const char *common_dir, const char *full_ref, bool check_main_head, char *holder_out, size_t holder_sz);
 int cleft_refs_write_branch(const char *common_dir, const char *full_ref, const cleft_oid *oid, bool allow_overwrite);

@@ -21,38 +21,12 @@
 #define CLEFT_REF_COLD __attribute__((cold))
 #endif
 
-static CLEFT_REF_COLD int read_packed_ref(const char *common_dir, cleft_hash_alg alg, const char *refname, cleft_oid *oid_out) {
-    char ppath[CLEFT_PATH_MAX];
-    if (cleft_path_join(ppath, sizeof(ppath), common_dir, "packed-refs") != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+static CLEFT_REF_COLD bool is_per_wt_ref(const char *refname) {
+    if (strncmp(refname, "refs/bisect/", 12) == 0 ||
+        strncmp(refname, "refs/worktree/", 14) == 0 ||
+        strncmp(refname, "refs/rewritten/", 15) == 0) {
+        return true;
     }
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    int rc = cleft_read_entire_file(ppath, &raw, &len);
-    if (rc != CLEFT_OK) {
-        return CLEFT_ERR_NOTFOUND;
-    }
-    size_t hexsz = cleft_oid_hexsz(alg);
-    size_t rlen = strlen(refname);
-    size_t i = 0;
-    int found = CLEFT_ERR_NOTFOUND;
-    const uint8_t *line = NULL;
-    size_t l = 0;
-    while (cleft_next_line(raw, len, &i, &line, &l)) {
-        if (l == hexsz + 1 + rlen &&
-            line[0] != '#' && line[0] != '^' &&
-            line[hexsz] == ' ' &&
-            memcmp(line + hexsz + 1, refname, rlen) == 0 &&
-            cleft_oid_from_hex((const char *)line, hexsz, alg, oid_out) == CLEFT_OK) {
-            found = CLEFT_OK;
-            break;
-        }
-    }
-    free(raw);
-    return found;
-}
-
-static bool is_root_pseudoref(const char *refname) {
     if (refname[0] == '\0') {
         return false;
     }
@@ -64,91 +38,91 @@ static bool is_root_pseudoref(const char *refname) {
     return true;
 }
 
-static CLEFT_REF_COLD int resolve_ref_depth(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *refname, int depth, cleft_oid *oid_out, char *symref_out, size_t symref_sz) {
-    if (depth > 16) {
-        return CLEFT_ERR_FORMAT;
-    }
-    char path[CLEFT_PATH_MAX];
-    bool root_pseudo = is_root_pseudoref(refname);
-    bool per_wt = root_pseudo ||
-                  strncmp(refname, "refs/bisect/", 12) == 0 ||
-                  strncmp(refname, "refs/worktree/", 14) == 0 ||
-                  strncmp(refname, "refs/rewritten/", 15) == 0;
-    const char *base = per_wt ? git_dir : common_dir;
-    if (cleft_path_join(path, sizeof(path), base, refname) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
-    }
-    char buf[CLEFT_PATH_MAX];
-    if (cleft_read_trimmed_file(path, buf, sizeof(buf))) {
-        if (strncmp(buf, "ref:", 4) == 0) {
-            const char *target = buf + 4;
-            while (*target == ' ' || *target == '\t') {
-                target++;
+static CLEFT_REF_COLD int resolve_ref_depth(
+    const char *git_dir,
+    const char *common_dir,
+    cleft_hash_alg alg,
+    const char *refname,
+    cleft_oid *oid_out,
+    char *symref_out,
+    size_t symref_sz
+) {
+    char *owned = NULL;
+    const char *ref = refname;
+    int rc = CLEFT_ERR_FORMAT;
+    for (int depth = 0; depth <= 16; depth++) {
+        bool per_wt = is_per_wt_ref(ref);
+        errno = 0;
+        char *raw = cleft_read_joined_trimmed_alloc(per_wt ? git_dir : common_dir, ref);
+        if (raw != NULL) {
+            const char *target = cleft_strip_key_prefix(raw, "ref:");
+            if (target != NULL) {
+                if (depth == 0 && symref_out != NULL) {
+                    cleft_copy_cstr(symref_out, symref_sz, target);
+                }
+                free(owned);
+                owned = raw;
+                ref = target;
+                continue;
             }
-            if (depth == 0 && symref_out != NULL) {
-                cleft_copy_cstr(symref_out, symref_sz, target);
-            }
-            return resolve_ref_depth(git_dir, common_dir, alg, target, depth + 1, oid_out, NULL, 0);
+            rc = cleft_oid_from_hex(raw, strlen(raw), alg, oid_out);
+            free(raw);
+            break;
         }
-        return cleft_oid_from_hex(buf, strlen(buf), alg, oid_out);
+        int err = errno;
+        if (err != ENOENT && err != ENOTDIR && err != EISDIR) {
+            rc = err == ENOMEM ? CLEFT_ERR_NOMEM : CLEFT_ERR_IO;
+            break;
+        }
+        if (per_wt) {
+            rc = CLEFT_ERR_NOTFOUND;
+            break;
+        }
+        rc = cleft_scan_packed_refs(common_dir, ref, 0, (int)alg, oid_out);
+        if (rc != CLEFT_OK && rc != CLEFT_ERR_FORMAT && rc != CLEFT_ERR_NOMEM) {
+            rc = CLEFT_ERR_NOTFOUND;
+        }
+        break;
     }
-    if (per_wt) {
-        return CLEFT_ERR_NOTFOUND;
-    }
-    return read_packed_ref(common_dir, alg, refname, oid_out);
+    free(owned);
+    return rc;
 }
 
-int cleft_refs_read_head(const char *git_dir, const char *common_dir, cleft_hash_alg alg, cleft_oid *oid_out, char *symref_out, size_t symref_sz) {
+CLEFT_REF_COLD int cleft_refs_read_head(const char *git_dir, const char *common_dir, cleft_hash_alg alg, cleft_oid *oid_out, char *symref_out, size_t symref_sz) {
     if (symref_out != NULL && symref_sz > 0) {
         symref_out[0] = '\0';
     }
-    return resolve_ref_depth(git_dir, common_dir, alg, "HEAD", 0, oid_out, symref_out, symref_sz);
+    return resolve_ref_depth(git_dir, common_dir, alg, "HEAD", oid_out, symref_out, symref_sz);
 }
 
-int cleft_refs_resolve_ref(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *refname, cleft_oid *oid_out) {
-    return resolve_ref_depth(git_dir, common_dir, alg, refname, 0, oid_out, NULL, 0);
+CLEFT_REF_COLD int cleft_refs_resolve_ref(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *refname, cleft_oid *oid_out) {
+    return resolve_ref_depth(git_dir, common_dir, alg, refname, oid_out, NULL, 0);
 }
 
-static int parse_commit_fields(const uint8_t *data, size_t len, cleft_hash_alg alg, cleft_oid *tree_oid_out, cleft_oid *first_parent_out, bool *has_parent_out) {
+static CLEFT_REF_COLD __attribute__((noinline)) int parse_oid_hdr(
+    const uint8_t *line,
+    size_t l,
+    const char *pref,
+    cleft_hash_alg alg,
+    cleft_oid *out
+) {
+    size_t plen = strlen(pref);
     size_t hexsz = cleft_oid_hexsz(alg);
-    bool got_tree = false;
-    bool got_parent = false;
-    size_t i = 0;
-    while (i < len) {
-        size_t start = i;
-        while (i < len && data[i] != '\n') {
-            i++;
-        }
-        size_t l = i - start;
-        if (i < len) {
-            i++;
-        }
-        if (l == 0) {
-            break;
-        }
-        if (!got_tree && l == 5 + hexsz && memcmp(data + start, "tree ", 5) == 0) {
-            if (cleft_oid_from_hex((const char *)(data + start + 5), hexsz, alg, tree_oid_out) != CLEFT_OK) {
-                return CLEFT_ERR_FORMAT;
-            }
-            got_tree = true;
-        } else if (!got_parent && l == 7 + hexsz && memcmp(data + start, "parent ", 7) == 0) {
-            if (first_parent_out != NULL) {
-                if (cleft_oid_from_hex((const char *)(data + start + 7), hexsz, alg, first_parent_out) != CLEFT_OK) {
-                    return CLEFT_ERR_FORMAT;
-                }
-            }
-            got_parent = true;
-        }
+    if (l != plen + hexsz || memcmp(line, pref, plen) != 0) {
+        return 0;
     }
-    if (has_parent_out != NULL) {
-        *has_parent_out = got_parent;
-    }
-    return got_tree ? CLEFT_OK : CLEFT_ERR_FORMAT;
+    return (out == NULL || cleft_oid_from_hex((const char *)(line + plen), hexsz, alg, out) == CLEFT_OK) ? 1 : -1;
 }
 
-static int peel_to_commit(cleft_odb *odb, const cleft_oid *start_oid, cleft_oid *commit_oid_out, cleft_oid *tree_oid_out, cleft_oid *first_parent_out, bool *has_parent_out) {
+static CLEFT_REF_COLD int peel_to_commit(
+    cleft_odb *odb,
+    const cleft_oid *start_oid,
+    cleft_oid *commit_oid_out,
+    cleft_oid *tree_oid_out,
+    cleft_oid *first_parent_out,
+    bool *has_parent_out
+) {
     cleft_oid cur = *start_oid;
-    size_t hexsz = cleft_oid_hexsz(odb->hash_alg);
     for (int depth = 0; depth < 16; depth++) {
         cleft_obj_type otype = CLEFT_OBJ_NONE;
         uint8_t *data = NULL;
@@ -157,126 +131,136 @@ static int peel_to_commit(cleft_odb *odb, const cleft_oid *start_oid, cleft_oid 
         if (rc != CLEFT_OK) {
             return rc;
         }
-        if (otype == CLEFT_OBJ_COMMIT) {
-            rc = parse_commit_fields(data, len, odb->hash_alg, tree_oid_out, first_parent_out, has_parent_out);
+        if (otype != CLEFT_OBJ_COMMIT && otype != CLEFT_OBJ_TAG) {
             free(data);
-            if (rc == CLEFT_OK && commit_oid_out != NULL) {
-                *commit_oid_out = cur;
-            }
-            return rc;
+            return CLEFT_ERR_FORMAT;
         }
-        if (otype == CLEFT_OBJ_TAG) {
-            bool found = false;
-            size_t i = 0;
-            while (i < len) {
-                size_t start = i;
-                while (i < len && data[i] != '\n') {
-                    i++;
-                }
-                size_t l = i - start;
-                if (i < len) {
-                    i++;
-                }
-                if (l == 0) {
+        bool found = false;
+        bool got_parent = false;
+        size_t pos = 0;
+        while (pos < len) {
+            const uint8_t *line = data + pos;
+            const uint8_t *nl = memchr(line, '\n', len - pos);
+            size_t l = nl != NULL ? (size_t)(nl - line) : (len - pos);
+            pos += l + (nl != NULL ? 1u : 0u);
+            if (l == 0) {
+                break;
+            }
+            int r;
+            if (otype == CLEFT_OBJ_TAG) {
+                r = parse_oid_hdr(line, l, "object ", odb->hash_alg, &cur);
+                if (r != 0) {
+                    found = r > 0;
                     break;
                 }
-                if (l == 7 + hexsz && memcmp(data + start, "object ", 7) == 0) {
-                    if (cleft_oid_from_hex((const char *)(data + start + 7), hexsz, odb->hash_alg, &cur) == CLEFT_OK) {
-                        found = true;
-                    }
+            } else if (!found && (r = parse_oid_hdr(line, l, "tree ", odb->hash_alg, tree_oid_out)) != 0) {
+                found = r > 0;
+                if (r < 0) {
                     break;
                 }
+            } else if (!got_parent && (r = parse_oid_hdr(line, l, "parent ", odb->hash_alg, first_parent_out)) != 0) {
+                if (r < 0) {
+                    found = false;
+                    break;
+                }
+                got_parent = true;
             }
-            free(data);
-            if (!found) {
-                return CLEFT_ERR_FORMAT;
-            }
-            continue;
         }
         free(data);
-        return CLEFT_ERR_FORMAT;
+        if (!found) {
+            return CLEFT_ERR_FORMAT;
+        }
+        if (otype == CLEFT_OBJ_COMMIT) {
+            if (has_parent_out != NULL) {
+                *has_parent_out = got_parent;
+            }
+            if (commit_oid_out != NULL) {
+                *commit_oid_out = cur;
+            }
+            return CLEFT_OK;
+        }
     }
     return CLEFT_ERR_FORMAT;
 }
 
-int cleft_refs_commit_tree(cleft_odb *odb, const cleft_oid *commit_oid, cleft_oid *tree_oid_out, cleft_oid *first_parent_out, bool *has_parent_out) {
+CLEFT_REF_COLD int cleft_refs_commit_tree(cleft_odb *odb, const cleft_oid *commit_oid, cleft_oid *tree_oid_out, cleft_oid *first_parent_out, bool *has_parent_out) {
     return peel_to_commit(odb, commit_oid, NULL, tree_oid_out, first_parent_out, has_parent_out);
 }
 
-static CLEFT_REF_COLD bool format_ref_cand(int i, const char *name, char *cand, size_t cand_sz) {
+static CLEFT_REF_COLD int scan_ref_cands(
+    const char *git_dir,
+    const char *common_dir,
+    cleft_hash_alg alg,
+    const char *name,
+    cleft_oid *oid_out,
+    char *branch_out,
+    size_t branch_sz,
+    bool check_ambig
+) {
     static const char *const prefixes[6] = {
         "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"
     };
-    int n = snprintf(cand, cand_sz, "%s%s%s", prefixes[i], name, i == 5 ? "/HEAD" : "");
-    return n > 0 && (size_t)n < cand_sz;
-}
-
-static CLEFT_REF_COLD int resolve_simple_name(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *name, cleft_oid *oid_out, char *branch_out, size_t branch_sz) {
     if (branch_out != NULL && branch_sz > 0) {
         branch_out[0] = '\0';
     }
-    if (strcmp(name, "HEAD") == 0 || strcmp(name, "@") == 0) {
-        return cleft_refs_read_head(git_dir, common_dir, alg, oid_out, NULL, 0);
+    if (!check_ambig) {
+        if (strcmp(name, "HEAD") == 0 || strcmp(name, "@") == 0) {
+            return cleft_refs_read_head(git_dir, common_dir, alg, oid_out, NULL, 0);
+        }
+        if (cleft_oid_from_hex(name, strlen(name), alg, oid_out) == CLEFT_OK) {
+            return CLEFT_OK;
+        }
     }
-    if (strlen(name) == cleft_oid_hexsz(alg) && cleft_oid_from_hex(name, strlen(name), alg, oid_out) == CLEFT_OK) {
-        return CLEFT_OK;
+    char *mem = malloc(CLEFT_PATH_MAX * 2u);
+    if (mem == NULL) {
+        return CLEFT_ERR_NOMEM;
     }
+    char *cand = mem;
+    char *sym = mem + CLEFT_PATH_MAX;
+    int found = 0;
+    int rc = CLEFT_ERR_NOTFOUND;
     for (int i = 0; i < 6; i++) {
-        char cand[CLEFT_PATH_MAX];
-        char sym[CLEFT_PATH_MAX];
+        int n = snprintf(cand, CLEFT_PATH_MAX, "%s%s%s", prefixes[i], name, i == 5 ? "/HEAD" : "");
+        if (n <= 0 || (size_t)n >= CLEFT_PATH_MAX) {
+            rc = CLEFT_ERR_IO;
+            break;
+        }
         sym[0] = '\0';
-        if (format_ref_cand(i, name, cand, sizeof(cand)) &&
-            resolve_ref_depth(git_dir, common_dir, alg, cand, 0, oid_out, sym, sizeof(sym)) == CLEFT_OK) {
+        int rrc = resolve_ref_depth(git_dir, common_dir, alg, cand, oid_out, check_ambig ? NULL : sym, CLEFT_PATH_MAX);
+        if (rrc == CLEFT_OK) {
+            if (check_ambig) {
+                if (++found > 1) {
+                    rc = CLEFT_OK;
+                    break;
+                }
+                continue;
+            }
             if (branch_out != NULL && strncmp(cand, "refs/", 5) == 0 && strncmp(cand, "refs/tags/", 10) != 0) {
                 const char *out_ref = (strncmp(cand, "refs/remotes/", 13) == 0 &&
                                        strncmp(sym, "refs/remotes/", 13) == 0) ? sym : cand;
                 cleft_copy_cstr(branch_out, branch_sz, out_ref);
             }
-            return CLEFT_OK;
+            rc = CLEFT_OK;
+            break;
+        }
+        if (rrc == CLEFT_ERR_NOMEM || rrc == CLEFT_ERR_IO) {
+            rc = rrc;
+            break;
         }
     }
-    return CLEFT_ERR_NOTFOUND;
+    free(mem);
+    return rc;
 }
 
-CLEFT_REF_COLD bool cleft_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *name) {
-    int found = 0;
-    cleft_oid oid;
-    for (int i = 0; i < 6; i++) {
-        char cand[CLEFT_PATH_MAX];
-        if (format_ref_cand(i, name, cand, sizeof(cand)) &&
-            cleft_refs_resolve_ref(git_dir, common_dir, alg, cand, &oid) == CLEFT_OK &&
-            ++found > 1) {
-            return true;
-        }
+CLEFT_REF_COLD int cleft_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, cleft_hash_alg alg, const char *name) {
+    int rc = scan_ref_cands(git_dir, common_dir, alg, name, NULL, NULL, 0, true);
+    if (rc == CLEFT_ERR_NOTFOUND) {
+        return 0;
     }
-    return false;
+    return rc == CLEFT_ERR_IO ? -1 : 1;
 }
 
-static CLEFT_REF_COLD int resolve_via_git_rev_parse(const char *worktree_dir, cleft_hash_alg alg, const char *spec, cleft_oid *commit_oid_out) {
-    char query[CLEFT_PATH_MAX];
-    const char *q = spec;
-    if (spec[0] != ':') {
-        int n = snprintf(query, sizeof(query), "%s^{commit}", spec);
-        if (n < 0 || (size_t)n >= sizeof(query)) {
-            return CLEFT_ERR_FORMAT;
-        }
-        q = query;
-    }
-    cleft_buf out;
-    cleft_buf_init(&out);
-    const char *argv[] = {"rev-parse", "--verify", "--quiet", q, NULL};
-    int rc = cleft_run_git(worktree_dir, argv, &out, NULL, NULL, 0);
-    if (rc != 0 || out.len == 0) {
-        cleft_buf_free(&out);
-        return CLEFT_ERR_NOTFOUND;
-    }
-    cleft_trim_ws_end(out.data);
-    int prc = cleft_oid_from_hex(out.data, strlen(out.data), alg, commit_oid_out);
-    cleft_buf_free(&out);
-    return prc;
-}
-
-CLEFT_REF_COLD int cleft_refs_resolve_commitish(
+CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_resolve_commitish(
     const char *git_dir,
     const char *common_dir,
     const char *worktree_dir,
@@ -291,74 +275,77 @@ CLEFT_REF_COLD int cleft_refs_resolve_commitish(
         resolved_branch_out[0] = '\0';
     }
     const char *tilde = strchr(spec, '~');
-    const char *caret = strchr(spec, '^');
     cleft_oid base_oid;
-    if (tilde != NULL && caret == NULL) {
-        char sh_path[CLEFT_PATH_MAX];
-        struct stat sh_st;
-        if (cleft_path_join(sh_path, sizeof(sh_path), common_dir, "shallow") == CLEFT_OK &&
-            stat(sh_path, &sh_st) == 0 && sh_st.st_size > 0) {
-            goto fallback_git;
-        }
-        size_t base_len = (size_t)(tilde - spec);
-        char base_name[CLEFT_PATH_MAX];
-        if (base_len == 0 || base_len >= sizeof(base_name)) {
-            goto fallback_git;
-        }
-        memcpy(base_name, spec, base_len);
-        base_name[base_len] = '\0';
-        const char *num_s = tilde + 1;
-        unsigned long steps = 1;
-        if (*num_s != '\0') {
-            char *endp = NULL;
-            for (const char *q = num_s; *q != '\0'; q++) {
-                if (*q < '0' || *q > '9') {
-                    goto fallback_git;
+    if (strchr(spec, '^') == NULL) {
+        unsigned long steps = 0;
+        char *owned_base = NULL;
+        const char *cand_name = NULL;
+        if (tilde != NULL) {
+            struct stat sh_st;
+            size_t base_len = (size_t)(tilde - spec);
+            if (!(cleft_joined_stat(common_dir, "shallow", &sh_st, true) && sh_st.st_size > 0) &&
+                base_len > 0 && base_len < CLEFT_PATH_MAX) {
+                const char *q = tilde + 1;
+                steps = *q == '\0' ? 1 : 0;
+                while (*q >= '0' && *q <= '9' && (steps = steps * 10u + (unsigned long)(*q - '0')) <= 100000) {
+                    q++;
+                }
+                if (*q == '\0') {
+                    owned_base = cleft_strdup_n(spec, base_len);
+                    cand_name = owned_base;
                 }
             }
-            steps = strtoul(num_s, &endp, 10);
-            if (endp == NULL || *endp != '\0' || steps > 100000) {
-                goto fallback_git;
-            }
+        } else if (strchr(spec, ':') == NULL && strstr(spec, "@{") == NULL &&
+                   strstr(spec, "..") == NULL && strcmp(spec, "@") != 0) {
+            cand_name = spec;
         }
-        if (resolve_simple_name(git_dir, common_dir, odb->hash_alg, base_name, &base_oid, NULL, 0) != CLEFT_OK) {
-            goto fallback_git;
-        }
-        cleft_oid cur = base_oid;
-        cleft_oid tree_oid;
-        cleft_oid parent_oid;
-        bool has_parent = false;
-        if (peel_to_commit(odb, &cur, &cur, &tree_oid, &parent_oid, &has_parent) != CLEFT_OK) {
-            goto fallback_git;
-        }
-        for (unsigned long s = 0; s < steps; s++) {
-            if (!has_parent) {
-                return CLEFT_ERR_NOTFOUND;
-            }
-            cur = parent_oid;
-            if (peel_to_commit(odb, &cur, &cur, &tree_oid, &parent_oid, &has_parent) != CLEFT_OK) {
-                goto fallback_git;
-            }
-        }
-        *commit_oid_out = cur;
-        *tree_oid_out = tree_oid;
-        return CLEFT_OK;
-    }
-
-    if (tilde == NULL && caret == NULL &&
-        strchr(spec, ':') == NULL &&
-        strstr(spec, "@{") == NULL &&
-        strstr(spec, "..") == NULL &&
-        strcmp(spec, "@") != 0) {
-        if (resolve_simple_name(git_dir, common_dir, odb->hash_alg, spec, &base_oid, resolved_branch_out, resolved_branch_sz) == CLEFT_OK) {
-            if (peel_to_commit(odb, &base_oid, commit_oid_out, tree_oid_out, NULL, NULL) == CLEFT_OK) {
-                return CLEFT_OK;
+        int s_rc = cand_name != NULL
+            ? scan_ref_cands(git_dir, common_dir, odb->hash_alg, cand_name, &base_oid,
+                             tilde == NULL ? resolved_branch_out : NULL, resolved_branch_sz, false)
+            : CLEFT_ERR_NOTFOUND;
+        free(owned_base);
+        if (s_rc == CLEFT_OK) {
+            cleft_oid cur = base_oid;
+            cleft_oid tree_oid;
+            cleft_oid parent_oid;
+            bool has_parent = false;
+            for (unsigned long s = 0;; s++) {
+                if (peel_to_commit(odb, &cur, &cur, &tree_oid, &parent_oid, &has_parent) != CLEFT_OK) {
+                    break;
+                }
+                if (s == steps) {
+                    *commit_oid_out = cur;
+                    *tree_oid_out = tree_oid;
+                    return CLEFT_OK;
+                }
+                if (!has_parent) {
+                    return CLEFT_ERR_NOTFOUND;
+                }
+                cur = parent_oid;
             }
         }
     }
 
-fallback_git:
-    if (resolve_via_git_rev_parse(worktree_dir, odb->hash_alg, spec, &base_oid) != CLEFT_OK) {
+    cleft_buf qbuf;
+    cleft_buf_init(&qbuf);
+    const char *q = spec;
+    if (spec[0] != ':') {
+        if (cleft_buf_appendf(&qbuf, "%s^{commit}", spec) != CLEFT_OK) {
+            cleft_buf_free(&qbuf);
+            return CLEFT_ERR_NOTFOUND;
+        }
+        q = qbuf.data;
+    }
+    cleft_buf out;
+    cleft_buf_init(&out);
+    const char *argv[] = {"rev-parse", "--verify", "--quiet", q, NULL};
+    int prc = CLEFT_ERR_NOTFOUND;
+    if (cleft_run_git_trimmed(worktree_dir, argv, false, &out)) {
+        prc = cleft_oid_from_hex(out.data, strlen(out.data), odb->hash_alg, &base_oid);
+    }
+    cleft_buf_free(&out);
+    cleft_buf_free(&qbuf);
+    if (prc != CLEFT_OK) {
         return CLEFT_ERR_NOTFOUND;
     }
     return peel_to_commit(odb, &base_oid, commit_oid_out, tree_oid_out, NULL, NULL);
@@ -370,7 +357,7 @@ CLEFT_REF_COLD bool cleft_refs_is_valid_branch_name(const char *branch) {
         return false;
     }
     size_t len = strlen(branch);
-    if (branch[0] == '/' || branch[len - 1] == '/' || branch[len - 1] == '.') {
+    if (branch[len - 1] == '.') {
         return false;
     }
     size_t comp_start = 0;
@@ -378,23 +365,16 @@ CLEFT_REF_COLD bool cleft_refs_is_valid_branch_name(const char *branch) {
         unsigned char c = (unsigned char)branch[i];
         if (c == '\0' || c == '/') {
             size_t clen = i - comp_start;
-            if (clen == 0 || branch[comp_start] == '.') {
-                return false;
-            }
-            if (clen >= 5 && memcmp(branch + i - 5, ".lock", 5) == 0) {
+            if (clen == 0 || branch[comp_start] == '.' ||
+                (clen >= 5 && memcmp(branch + i - 5, ".lock", 5) == 0)) {
                 return false;
             }
             comp_start = i + 1;
             continue;
         }
-        if (c < 0x20u || c == 0x7fu || c == ' ' || c == '~' || c == '^' ||
-            c == ':' || c == '?' || c == '*' || c == '[' || c == '\\') {
-            return false;
-        }
-        if (c == '.' && branch[i + 1] == '.') {
-            return false;
-        }
-        if (c == '@' && branch[i + 1] == '{') {
+        if (c < 0x20u || c == 0x7fu || strchr(" ~^:?*[\\", (int)c) != NULL ||
+            (c == '.' && branch[i + 1] == '.') ||
+            (c == '@' && branch[i + 1] == '{')) {
             return false;
         }
     }
@@ -402,155 +382,104 @@ CLEFT_REF_COLD bool cleft_refs_is_valid_branch_name(const char *branch) {
 }
 
 CLEFT_REF_COLD bool cleft_refs_has_df_conflict(const char *common_dir, const char *full_ref) {
-    size_t rlen = strlen(full_ref);
-    char path[CLEFT_PATH_MAX];
-    if (cleft_path_join(path, sizeof(path), common_dir, full_ref) == CLEFT_OK) {
+    char *path = cleft_path_join_alloc(common_dir, full_ref);
+    bool conflict = false;
+    if (path != NULL) {
         struct stat st;
-        if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-            return true;
-        }
-    }
-    for (size_t i = 0; i < rlen; i++) {
-        if (full_ref[i] == '/' && i > 0) {
-            char pref[CLEFT_PATH_MAX];
-            if (i < sizeof(pref)) {
-                memcpy(pref, full_ref, i);
-                pref[i] = '\0';
-                if (cleft_path_join(path, sizeof(path), common_dir, pref) == CLEFT_OK) {
-                    struct stat st;
-                    if (lstat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
-                        return true;
-                    }
-                }
+        conflict = lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+        size_t base_len = cleft_path_trim_len(common_dir);
+        size_t start = (base_len == 1 && common_dir[0] == '/') ? 1 : base_len + 1;
+        for (char *p = path + start; !conflict && *p != '\0'; p++) {
+            if (*p == '/') {
+                *p = '\0';
+                conflict = lstat(path, &st) == 0 && !S_ISDIR(st.st_mode);
+                *p = '/';
             }
         }
+        free(path);
     }
-    char ppath[CLEFT_PATH_MAX];
-    if (cleft_path_join(ppath, sizeof(ppath), common_dir, "packed-refs") != CLEFT_OK) {
-        return false;
-    }
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (cleft_read_entire_file(ppath, &raw, &len) != CLEFT_OK) {
-        return false;
-    }
-    bool conflict = false;
-    size_t i = 0;
-    const uint8_t *line = NULL;
-    size_t l = 0;
-    while (cleft_next_line(raw, len, &i, &line, &l)) {
-        if (l == 0 || line[0] == '#' || line[0] == '^') {
-            continue;
-        }
-        const uint8_t *sp = memchr(line, ' ', l);
-        if (sp == NULL) {
-            continue;
-        }
-        const char *ref = (const char *)(sp + 1);
-        size_t clen = (size_t)((line + l) - (sp + 1));
-        if (clen > rlen && memcmp(ref, full_ref, rlen) == 0 && ref[rlen] == '/') {
-            conflict = true;
-            break;
-        }
-        if (rlen > clen && memcmp(full_ref, ref, clen) == 0 && full_ref[clen] == '/') {
-            conflict = true;
-            break;
-        }
-    }
-    free(raw);
-    return conflict;
+    return conflict || cleft_scan_packed_refs(common_dir, full_ref, 1, 0, NULL) == CLEFT_OK;
 }
 
 CLEFT_REF_COLD bool cleft_refs_branch_exists(const char *common_dir, const char *branch) {
-    char full_ref[CLEFT_PATH_MAX];
-    if (strncmp(branch, "refs/heads/", 11) == 0) {
-        snprintf(full_ref, sizeof(full_ref), "%s", branch);
-    } else {
-        snprintf(full_ref, sizeof(full_ref), "refs/heads/%s", branch);
+    cleft_buf b;
+    cleft_buf_init(&b);
+    const char *ref = branch;
+    if (strncmp(branch, "refs/heads/", 11) != 0 && cleft_buf_appendf(&b, "refs/heads/%s", branch) == CLEFT_OK) {
+        ref = b.data;
     }
-    char path[CLEFT_PATH_MAX];
-    if (cleft_path_join(path, sizeof(path), common_dir, full_ref) == CLEFT_OK) {
-        struct stat st;
-        if (lstat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
-            return true;
-        }
-    }
-    cleft_oid dummy;
-    if (read_packed_ref(common_dir, CLEFT_HASH_SHA1, full_ref, &dummy) == CLEFT_OK ||
-        read_packed_ref(common_dir, CLEFT_HASH_SHA256, full_ref, &dummy) == CLEFT_OK) {
-        return true;
-    }
-    return false;
-}
-
-static CLEFT_REF_COLD bool read_symref_target(const char *path, char *out, size_t out_sz) {
-    char buf[CLEFT_PATH_MAX];
-    if (!cleft_read_trimmed_file(path, buf, sizeof(buf)) || strncmp(buf, "ref:", 4) != 0) {
-        return false;
-    }
-    const char *t = buf + 4;
-    while (*t == ' ' || *t == '\t') {
-        t++;
-    }
-    if (t[0] == '\0') {
-        return false;
-    }
-    if (out != NULL) {
-        cleft_copy_cstr(out, out_sz, t);
-    }
-    return true;
+    struct stat st;
+    bool ok = (cleft_joined_stat(common_dir, ref, &st, false) && !S_ISDIR(st.st_mode)) ||
+              cleft_scan_packed_refs(common_dir, ref, 0, 0, NULL) == CLEFT_OK;
+    cleft_buf_free(&b);
+    return ok;
 }
 
 CLEFT_REF_COLD bool cleft_refs_is_symref(const char *common_dir, const char *full_ref) {
-    char path[CLEFT_PATH_MAX];
-    return cleft_path_join(path, sizeof(path), common_dir, full_ref) == CLEFT_OK &&
-           read_symref_target(path, NULL, 0);
+    return cleft_read_symref_joined(common_dir, full_ref, NULL, 0);
 }
 
-static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *path, const char *full_ref, int mode) {
+static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *wt_gitdir, const char *name, const char *full_ref, int mode) {
+    int *ep = &errno;
+    *ep = 0;
     if (mode == 1) {
-        char cur[CLEFT_PATH_MAX];
-        if (!read_symref_target(path, cur, sizeof(cur))) {
-            return false;
+        char *cur = malloc(CLEFT_PATH_MAX);
+        if (cur == NULL) {
+            return true;
         }
-        for (int depth = 0; depth < 16; depth++) {
-            char next_path[CLEFT_PATH_MAX];
-            char next_ref[CLEFT_PATH_MAX];
-            if (cleft_path_join(next_path, sizeof(next_path), common_dir, cur) != CLEFT_OK ||
-                !read_symref_target(next_path, next_ref, sizeof(next_ref))) {
-                break;
+        bool hit = false;
+        if (cleft_read_symref_joined(wt_gitdir, name, cur, CLEFT_PATH_MAX)) {
+            for (int depth = 0; depth < 16; depth++) {
+                *ep = 0;
+                if (!cleft_read_symref_joined(common_dir, cur, cur, CLEFT_PATH_MAX)) {
+                    break;
+                }
             }
-            cleft_copy_cstr(cur, sizeof(cur), next_ref);
+            hit = strcmp(cur, full_ref) == 0;
         }
-        return strcmp(cur, full_ref) == 0;
+        hit = hit || *ep == ENOMEM;
+        free(cur);
+        return hit;
     }
-    char buf[CLEFT_PATH_MAX];
-    if (!cleft_read_trimmed_file(path, buf, sizeof(buf))) {
-        return false;
+    char *buf = cleft_read_joined_trimmed_alloc(wt_gitdir, name);
+    if (buf == NULL) {
+        return *ep == ENOMEM;
     }
-    if (mode == 2) {
-        if (buf[0] == '\0') {
-            return false;
-        }
-        if (strncmp(buf, "refs/heads/", 11) != 0) {
-            return strncmp(full_ref, "refs/heads/", 11) == 0 && strcmp(buf, full_ref + 11) == 0;
-        }
+    bool ok = false;
+    if (mode == 2 && buf[0] != '\0' && strncmp(buf, "refs/heads/", 11) != 0) {
+        ok = strncmp(full_ref, "refs/heads/", 11) == 0 && strcmp(buf, full_ref + 11) == 0;
+    } else if (mode != 2 || buf[0] != '\0') {
+        ok = strcmp(buf, full_ref) == 0;
     }
-    return strcmp(buf, full_ref) == 0;
+    free(buf);
+    return ok;
 }
 
-static CLEFT_REF_COLD bool update_refs_matches(const char *path, const char *full_ref) {
+static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref) {
+    static const char *const files[4] = {
+        "HEAD",
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+        "BISECT_START"
+    };
+    static const uint8_t modes[4] = {1, 0, 0, 2};
+    for (size_t i = 0; i < 4; i++) {
+        if (ref_file_matches(common_dir, wt_gitdir, files[i], full_ref, modes[i])) {
+            return true;
+        }
+    }
     uint8_t *raw = NULL;
     size_t len = 0;
-    if (cleft_read_entire_file(path, &raw, &len) != CLEFT_OK) {
-        return false;
+    int urc = cleft_read_joined_file(wt_gitdir, "rebase-merge/update-refs", &raw, &len);
+    if (urc != CLEFT_OK) {
+        return urc == CLEFT_ERR_NOMEM;
     }
     size_t rlen = strlen(full_ref);
     bool matched = false;
-    size_t i = 0;
+    size_t pos = 0;
     const uint8_t *lp = NULL;
     size_t l = 0;
-    while (cleft_next_line(raw, len, &i, &lp, &l)) {
+    while (cleft_next_line(raw, len, &pos, &lp, &l)) {
         const char *line = (const char *)lp;
         while (l > 0 && (line[l - 1] == ' ' || line[l - 1] == '\t')) {
             l--;
@@ -568,26 +497,7 @@ static CLEFT_REF_COLD bool update_refs_matches(const char *path, const char *ful
     return matched;
 }
 
-static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref) {
-    static const char *const files[4] = {
-        "HEAD",
-        "rebase-merge/head-name",
-        "rebase-apply/head-name",
-        "BISECT_START"
-    };
-    static const int modes[4] = {1, 0, 0, 2};
-    char p[CLEFT_PATH_MAX];
-    for (size_t i = 0; i < 4; i++) {
-        if (cleft_path_join(p, sizeof(p), wt_gitdir, files[i]) == CLEFT_OK &&
-            ref_file_matches(common_dir, p, full_ref, modes[i])) {
-            return true;
-        }
-    }
-    return cleft_path_join(p, sizeof(p), wt_gitdir, "rebase-merge/update-refs") == CLEFT_OK &&
-           update_refs_matches(p, full_ref);
-}
-
-CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(
+CLEFT_REF_COLD __attribute__((noinline)) int cleft_refs_check_branch_checked_out_ex(
     const char *common_dir,
     const char *full_ref,
     bool check_main_head,
@@ -595,98 +505,94 @@ CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(
     size_t holder_sz
 ) {
     if (check_main_head && gitdir_uses_ref(common_dir, common_dir, full_ref)) {
-        if (holder_out != NULL && holder_sz > 0) {
+        if (holder_out != NULL) {
             (void)cleft_path_dirname(common_dir, holder_out, holder_sz);
         }
         return CLEFT_ERR_EXISTS;
     }
-    char wt_dir[CLEFT_PATH_MAX];
-    if (cleft_path_join(wt_dir, sizeof(wt_dir), common_dir, "worktrees") != CLEFT_OK) {
-        return CLEFT_OK;
-    }
-    DIR *d = opendir(wt_dir);
-    if (d == NULL) {
-        return CLEFT_OK;
-    }
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-            continue;
+    char *mem = malloc(CLEFT_PATH_MAX * 2u);
+    if (mem == NULL) {
+        if (holder_out != NULL && holder_sz > 0) {
+            holder_out[0] = '\0';
         }
-        char sub[CLEFT_PATH_MAX];
-        if (cleft_path_join(sub, sizeof(sub), wt_dir, ent->d_name) != CLEFT_OK) {
-            continue;
-        }
-        if (gitdir_uses_ref(common_dir, sub, full_ref)) {
-            if (holder_out != NULL) {
-                cleft_copy_cstr(holder_out, holder_sz, ent->d_name);
+        return CLEFT_ERR_NOMEM;
+    }
+    DIR *d = cleft_opendir_joined(common_dir, "worktrees", mem, CLEFT_PATH_MAX);
+    int rc = CLEFT_OK;
+    if (d != NULL) {
+        char *sub = mem + CLEFT_PATH_MAX;
+        const char *name;
+        while ((name = cleft_readdir_joined(d, mem, sub, CLEFT_PATH_MAX)) != NULL) {
+            if (gitdir_uses_ref(common_dir, sub, full_ref)) {
+                if (holder_out != NULL) {
+                    cleft_copy_cstr(holder_out, holder_sz, name);
+                }
+                rc = CLEFT_ERR_EXISTS;
+                break;
             }
-            closedir(d);
-            return CLEFT_ERR_EXISTS;
         }
+        closedir(d);
     }
-    closedir(d);
-    return CLEFT_OK;
+    free(mem);
+    return rc;
 }
 
-int cleft_refs_check_branch_checked_out(const char *common_dir, const char *full_ref, char *holder_out, size_t holder_sz) {
+CLEFT_REF_COLD int cleft_refs_check_branch_checked_out(const char *common_dir, const char *full_ref, char *holder_out, size_t holder_sz) {
     return cleft_refs_check_branch_checked_out_ex(common_dir, full_ref, true, holder_out, holder_sz);
 }
 
 CLEFT_REF_COLD int cleft_refs_write_branch(const char *common_dir, const char *full_ref, const cleft_oid *oid, bool allow_overwrite) {
-    if (cleft_refs_has_df_conflict(common_dir, full_ref)) {
+    if (cleft_refs_has_df_conflict(common_dir, full_ref) ||
+        (!allow_overwrite && cleft_refs_branch_exists(common_dir, full_ref))) {
         return CLEFT_ERR_EXISTS;
     }
-    char ref_path[CLEFT_PATH_MAX];
-    if (cleft_path_join(ref_path, sizeof(ref_path), common_dir, full_ref) != CLEFT_OK) {
+    char *ref_path = cleft_path_join_alloc(common_dir, full_ref);
+    if (ref_path == NULL) {
         return CLEFT_ERR_FORMAT;
     }
-    if (!allow_overwrite && cleft_refs_branch_exists(common_dir, full_ref)) {
-        return CLEFT_ERR_EXISTS;
+    cleft_buf lock;
+    cleft_buf_init(&lock);
+    int rc = CLEFT_ERR_IO;
+    char *slash = strrchr(ref_path, '/');
+    if (slash != NULL && slash > ref_path) {
+        *slash = '\0';
+        rc = cleft_mkdir_p(ref_path, 0777);
+        *slash = '/';
+    } else {
+        rc = CLEFT_OK;
     }
-    char parent[CLEFT_PATH_MAX];
-    if (cleft_path_dirname(ref_path, parent, sizeof(parent)) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+    if (rc == CLEFT_OK && cleft_buf_appendf(&lock, "%s.lock", ref_path) != CLEFT_OK) {
+        rc = CLEFT_ERR_FORMAT;
     }
-    if (cleft_mkdir_p(parent, 0777) != CLEFT_OK) {
-        return CLEFT_ERR_IO;
+    if (rc == CLEFT_OK) {
+        int fd = open(lock.data, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            rc = CLEFT_ERR_EXISTS;
+        } else {
+            char hex[CLEFT_OID_MAX_HEXSZ + 2];
+            cleft_oid_to_hex(oid, hex);
+            size_t hlen = (size_t)oid->len * 2;
+            hex[hlen++] = '\n';
+            rc = cleft_write_all(fd, hex, hlen);
+            if (close(fd) != 0 && rc == CLEFT_OK) {
+                rc = CLEFT_ERR_IO;
+            }
+            if (rc == CLEFT_OK && !allow_overwrite && cleft_refs_branch_exists(common_dir, full_ref)) {
+                rc = CLEFT_ERR_EXISTS;
+            }
+            if (rc == CLEFT_OK && rename(lock.data, ref_path) != 0) {
+                rc = CLEFT_ERR_IO;
+            }
+            if (rc != CLEFT_OK) {
+                unlink(lock.data);
+            }
+        }
     }
-    char lock_path[CLEFT_PATH_MAX];
-    int n = snprintf(lock_path, sizeof(lock_path), "%s.lock", ref_path);
-    if (n < 0 || (size_t)n >= sizeof(lock_path)) {
-        return CLEFT_ERR_FORMAT;
-    }
-    int fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
-    if (fd < 0) {
-        return CLEFT_ERR_EXISTS;
-    }
-    char hex[CLEFT_OID_MAX_HEXSZ + 2];
-    cleft_oid_to_hex(oid, hex);
-    size_t hlen = strlen(hex);
-    hex[hlen++] = '\n';
-    int rc = cleft_write_all(fd, hex, hlen);
-    if (close(fd) != 0 && rc == CLEFT_OK) {
-        rc = CLEFT_ERR_IO;
-    }
-    if (rc == CLEFT_OK && !allow_overwrite && cleft_refs_branch_exists(common_dir, full_ref)) {
-        rc = CLEFT_ERR_EXISTS;
-    }
-    if (rc == CLEFT_OK && rename(lock_path, ref_path) != 0) {
-        rc = CLEFT_ERR_IO;
-    }
-    if (rc != CLEFT_OK) {
-        unlink(lock_path);
-    }
+    cleft_buf_free(&lock);
+    free(ref_path);
     return rc;
 }
 
 CLEFT_REF_COLD int cleft_refs_delete_branch(const char *common_dir, const char *full_ref) {
-    char ref_path[CLEFT_PATH_MAX];
-    if (cleft_path_join(ref_path, sizeof(ref_path), common_dir, full_ref) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
-    }
-    if (unlink(ref_path) != 0 && errno != ENOENT) {
-        return CLEFT_ERR_IO;
-    }
-    return CLEFT_OK;
+    return cleft_joined_unlink(common_dir, full_ref);
 }

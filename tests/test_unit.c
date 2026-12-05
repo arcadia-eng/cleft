@@ -6,6 +6,7 @@
 
 #include "../src/cleft.h"
 #include "../src/config.h"
+#include "../src/dedupe.h"
 #include "../src/hash.h"
 #include "../src/index.h"
 #include "../src/inflate.h"
@@ -18,7 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_passed = 0;
@@ -425,6 +428,17 @@ static void test_index_certifiable_and_nsec(void) {
 #endif
     assert(!cleft_index_entry_matches_stat(&e, &st, true, true));
     assert(cleft_index_entry_matches_stat(&e, &st, false, true));
+
+    e.file_size = 0x80000000u;
+    st.st_size = (off_t)(1ULL << 32);
+    assert(!cleft_index_entry_matches_stat(&e, &st, false, true));
+    st.st_size = (off_t)(1ULL << 31);
+    assert(cleft_index_entry_matches_stat(&e, &st, false, true));
+    cleft_index_entry set_e;
+    memset(&set_e, 0, sizeof(set_e));
+    st.st_size = (off_t)(1ULL << 32);
+    cleft_index_entry_set_stat(&set_e, &st);
+    assert(set_e.file_size == 0x80000000u);
     g_passed += 4;
 }
 
@@ -448,6 +462,13 @@ static void test_sparse_rules(void) {
     assert(cleft_sparse_match_rules(noncone, nlen, false, false, "a/m.txt"));
     assert(cleft_sparse_match_rules(noncone, nlen, false, false, "a/b/c/m.txt"));
     assert(!cleft_sparse_match_rules(noncone, nlen, false, false, "other.txt"));
+
+    static const char k_bad_cone[] = "/dir\\\0/\n";
+    assert(!cleft_sparse_match_rules(k_bad_cone, sizeof(k_bad_cone) - 1, true, false, "root.txt"));
+
+    char tiny[8];
+    assert(!cleft_path_join_rel("/base", "/0123456789", tiny, sizeof(tiny)));
+    assert(cleft_path_join_rel("/base", "/abc", tiny, sizeof(tiny)) && strcmp(tiny, "/abc") == 0);
 
     assert(!cleft_sparse_match_rules("", 0, false, false, "root.txt"));
     assert(!cleft_sparse_match_rules("# empty\n\n", 9, false, false, "Docs/guide.md"));
@@ -874,6 +895,218 @@ static void test_odb_replace_alternates_v1_idx(void) {
     g_passed += 4;
 }
 
+static void make_dedupe_index_entry(
+    cleft_index_entry *e,
+    const char *wt_root,
+    const char *rel,
+    uint32_t mode,
+    const cleft_oid *oid
+) {
+    char full[CLEFT_PATH_MAX];
+    assert(cleft_path_join(full, sizeof(full), wt_root, rel) == CLEFT_OK);
+    struct stat st;
+    assert(lstat(full, &st) == 0);
+    memset(e, 0, sizeof(*e));
+    cleft_index_entry_set_stat(e, &st);
+    e->mode = mode;
+    e->oid = *oid;
+    e->path = rel;
+    e->path_len = (uint32_t)strlen(rel);
+}
+
+static void set_file_mtime_sec(const char *file_path, time_t sec) {
+    struct timespec ts[2];
+    ts[0].tv_sec = sec;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = sec;
+    ts[1].tv_nsec = 0;
+    assert(utimensat(AT_FDCWD, file_path, ts, AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+static void test_dedupe_dry_run_and_guards(void) {
+    char tmpl[] = "/tmp/cleft-unit-dedupe-XXXXXX";
+    char *base = mkdtemp(tmpl);
+    assert(base != NULL);
+
+    cleft_dedupe_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    cleft_dedupe_report rep;
+    char err[256];
+    assert(cleft_dedupe_run(base, &opts, &rep, err, sizeof(err)) == 128);
+    assert(strstr(err, "not a git repository") != NULL);
+
+    char repo[CLEFT_PATH_MAX];
+    char wt2[CLEFT_PATH_MAX];
+    char git_dir[CLEFT_PATH_MAX];
+    char wt2_admin[CLEFT_PATH_MAX];
+    char p1[CLEFT_PATH_MAX];
+    char p2[CLEFT_PATH_MAX];
+    assert(cleft_path_join(repo, sizeof(repo), base, "repo") == CLEFT_OK);
+    assert(cleft_path_join(wt2, sizeof(wt2), base, "wt2") == CLEFT_OK);
+    assert(cleft_path_join(git_dir, sizeof(git_dir), repo, ".git") == CLEFT_OK);
+    assert(cleft_path_join(wt2_admin, sizeof(wt2_admin), git_dir, "worktrees/wt2") == CLEFT_OK);
+    assert(cleft_mkdir_p(wt2_admin, 0755) == CLEFT_OK);
+    assert(cleft_mkdir_p(wt2, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p1, sizeof(p1), git_dir, "objects") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+    assert(cleft_path_join(p1, sizeof(p1), git_dir, "refs") == CLEFT_OK);
+    assert(cleft_mkdir_p(p1, 0755) == CLEFT_OK);
+
+    assert(cleft_path_join(p1, sizeof(p1), git_dir, "HEAD") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p1, "ref: refs/heads/main\n", 21, 0644) == CLEFT_OK);
+    const char *cfg_txt = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\ttrustCtime = false\n";
+    assert(cleft_path_join(p1, sizeof(p1), git_dir, "config") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p1, cfg_txt, strlen(cfg_txt), 0644) == CLEFT_OK);
+    assert(cleft_path_join(p1, sizeof(p1), wt2_admin, "HEAD") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p1, "ref: refs/heads/wt2\n", 20, 0644) == CLEFT_OK);
+    assert(cleft_path_join(p1, sizeof(p1), wt2_admin, "commondir") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p1, "../..\n", 6, 0644) == CLEFT_OK);
+
+    char wt2_dotgit[CLEFT_PATH_MAX];
+    assert(cleft_path_join(wt2_dotgit, sizeof(wt2_dotgit), wt2, ".git") == CLEFT_OK);
+    char line[CLEFT_PATH_MAX + 16];
+    snprintf(line, sizeof(line), "gitdir: %s\n", wt2_admin);
+    assert(cleft_write_file_atomic(wt2_dotgit, line, strlen(line), 0644) == CLEFT_OK);
+    snprintf(line, sizeof(line), "%s\n", wt2_dotgit);
+    assert(cleft_path_join(p1, sizeof(p1), wt2_admin, "gitdir") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p1, line, strlen(line), 0644) == CLEFT_OK);
+
+    uint8_t buf_a[8192];
+    uint8_t buf_b[4096];
+    uint8_t buf_c[4096];
+    uint8_t buf_d[4096];
+    uint8_t buf_e[4096];
+    memset(buf_a, 'A', sizeof(buf_a));
+    memset(buf_b, 'B', sizeof(buf_b));
+    memset(buf_c, 'C', sizeof(buf_c));
+    memset(buf_d, 'D', sizeof(buf_d));
+    memset(buf_e, 'E', sizeof(buf_e));
+
+    cleft_oid oid_a, oid_b, oid_c, oid_d, oid_e, oid_empty, oid_sym;
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", buf_a, sizeof(buf_a), false, &oid_a) == CLEFT_OK);
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", buf_b, sizeof(buf_b), false, &oid_b) == CLEFT_OK);
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", buf_c, sizeof(buf_c), false, &oid_c) == CLEFT_OK);
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", buf_d, sizeof(buf_d), false, &oid_d) == CLEFT_OK);
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", buf_e, sizeof(buf_e), false, &oid_e) == CLEFT_OK);
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", "", 0, false, &oid_empty) == CLEFT_OK);
+    assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", "dup.bin", 7, false, &oid_sym) == CLEFT_OK);
+
+    time_t now_t = time(NULL);
+    time_t old_t = now_t - 60;
+    time_t idx_t = now_t + 60;
+    const char *wts_arr[2] = {repo, wt2};
+    for (size_t w = 0; w < 2; w++) {
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "dirty.bin") == CLEFT_OK);
+        assert(cleft_write_file_atomic(p1, buf_b, sizeof(buf_b), 0644) == CLEFT_OK);
+        set_file_mtime_sec(p1, old_t);
+
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "dup.bin") == CLEFT_OK);
+        assert(cleft_write_file_atomic(p1, buf_a, sizeof(buf_a), 0644) == CLEFT_OK);
+        set_file_mtime_sec(p1, old_t);
+
+        if (w == 0) {
+            assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "dup_intra.bin") == CLEFT_OK);
+            assert(cleft_write_file_atomic(p1, buf_a, sizeof(buf_a), 0644) == CLEFT_OK);
+            set_file_mtime_sec(p1, old_t);
+        }
+
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "empty.txt") == CLEFT_OK);
+        assert(cleft_write_file_atomic(p1, "", 0, 0644) == CLEFT_OK);
+        set_file_mtime_sec(p1, old_t);
+
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "hard.bin") == CLEFT_OK);
+        assert(cleft_write_file_atomic(p1, buf_c, sizeof(buf_c), 0644) == CLEFT_OK);
+        set_file_mtime_sec(p1, old_t);
+
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "racy.bin") == CLEFT_OK);
+        assert(cleft_write_file_atomic(p1, buf_d, sizeof(buf_d), 0644) == CLEFT_OK);
+        set_file_mtime_sec(p1, old_t);
+
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "sym.lnk") == CLEFT_OK);
+        assert(symlink("dup.bin", p1) == 0);
+
+        assert(cleft_path_join(p1, sizeof(p1), wts_arr[w], "tampered.bin") == CLEFT_OK);
+        assert(cleft_write_file_atomic(p1, buf_e, sizeof(buf_e), 0644) == CLEFT_OK);
+        set_file_mtime_sec(p1, old_t);
+    }
+
+    cleft_index_entry e1[8];
+    make_dedupe_index_entry(&e1[0], repo, "dirty.bin", 0100644u, &oid_b);
+    make_dedupe_index_entry(&e1[1], repo, "dup.bin", 0100644u, &oid_a);
+    make_dedupe_index_entry(&e1[2], repo, "dup_intra.bin", 0100644u, &oid_a);
+    make_dedupe_index_entry(&e1[3], repo, "empty.txt", 0100644u, &oid_empty);
+    make_dedupe_index_entry(&e1[4], repo, "hard.bin", 0100644u, &oid_c);
+    make_dedupe_index_entry(&e1[5], repo, "racy.bin", 0100644u, &oid_d);
+    make_dedupe_index_entry(&e1[6], repo, "sym.lnk", 0120000u, &oid_sym);
+    make_dedupe_index_entry(&e1[7], repo, "tampered.bin", 0100644u, &oid_e);
+    assert(cleft_path_join(p1, sizeof(p1), git_dir, "index") == CLEFT_OK);
+    assert(cleft_index_write(p1, 4, CLEFT_HASH_SHA1, e1, 8, false) == CLEFT_OK);
+    set_file_mtime_sec(p1, idx_t);
+
+    cleft_index_entry e2[7];
+    make_dedupe_index_entry(&e2[0], wt2, "dirty.bin", 0100644u, &oid_b);
+    make_dedupe_index_entry(&e2[1], wt2, "dup.bin", 0100644u, &oid_a);
+    make_dedupe_index_entry(&e2[2], wt2, "empty.txt", 0100644u, &oid_empty);
+    make_dedupe_index_entry(&e2[3], wt2, "hard.bin", 0100644u, &oid_c);
+    make_dedupe_index_entry(&e2[4], wt2, "racy.bin", 0100644u, &oid_d);
+    make_dedupe_index_entry(&e2[5], wt2, "sym.lnk", 0120000u, &oid_sym);
+    make_dedupe_index_entry(&e2[6], wt2, "tampered.bin", 0100644u, &oid_e);
+    e2[4].mtime_sec = (uint32_t)(idx_t);
+    e2[4].mtime_nsec = 0;
+    assert(cleft_path_join(p2, sizeof(p2), wt2_admin, "index") == CLEFT_OK);
+    assert(cleft_index_write(p2, 4, CLEFT_HASH_SHA1, e2, 7, false) == CLEFT_OK);
+    set_file_mtime_sec(p2, idx_t);
+
+    assert(cleft_path_join(p1, sizeof(p1), wt2, "racy.bin") == CLEFT_OK);
+    set_file_mtime_sec(p1, idx_t);
+
+    assert(cleft_path_join(p1, sizeof(p1), wt2, "dirty.bin") == CLEFT_OK);
+    assert(cleft_write_file_atomic(p1, "modified", 8, 0644) == CLEFT_OK);
+
+    assert(cleft_path_join(p1, sizeof(p1), wt2, "hard.bin") == CLEFT_OK);
+    assert(cleft_path_join(p2, sizeof(p2), base, "hard_extra") == CLEFT_OK);
+    assert(link(p1, p2) == 0);
+
+    assert(cleft_path_join(p1, sizeof(p1), wt2, "tampered.bin") == CLEFT_OK);
+    int tfd = open(p1, O_WRONLY);
+    assert(tfd >= 0);
+    uint8_t flip = 'Z';
+    assert(pwrite(tfd, &flip, 1, 2048) == 1);
+    close(tfd);
+    set_file_mtime_sec(p1, old_t);
+
+    assert(cleft_dedupe_run(repo, &opts, &rep, err, sizeof(err)) == 0);
+    assert(rep.worktrees_scanned == 2);
+    assert(rep.files_scanned == 15);
+    assert(rep.candidate_files == 2);
+    assert(rep.deduped_files == 0);
+    assert(rep.reclaimable_bytes == 16384);
+    assert(rep.reclaimed_bytes == 0);
+    assert(rep.skipped_already_shared == 0);
+    assert(rep.skipped_dirty == 3);
+    assert(rep.skipped_other == 5);
+
+    opts.apply = true;
+    if (!rep.cow_supported) {
+        assert(cleft_dedupe_run(repo, &opts, &rep, err, sizeof(err)) == 128);
+        assert(strstr(err, "not supported") != NULL);
+    } else {
+        assert(cleft_dedupe_run(repo, &opts, &rep, err, sizeof(err)) == 0);
+        assert(rep.candidate_files == 2);
+        assert(rep.deduped_files == 2);
+        assert(rep.reclaimed_bytes == 16384);
+
+        opts.apply = false;
+        assert(cleft_dedupe_run(repo, &opts, &rep, err, sizeof(err)) == 0);
+        assert(rep.candidate_files == 0);
+        assert(rep.reclaimable_bytes == 0);
+        assert(rep.skipped_already_shared == 2);
+    }
+
+    (void)cleft_rm_rf(base);
+    g_passed += 5;
+}
+
 int main(void) {
     test_hashes();
     test_sha1_dc_collision();
@@ -890,6 +1123,7 @@ int main(void) {
     test_config_auto_include();
     test_gitignore_match();
     test_symlink_containment();
+    test_dedupe_dry_run_and_guards();
     printf("test_unit: %d checks passed\n", g_passed);
     return 0;
 }

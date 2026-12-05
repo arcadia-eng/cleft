@@ -7,7 +7,7 @@ done
 if (( i > CURRENT )); then
     _directories
 elif (( i == CURRENT )); then
-    compadd -- -C -h --help -V --version add list lock unlock move remove repair prune include doctor help version
+    compadd -- -C -h --help -V --version add list lock unlock move remove repair prune include dedupe doctor help version
 else
     case $words[CURRENT-1] in
         --verify) compadd stat hash; return ;;
@@ -25,6 +25,7 @@ else
             prune) compadd -- -n --dry-run -v --verbose --expire ;;
             doctor) compadd -- --json ;;
             include) compadd -- --json ;;
+            dedupe) compadd -- --apply --json -q --quiet ;;
             repair) compadd -- --relative-paths --no-relative-paths ;;
         esac
     else

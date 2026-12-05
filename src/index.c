@@ -35,41 +35,30 @@ static int decode_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *
     return CLEFT_OK;
 }
 
-static size_t encode_varint(uint64_t value, uint8_t out[16]) {
-    uint8_t tmp[16];
-    size_t pos = sizeof(tmp) - 1;
-    tmp[pos] = (uint8_t)(value & 0x7fu);
+static uint8_t *encode_varint(uint64_t value, uint8_t buf[16], size_t *len_out) {
+    size_t pos = 15;
+    buf[pos] = (uint8_t)(value & 0x7fu);
     while ((value >>= 7) != 0) {
-        value--;
-        tmp[--pos] = (uint8_t)(0x80u | (value & 0x7fu));
+        buf[--pos] = (uint8_t)(0x80u | (--value & 0x7fu));
     }
-    size_t n = sizeof(tmp) - pos;
-    memcpy(out, tmp + pos, n);
-    return n;
+    *len_out = 16 - pos;
+    return buf + pos;
 }
 
 static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, cleft_index *idx) {
     if (len < 6 || data[0] != '\0') {
         return;
     }
-    size_t pos = 1;
-    const uint8_t *nl = memchr(data + pos, '\n', len - pos);
+    const uint8_t *nl = memchr(data + 1, '\n', len - 1);
     if (nl == NULL) {
         return;
     }
-    char hdr[64];
-    size_t hlen = (size_t)(nl - (data + pos));
-    if (hlen == 0 || hlen >= sizeof(hdr)) {
-        return;
-    }
-    memcpy(hdr, data + pos, hlen);
-    hdr[hlen] = '\0';
-    long count = strtol(hdr, NULL, 10);
-    if (count < 0) {
-        return;
+    const uint8_t *p = data + 1;
+    while (p < nl && (*p == ' ' || *p == '\t')) {
+        p++;
     }
     size_t oid_pos = (size_t)(nl - data) + 1;
-    if (oid_pos + rawsz > len) {
+    if (p == nl || *p == '-' || oid_pos + rawsz > len) {
         return;
     }
     memset(&idx->root_tree_oid, 0, sizeof(idx->root_tree_oid));
@@ -83,16 +72,12 @@ int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx) {
     idx->hash_alg = alg;
     cleft_arena_init(&idx->arena, 262144);
 
-    int rc = CLEFT_ERR_IO;
     cleft_buf prev_path;
     cleft_buf_init(&prev_path);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        rc = errno == ENOENT ? CLEFT_ERR_NOTFOUND : CLEFT_ERR_IO;
-        goto fail;
-    }
+    size_t rawsz = cleft_oid_rawsz(alg);
     struct stat st;
-    if (fstat(fd, &st) != 0) {
+    int rc = cleft_mmap_readonly(path, 12 + rawsz, &idx->mmap_base, &idx->mmap_len, &st);
+    if (rc != CLEFT_OK) {
         goto fail;
     }
 #if defined(__APPLE__)
@@ -100,20 +85,7 @@ int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx) {
 #else
     idx->index_mtime = st.st_mtim;
 #endif
-    size_t rawsz = cleft_oid_rawsz(alg);
-    if (st.st_size < (off_t)(12 + rawsz)) {
-        rc = CLEFT_ERR_FORMAT;
-        goto fail;
-    }
-    size_t file_len = (size_t)st.st_size;
-    void *m = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    fd = -1;
-    if (m == MAP_FAILED) {
-        goto fail;
-    }
-    idx->mmap_base = (uint8_t *)m;
-    idx->mmap_len = file_len;
+    size_t file_len = idx->mmap_len;
 
     const uint8_t *buf = idx->mmap_base;
     rc = CLEFT_ERR_FORMAT;
@@ -226,9 +198,6 @@ int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx) {
 
     return CLEFT_OK;
 fail:
-    if (fd >= 0) {
-        close(fd);
-    }
     cleft_buf_free(&prev_path);
     cleft_index_free(idx);
     return rc;
@@ -243,16 +212,15 @@ void cleft_index_free(cleft_index *idx) {
     memset(idx, 0, sizeof(*idx));
 }
 
+static uint32_t ce_size_from_stat(off_t sz) {
+    uint32_t v = (uint32_t)sz;
+    return (v == 0 && sz != 0) ? 0x80000000u : v;
+}
+
 static int ts_cmp_u32(uint32_t sec, uint32_t nsec, const struct timespec *ts) {
-    uint32_t tsec = (uint32_t)ts->tv_sec;
-    uint32_t tnsec = (uint32_t)ts->tv_nsec;
-    if (sec != tsec) {
-        return sec < tsec ? -1 : 1;
-    }
-    if (nsec != tnsec) {
-        return nsec < tnsec ? -1 : 1;
-    }
-    return 0;
+    uint64_t a = ((uint64_t)sec << 32) | nsec;
+    uint64_t b = ((uint64_t)(uint32_t)ts->tv_sec << 32) | (uint32_t)ts->tv_nsec;
+    return (a > b) - (a < b);
 }
 
 bool cleft_oid_is_empty_blob(const cleft_oid *oid) {
@@ -274,102 +242,62 @@ bool cleft_oid_is_empty_blob(const cleft_oid *oid) {
 }
 
 bool cleft_index_entry_is_certifiable(const cleft_index_entry *e, const struct timespec *index_mtime) {
-    if ((e->flags & CLEFT_CE_STAGEMASK) != 0) {
-        return false;
-    }
-    if ((e->flags & CLEFT_CE_VALID) != 0) {
-        return false;
-    }
-    if ((e->ext_flags & (CLEFT_CE_EXT_SKIP_WORKTREE | CLEFT_CE_EXT_INTENT_TO_ADD)) != 0) {
-        return false;
-    }
-    if (e->mode != 0100644u && e->mode != 0100755u && e->mode != 0120000u) {
-        return false;
-    }
-    if (e->ctime_sec == 0 && e->ctime_nsec == 0 &&
-        e->mtime_sec == 0 && e->mtime_nsec == 0 &&
-        e->file_size == 0) {
-        return false;
-    }
-    if (e->file_size == 0 && !cleft_oid_is_empty_blob(&e->oid)) {
-        return false;
-    }
-    if (ts_cmp_u32(e->mtime_sec, e->mtime_nsec, index_mtime) >= 0) {
-        return false;
-    }
-    if (ts_cmp_u32(e->ctime_sec, e->ctime_nsec, index_mtime) >= 0) {
-        return false;
-    }
-    return true;
+    return (e->flags & (CLEFT_CE_STAGEMASK | CLEFT_CE_VALID)) == 0 &&
+           (e->ext_flags & (CLEFT_CE_EXT_SKIP_WORKTREE | CLEFT_CE_EXT_INTENT_TO_ADD)) == 0 &&
+           (e->mode == 0100644u || e->mode == 0100755u || e->mode == 0120000u) &&
+           (e->ctime_sec | e->ctime_nsec | e->mtime_sec | e->mtime_nsec | e->file_size) != 0 &&
+           (e->file_size != 0 || cleft_oid_is_empty_blob(&e->oid)) &&
+           ts_cmp_u32(e->mtime_sec, e->mtime_nsec, index_mtime) < 0 &&
+           ts_cmp_u32(e->ctime_sec, e->ctime_nsec, index_mtime) < 0;
 }
 
-bool cleft_index_entry_matches_stat(const cleft_index_entry *e, const struct stat *st, bool trust_ctime, bool file_mode) {
-    if (e->mode == 0120000u) {
-        if (!S_ISLNK(st->st_mode)) {
-            return false;
-        }
-    } else if (e->mode == 0100644u || e->mode == 0100755u) {
-        if (!S_ISREG(st->st_mode)) {
-            return false;
-        }
-        if (file_mode) {
-            bool want_exec = (e->mode == 0100755u);
-            bool have_exec = (st->st_mode & 0100u) != 0;
-            if (want_exec != have_exec) {
-                return false;
-            }
-        }
-    } else {
-        return false;
-    }
-    if ((uint32_t)st->st_size != e->file_size || (e->file_size == 0 && st->st_size != 0)) {
-        return false;
-    }
-    if ((uint32_t)st->st_ino != e->ino || (uint32_t)st->st_dev != e->dev) {
-        return false;
-    }
-    if ((uint32_t)st->st_uid != e->uid || (uint32_t)st->st_gid != e->gid) {
+bool cleft_index_entry_matches_stat_ex(const cleft_index_entry *e, const struct stat *st, bool trust_ctime, bool file_mode, bool check_size) {
+    bool mode_ok = e->mode == 0120000u
+        ? S_ISLNK(st->st_mode)
+        : ((e->mode == 0100644u || e->mode == 0100755u) && S_ISREG(st->st_mode) &&
+           (!file_mode || ((e->mode == 0100755u) == ((st->st_mode & 0100u) != 0))));
+    if (!mode_ok || st->st_size < 0 ||
+        (check_size
+            ? ((uint64_t)st->st_size >= 0x100000000ULL || (uint32_t)st->st_size != e->file_size)
+            : (ce_size_from_stat(st->st_size) != e->file_size)) ||
+        (((uint32_t)st->st_ino ^ e->ino) | ((uint32_t)st->st_dev ^ e->dev) |
+         ((uint32_t)st->st_uid ^ e->uid) | ((uint32_t)st->st_gid ^ e->gid)) != 0) {
         return false;
     }
 #if defined(__APPLE__)
-    uint32_t m_sec = (uint32_t)st->st_mtimespec.tv_sec;
-    uint32_t m_nsec = (uint32_t)st->st_mtimespec.tv_nsec;
-    uint32_t c_sec = (uint32_t)st->st_ctimespec.tv_sec;
-    uint32_t c_nsec = (uint32_t)st->st_ctimespec.tv_nsec;
+    const struct timespec *mt = &st->st_mtimespec;
+    const struct timespec *ct = &st->st_ctimespec;
 #else
-    uint32_t m_sec = (uint32_t)st->st_mtim.tv_sec;
-    uint32_t m_nsec = (uint32_t)st->st_mtim.tv_nsec;
-    uint32_t c_sec = (uint32_t)st->st_ctim.tv_sec;
-    uint32_t c_nsec = (uint32_t)st->st_ctim.tv_nsec;
+    const struct timespec *mt = &st->st_mtim;
+    const struct timespec *ct = &st->st_ctim;
 #endif
-    if (m_sec != e->mtime_sec || m_nsec != e->mtime_nsec) {
+    if (ts_cmp_u32(e->mtime_sec, e->mtime_nsec, mt) != 0) {
         return false;
     }
-    if (trust_ctime) {
-        if (c_sec != e->ctime_sec || c_nsec != e->ctime_nsec) {
-            return false;
-        }
-    }
-    return true;
+    return !trust_ctime || ts_cmp_u32(e->ctime_sec, e->ctime_nsec, ct) == 0;
+}
+
+bool cleft_index_entry_matches_stat(const cleft_index_entry *e, const struct stat *st, bool trust_ctime, bool file_mode) {
+    return cleft_index_entry_matches_stat_ex(e, st, trust_ctime, file_mode, true);
 }
 
 void cleft_index_entry_set_stat(cleft_index_entry *e, const struct stat *st) {
 #if defined(__APPLE__)
-    e->ctime_sec = (uint32_t)st->st_ctimespec.tv_sec;
-    e->ctime_nsec = (uint32_t)st->st_ctimespec.tv_nsec;
-    e->mtime_sec = (uint32_t)st->st_mtimespec.tv_sec;
-    e->mtime_nsec = (uint32_t)st->st_mtimespec.tv_nsec;
+    const struct timespec *mt = &st->st_mtimespec;
+    const struct timespec *ct = &st->st_ctimespec;
 #else
-    e->ctime_sec = (uint32_t)st->st_ctim.tv_sec;
-    e->ctime_nsec = (uint32_t)st->st_ctim.tv_nsec;
-    e->mtime_sec = (uint32_t)st->st_mtim.tv_sec;
-    e->mtime_nsec = (uint32_t)st->st_mtim.tv_nsec;
+    const struct timespec *mt = &st->st_mtim;
+    const struct timespec *ct = &st->st_ctim;
 #endif
+    e->ctime_sec = (uint32_t)ct->tv_sec;
+    e->ctime_nsec = (uint32_t)ct->tv_nsec;
+    e->mtime_sec = (uint32_t)mt->tv_sec;
+    e->mtime_nsec = (uint32_t)mt->tv_nsec;
     e->dev = (uint32_t)st->st_dev;
     e->ino = (uint32_t)st->st_ino;
     e->uid = (uint32_t)st->st_uid;
     e->gid = (uint32_t)st->st_gid;
-    e->file_size = (uint32_t)st->st_size;
+    e->file_size = ce_size_from_stat(st->st_size);
 }
 
 typedef struct ct_node ct_node;
@@ -459,12 +387,7 @@ static int ct_build_range(
         } else {
             i++;
         }
-        char mode_str[16];
-        int mlen = snprintf(mode_str, sizeof(mode_str), "%o ", mode);
-        if (mlen < 0 ||
-            cleft_buf_append(&raw, mode_str, (size_t)mlen) != CLEFT_OK ||
-            cleft_buf_append(&raw, name, len) != CLEFT_OK ||
-            cleft_buf_append_ch(&raw, '\0') != CLEFT_OK ||
+        if (cleft_buf_appendf(&raw, "%o %.*s%c", mode, (int)len, name, '\0') != CLEFT_OK ||
             cleft_buf_append(&raw, oid->bytes, oid->len) != CLEFT_OK) {
             rc = CLEFT_ERR_NOMEM;
             break;
@@ -482,9 +405,7 @@ static int ct_build_range(
 }
 
 static int ct_serialize(const ct_node *node, cleft_buf *out) {
-    if ((node->name_len > 0 && cleft_buf_append(out, node->name, node->name_len) != CLEFT_OK) ||
-        cleft_buf_append_ch(out, '\0') != CLEFT_OK ||
-        cleft_buf_appendf(out, "%zu %zu\n", node->entry_count, node->child_count) != CLEFT_OK ||
+    if (cleft_buf_appendf(out, "%.*s%c%zu %zu\n", (int)node->name_len, node->name != NULL ? node->name : "", '\0', node->entry_count, node->child_count) != CLEFT_OK ||
         cleft_buf_append(out, node->tree_oid.bytes, node->tree_oid.len) != CLEFT_OK) {
         return CLEFT_ERR_NOMEM;
     }
@@ -568,12 +489,10 @@ int cleft_index_write(
         size_t flen = 40 + rawsz + 2;
         if (e->ext_flags != 0) {
             flags = (uint16_t)(flags | CLEFT_CE_EXTENDED);
-            cleft_put_be16(fixed + 40 + rawsz, flags);
             cleft_put_be16(fixed + 40 + rawsz + 2, e->ext_flags);
             flen += 2;
-        } else {
-            cleft_put_be16(fixed + 40 + rawsz, flags);
         }
+        cleft_put_be16(fixed + 40 + rawsz, flags);
         int aerr = cleft_buf_append(&out, fixed, flen);
         if (aerr == CLEFT_OK) {
             if (version < 4) {
@@ -590,8 +509,9 @@ int cleft_index_write(
                     common++;
                 }
                 uint8_t vbuf[16];
-                size_t vlen = encode_varint((uint64_t)(prev_len - common), vbuf);
-                if (cleft_buf_append(&out, vbuf, vlen) != CLEFT_OK ||
+                size_t vlen = 0;
+                uint8_t *vp = encode_varint((uint64_t)(prev_len - common), vbuf, &vlen);
+                if (cleft_buf_append(&out, vp, vlen) != CLEFT_OK ||
                     cleft_buf_append(&out, e->path + common, e->path_len - common) != CLEFT_OK ||
                     cleft_buf_append_ch(&out, '\0') != CLEFT_OK) {
                     aerr = CLEFT_ERR_NOMEM;
@@ -623,11 +543,7 @@ int cleft_index_write(
     (void)cleft_hash_buffer(alg, out.data, out.len, &cksum);
     int rc = cleft_buf_append(&out, cksum.bytes, cksum.len);
     if (rc == CLEFT_OK) {
-        char lock_path[CLEFT_PATH_MAX];
-        int n = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
-        rc = (n < 0 || (size_t)n >= sizeof(lock_path))
-            ? CLEFT_ERR_FORMAT
-            : cleft_write_file_locked(path, lock_path, out.data, out.len, 0666);
+        rc = cleft_write_file_dotlock(path, out.data, out.len, 0666);
     }
     cleft_buf_free(&out);
     return rc;
