@@ -23,9 +23,9 @@ else
             move) compadd -- -f --force ;;
             remove) compadd -- -f --force ;;
             prune) compadd -- -n --dry-run -v --verbose --expire ;;
-            doctor) compadd -- --json ;;
-            include) compadd -- --json ;;
-            dedupe) compadd -- --apply --json -q --quiet ;;
+            doctor) compadd -- --json -h --help ;;
+            include) compadd -- --json -h --help ;;
+            dedupe) compadd -- --apply --json -q --quiet -h --help ;;
             repair) compadd -- --relative-paths --no-relative-paths ;;
         esac
     else
