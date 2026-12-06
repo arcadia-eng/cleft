@@ -55,17 +55,17 @@ Restore worktree administrative links.
 .BI "prune " "[options]"
 Remove stale worktree administrative records.
 .TP
-.BI "include " "[\-\-json] path"
+.BI "include " "[\-\-json] [\-h|\-\-help] [\-\-] path"
 Apply the current worktree's include file to an existing destination.
 .TP
-.B dedupe \fR[\fB\-\-apply\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR]
+.B dedupe \fR[\fB\-\-apply\fR] [\fB\-\-json\fR] [\fB\-q\fR|\fB\-\-quiet\fR] [\fB\-h\fR|\fB\-\-help\fR]
 Scan all worktrees in the current repository for clean, tracked,
 byte-identical regular files on the same filesystem that do not yet
 share copy-on-write extents.
 Runs in dry-run mode by default and prints candidate files and
 reclaimable bytes without modifying files.
 .TP
-.B doctor \fR[\fB\-\-json\fR]
+.B doctor \fR[\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
 Probe the worktree filesystem, or the current directory outside a worktree.
 An unsupported filesystem is a probe result, not a command failure.
 .PP
@@ -202,7 +202,7 @@ Used to locate user Git configuration.
 Setting this to 1 enables a copy-based path for testing without reflinks.
 .SH EXIT STATUS
 Zero indicates success. Nonzero indicates an error. Usage errors may
-return 1 or 129; fatal repository errors return 128. Delegated commands
+return 1, 128, or 129; fatal repository errors return 128. Delegated commands
 return Git's status. Failure to execute Git may return 127.
 .SH SEE ALSO
 .BR git (1),

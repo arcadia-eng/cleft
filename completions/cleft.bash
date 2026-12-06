@@ -30,9 +30,9 @@ _cleft_complete() {
                            move) options='-f --force' ;;
                            remove) options='-f --force' ;;
                            prune) options='-n --dry-run -v --verbose --expire' ;;
-                           doctor) options='--json' ;;
-                           include) options='--json' ;;
-                           dedupe) options='--apply --json -q --quiet' ;;
+                           doctor) options='--json -h --help' ;;
+                           include) options='--json -h --help' ;;
+                           dedupe) options='--apply --json -q --quiet -h --help' ;;
                            repair) options='--relative-paths --no-relative-paths' ;;
                        esac ;;
                esac ;;

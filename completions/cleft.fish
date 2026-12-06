@@ -58,11 +58,14 @@ for name in cleft git-cleft
     complete -c $name -n '__cleft_subcommand prune' -l verbose
     complete -c $name -n '__cleft_subcommand prune' -l expire -x
     complete -c $name -n '__cleft_subcommand doctor' -l json
+    complete -c $name -n '__cleft_subcommand doctor' -s h -l help
     complete -c $name -n '__cleft_subcommand include' -l json
+    complete -c $name -n '__cleft_subcommand include' -s h -l help
     complete -c $name -n '__cleft_subcommand dedupe' -l apply
     complete -c $name -n '__cleft_subcommand dedupe' -l json
     complete -c $name -n '__cleft_subcommand dedupe' -s q
     complete -c $name -n '__cleft_subcommand dedupe' -l quiet
+    complete -c $name -n '__cleft_subcommand dedupe' -s h -l help
     complete -c $name -n '__cleft_subcommand repair' -l relative-paths
     complete -c $name -n '__cleft_subcommand repair' -l no-relative-paths
 end
