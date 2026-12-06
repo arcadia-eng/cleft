@@ -1,4 +1,4 @@
-task hygiene land : python3 -B tests/check_hygiene.py
+task hygiene land : python3 -B tests/check_hygiene.py && python3 -B tests/check_cli_docs.py && python3 -B bench/check_bench_tables.py
 task build-size land : make clean && make && make size
 task unit land : make clean && make tests/test_unit && ./tests/test_unit
 task parity land : make clean && make && bash tests/test_parity.sh ./cleft

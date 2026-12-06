@@ -241,37 +241,69 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
     if (ci >= 7) {
         cleft_dedupe_opts opts;
         memset(&opts, 0, sizeof(opts));
-        const char *extra_arg = NULL;
-        static const char *const k_df[4] = {"--apply", "--json", "-q", "--quiet"};
+        const char *pos_arg = NULL;
+        const char *bad_arg = NULL;
+        bool end_opts = false;
+        bool want_help = false;
+        static const char *const k_df[6] = {"--apply", "--json", "-q", "--quiet", "-h", "--help"};
         for (int i = 2; i < argc; i++) {
-            int di = cleft_str_index(argv[i], k_df, 4, false);
-            if (ci == 7 && di == 0) {
-                opts.apply = true;
-            } else if (di == 1) {
-                opts.json_output = true;
-            } else if (ci == 7 && di >= 2) {
-                opts.quiet = true;
-            } else if (extra_arg == NULL) {
-                extra_arg = argv[i];
+            const char *arg = argv[i];
+            if (!end_opts) {
+                if (ci == 9 && strcmp(arg, "--") == 0) {
+                    end_opts = true;
+                    continue;
+                }
+                int di = cleft_str_index(arg, k_df, 6, false);
+                if (di >= 4) {
+                    want_help = true;
+                    continue;
+                }
+                if (ci == 7 && di == 0) {
+                    opts.apply = true;
+                    continue;
+                }
+                if (di == 1) {
+                    opts.json_output = true;
+                    continue;
+                }
+                if (ci == 7 && di >= 2) {
+                    opts.quiet = true;
+                    continue;
+                }
+                if (ci == 9 && arg[0] == '-' && arg[1] != '\0') {
+                    if (bad_arg == NULL) {
+                        bad_arg = arg;
+                    }
+                    continue;
+                }
+            }
+            if (ci == 9 && pos_arg == NULL) {
+                pos_arg = arg;
+            } else if (bad_arg == NULL) {
+                bad_arg = arg;
             }
         }
+        if (want_help) {
+            print_usage();
+            return 0;
+        }
+        if (bad_arg != NULL) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "unknown option '%s' for 'cleft %s'", bad_arg, k_cmds[ci]);
+            cleft_dedupe_emit_error(opts.json_output, msg);
+            return 128;
+        }
         if (ci == 7) {
-            if (extra_arg != NULL) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "unknown option '%s' for 'cleft dedupe'", extra_arg);
-                cleft_dedupe_emit_error(opts.json_output, msg);
-                return 128;
-            }
             return cleft_cmd_dedupe(&opts);
         }
         if (ci == 8) {
             return cleft_cmd_doctor(opts.json_output);
         }
-        if (extra_arg == NULL) {
+        if (pos_arg == NULL) {
             fprintf(stderr, "usage: cleft include [--json] <path>\n");
             return 1;
         }
-        return cleft_cmd_include(extra_arg, opts.json_output);
+        return cleft_cmd_include(pos_arg, opts.json_output);
     }
     cleft_exec_git_worktree(argc, argv);
     return 127;

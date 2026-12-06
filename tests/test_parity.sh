@@ -3,6 +3,7 @@ set -euo pipefail
 
 CLEFT_BIN="${1:-./cleft}"
 CLEFT_BIN="$(cd "$(dirname "$CLEFT_BIN")" && pwd)/$(basename "$CLEFT_BIN")"
+SCRIPT_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 TMP_BASE="${TMPDIR:-/tmp}"
 TMP_BASE="${TMP_BASE%/}"
@@ -11,10 +12,23 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 
 PASSED=0
 FAILED=0
+SKIPPED=0
 
 pass() {
     PASSED=$((PASSED + 1))
     printf "  PASS: %s\n" "$1"
+}
+
+skip() {
+    SKIPPED=$((SKIPPED + 1))
+    printf "  SKIP: %s\n" "$1"
+}
+
+skip_git() {
+    if [ "${CLEFT_STRICT_GIT:-0}" = "1" ]; then
+        fail "$1 (CLEFT_STRICT_GIT=1)"
+    fi
+    skip "$1"
 }
 
 fail() {
@@ -271,13 +285,14 @@ assert_eq "$(git -C "$TMP_ROOT/wt_cfg_v2" update-index --show-index-version)" "2
 git -C "$REPO" config --unset index.version
 pass "14 --index-version=2 override and index.version config respect"
 
-if git worktree add -h 2>&1 | grep -q -- "--relative-paths"; then
+WT_ADD_HELP="$(git -C "$REPO" worktree add -h 2>&1 || true)"
+if printf '%s\n' "$WT_ADD_HELP" | grep -qE -- "--(\[no-\])?relative-paths"; then
     (cd "$REPO" && "$CLEFT_BIN" add -q -d --relative-paths "$TMP_ROOT/wt_rel" HEAD)
     assert_clean_worktree "$TMP_ROOT/wt_rel" "--relative-paths"
     grep -q "^gitdir: \.\." "$TMP_ROOT/wt_rel/.git" || fail "relative .git pointer expected"
     pass "15 --relative-paths parity"
 else
-    printf "  SKIP: 15 --relative-paths (git lacks --relative-paths)\n"
+    skip_git "15 --relative-paths (git lacks --relative-paths)"
 fi
 
 mkdir -p "$REPO/.custom-hooks"
@@ -489,7 +504,7 @@ if git lfs version >/dev/null 2>&1; then
     )
     pass "25 real local git-lfs process filter and skip-smudge"
 else
-    printf '  SKIP: real LFS process filter (git-lfs not installed)\n'
+    skip "25 real LFS process filter (git-lfs not installed)"
 fi
 
 PART="$TMP_ROOT/partial"
@@ -1180,7 +1195,7 @@ assert d["ok"] is True and d["commit"] == sys.argv[2] and d["branch"] == "rt_old
 PY
     pass "43 reftable repository implicit branch checkout and JSON metadata"
 else
-    printf "  SKIP: 43 reftable (git lacks --ref-format=reftable)\n"
+    skip_git "43 reftable (git lacks --ref-format=reftable)"
 fi
 
 # 44. worktree.guessRemote=true with delegated registration and implicit remote DWIM
@@ -2817,4 +2832,77 @@ GIT_CONFIG_GLOBAL="$TMP_ROOT/r9_deep.cfg" "$CLEFT_BIN" -C "$R9_DEEP" add -q -d "
 
 pass "61 cleft dedupe hardened edge cases (symlink parent, env, conflicts, sparse, split/unreadable, separate gitdir, multi-donor, 3-copy, xattr, ro-main, r3-r7 regressions)"
 
-printf "\nAll %d parity test groups passed!\n" "$PASSED"
+# 62. CLI help/option validation and contrib wrapper/hook smoke tests
+for sub in dedupe doctor include; do
+    OUT_H="$("$CLEFT_BIN" "$sub" -h)"
+    printf '%s' "$OUT_H" | grep -q "usage: cleft" || fail "62: $sub -h missing usage"
+    OUT_HELP="$("$CLEFT_BIN" "$sub" --help)"
+    printf '%s' "$OUT_HELP" | grep -q "usage: cleft" || fail "62: $sub --help missing usage"
+done
+
+set +e
+ERR_DOC="$("$CLEFT_BIN" doctor --bogus 2>&1)"
+RC_DOC=$?
+ERR_DOC_JSON="$("$CLEFT_BIN" doctor --json --bogus 2>&1)"
+RC_DOC_JSON=$?
+set -e
+assert_eq "$RC_DOC" "128" "62: doctor --bogus must exit 128"
+printf '%s' "$ERR_DOC" | grep -q "unknown option '--bogus'" || fail "62: doctor --bogus error message"
+assert_eq "$RC_DOC_JSON" "128" "62: doctor --json --bogus must exit 128"
+python3 - "$ERR_DOC_JSON" <<'PY' || fail "62: doctor --json --bogus must emit valid error JSON"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False and "--bogus" in d["error"], d
+PY
+
+INC_CLI="$TMP_ROOT/inc_cli"
+mkdir -p "$INC_CLI"
+git init -q -b main "$INC_CLI"
+printf "tracked\n" > "$INC_CLI/a.txt"
+printf "ignored.txt\n" > "$INC_CLI/.gitignore"
+printf "ignored.txt\n" > "$INC_CLI/.cleftinclude"
+printf "local-secret\n" > "$INC_CLI/ignored.txt"
+git -C "$INC_CLI" add a.txt .gitignore .cleftinclude && git -C "$INC_CLI" commit -q -m init
+"$CLEFT_BIN" -C "$INC_CLI" add -q --no-include -d "$TMP_ROOT/inc_cli_wt" HEAD
+"$CLEFT_BIN" -C "$INC_CLI" add -q --no-include -d "$TMP_ROOT/-dash-wt" HEAD
+
+set +e
+ERR_INC_FLAG="$("$CLEFT_BIN" -C "$INC_CLI" include --apply "$TMP_ROOT/inc_cli_wt" 2>&1)"
+RC_INC_FLAG=$?
+ERR_INC_EXTRA="$("$CLEFT_BIN" -C "$INC_CLI" include "$TMP_ROOT/inc_cli_wt" "$TMP_ROOT/-dash-wt" 2>&1)"
+RC_INC_EXTRA=$?
+ERR_INC_NONE="$("$CLEFT_BIN" -C "$INC_CLI" include 2>&1)"
+RC_INC_NONE=$?
+set -e
+assert_eq "$RC_INC_FLAG" "128" "62: include --apply must exit 128"
+printf '%s' "$ERR_INC_FLAG" | grep -q "unknown option '--apply'" || fail "62: include --apply must reject flag"
+assert_eq "$RC_INC_EXTRA" "128" "62: include with two paths must exit 128"
+assert_eq "$RC_INC_NONE" "1" "62: include without path must exit 1"
+
+(cd "$TMP_ROOT" && "$CLEFT_BIN" -C "$INC_CLI" include -- "$TMP_ROOT/-dash-wt" >/dev/null)
+[ -f "$TMP_ROOT/-dash-wt/ignored.txt" ] || fail "62: include -- <dash-path> must copy included file"
+
+if [ -x "$SCRIPT_REPO_DIR/contrib/git-wrapper/git" ]; then
+    WRAP_BIN="$TMP_ROOT/wrap_bin"
+    mkdir -p "$WRAP_BIN"
+    ln -sf "$CLEFT_BIN" "$WRAP_BIN/cleft"
+    cp "$SCRIPT_REPO_DIR/contrib/git-wrapper/git" "$WRAP_BIN/git"
+    chmod +x "$WRAP_BIN/git"
+    PATH="$WRAP_BIN:$PATH" git -C "$INC_CLI" rev-parse --is-inside-work-tree >/dev/null
+    (cd "$INC_CLI" && PATH="$WRAP_BIN:$PATH" git worktree add -q -d "$TMP_ROOT/wt_wrap" HEAD)
+    [ -f "$TMP_ROOT/wt_wrap/a.txt" ] || fail "62: contrib git-wrapper failed worktree add"
+fi
+
+if command -v jq >/dev/null 2>&1 && [ -x "$SCRIPT_REPO_DIR/contrib/worktree-hooks/worktree-create.sh" ]; then
+    HOOK_BIN="$TMP_ROOT/hook_bin"
+    mkdir -p "$HOOK_BIN"
+    ln -sf "$CLEFT_BIN" "$HOOK_BIN/cleft"
+    HOOK_OUT="$(printf '{"cwd":"%s","name":"hook-wt-1"}' "$INC_CLI" | PATH="$HOOK_BIN:$PATH" "$SCRIPT_REPO_DIR/contrib/worktree-hooks/worktree-create.sh" 2>/dev/null)"
+    [ -d "$HOOK_OUT" ] && [ -f "$HOOK_OUT/a.txt" ] || fail "62: worktree-create.sh failed"
+    printf '{"worktree_path":"%s"}' "$HOOK_OUT" | PATH="$HOOK_BIN:$PATH" "$SCRIPT_REPO_DIR/contrib/worktree-hooks/worktree-remove.sh"
+    [ ! -e "$HOOK_OUT" ] || fail "62: worktree-remove.sh failed"
+fi
+
+pass "62 CLI help/option validation and contrib wrapper/hook smoke tests"
+
+printf "\nAll %d parity test groups passed (%d skipped on this host).\n" "$PASSED" "$SKIPPED"
