@@ -6,6 +6,7 @@
 
 #include "index.h"
 #include "hash.h"
+#include "tree.h"
 #include "util.h"
 
 #include <errno.h>
@@ -231,13 +232,9 @@ bool cleft_oid_is_empty_blob(const cleft_oid *oid) {
         0x47, 0x3a, 0x0f, 0x4c, 0x3b, 0xe8, 0xa9, 0x36, 0x81, 0xa2, 0x67, 0xe3, 0xb1, 0xe9, 0xa7, 0xdc,
         0xda, 0x11, 0x85, 0x43, 0x6f, 0xe1, 0x41, 0xf7, 0x74, 0x91, 0x20, 0xa3, 0x03, 0x72, 0x18, 0x13
     };
-    if (oid->len == CLEFT_OID_SHA1_RAWSZ) {
-        return memcmp(oid->bytes, empty_sha1, sizeof(empty_sha1)) == 0;
-    }
-    if (oid->len == CLEFT_OID_SHA256_RAWSZ) {
-        return memcmp(oid->bytes, empty_sha256, sizeof(empty_sha256)) == 0;
-    }
-    return false;
+    const uint8_t *want = oid->len == CLEFT_OID_SHA1_RAWSZ ? empty_sha1
+        : (oid->len == CLEFT_OID_SHA256_RAWSZ ? empty_sha256 : NULL);
+    return want != NULL && memcmp(oid->bytes, want, oid->len) == 0;
 }
 
 bool cleft_index_entry_is_certifiable(const cleft_index_entry *e, const struct timespec *index_mtime) {
@@ -255,10 +252,10 @@ bool cleft_index_entry_matches_stat_ex(const cleft_index_entry *e, const struct 
         ? S_ISLNK(st->st_mode)
         : ((e->mode == 0100644u || e->mode == 0100755u) && S_ISREG(st->st_mode) &&
            (!file_mode || ((e->mode == 0100755u) == ((st->st_mode & 0100u) != 0))));
+    uint32_t want_sz = check_size ? (uint32_t)st->st_size : ce_size_from_stat(st->st_size);
     if (!mode_ok || st->st_size < 0 ||
-        (check_size
-            ? ((uint64_t)st->st_size >= 0x100000000ULL || (uint32_t)st->st_size != e->file_size)
-            : (ce_size_from_stat(st->st_size) != e->file_size)) ||
+        (check_size && (uint64_t)st->st_size >= 0x100000000ULL) ||
+        want_sz != e->file_size ||
         (((uint32_t)st->st_ino ^ e->ino) | ((uint32_t)st->st_dev ^ e->dev) |
          ((uint32_t)st->st_uid ^ e->uid) | ((uint32_t)st->st_gid ^ e->gid)) != 0) {
         return false;
@@ -313,9 +310,7 @@ struct ct_node {
 static int ct_child_name_cmp(const void *va, const void *vb) {
     const ct_node *a = *(const ct_node *const *)va;
     const ct_node *b = *(const ct_node *const *)vb;
-    size_t minl = a->name_len < b->name_len ? a->name_len : b->name_len;
-    int c = memcmp(a->name, b->name, minl);
-    return c != 0 ? c : (a->name_len > b->name_len) - (a->name_len < b->name_len);
+    return cleft_plan_sort_cmp_paths(a->name, a->name_len, b->name, b->name_len);
 }
 
 static ct_node *ct_add_child(ct_node *parent, const char *name, size_t name_len, cleft_arena *arena) {
@@ -458,7 +453,7 @@ int cleft_index_write(
     cleft_put_be32(hdr + 8, (uint32_t)count);
     (void)cleft_buf_append(&out, hdr, 12);
 
-    static const uint8_t zeros[8] = {0};
+    uint64_t zeros = 0;
     const char *prev_path = "";
     size_t prev_len = 0;
 
@@ -493,7 +488,7 @@ int cleft_index_write(
         size_t pad = version < 4 ? (8 - ((flen + e->path_len) & 7u)) : 1u;
         if (cleft_buf_append(&out, fixed, flen) != CLEFT_OK ||
             cleft_buf_append(&out, e->path + common, e->path_len - common) != CLEFT_OK ||
-            cleft_buf_append(&out, zeros, pad) != CLEFT_OK) {
+            cleft_buf_append(&out, &zeros, pad) != CLEFT_OK) {
             rc = CLEFT_ERR_NOMEM;
             goto done;
         }

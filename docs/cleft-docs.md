@@ -7,6 +7,8 @@ Reference for Cleft CLI commands, filesystem behavior, include manifests, and Gi
 ```text
 cleft [-C <path>] add [<options>] <path> [<commit-ish>]
 cleft [-C <path>] dedupe [--apply] [--json] [-q|--quiet]
+cleft [-C <path>] gc [--dry-run|-n] [--older-than <dur>] [--attic] [--json]
+cleft [-C <path>] attic <list|restore|drop> [<args>] [--json]
 cleft [-C <path>] include [--json] <worktree-path>
 cleft [-C <path>] doctor [--json]
 cleft [-C <path>] <list|lock|unlock|move|remove|repair|prune> [<args>]
@@ -39,6 +41,29 @@ Use `cleft add` with standard `git worktree add` options plus these Cleft option
 
 On macOS APFS, avoid running `cleft dedupe --apply` while editors hold open writes to those worktrees. See `man/cleft.1` for the complete JSON schema and skip rules.
 
+### gc
+
+`cleft gc` scans linked worktrees in the current repository and removes stale checkouts. It never modifies the main worktree.
+
+| Option | Effect |
+| --- | --- |
+| `--dry-run`, `-n` | Classify linked worktrees and report planned actions without removing checkouts or writing snapshots. |
+| `--older-than <dur>` | Minimum age since the latest modification across non-`.git` worktree entries. Supports `0`, `<N>s`, `<N>m`, `<N>h`, `<N>d`, and `<N>w`, and accepts `--older-than=<dur>`. Default is `24h` (`86400s`). |
+| `--attic` | Snapshot dirty or unmerged stale worktrees into `<common_dir>/cleft-attic/<id>/` and verify SHA-256 digests and bundles before removing them. Without `--attic`, dirty or unmerged worktrees are kept untouched. |
+| `--json` | Emit JSON with `scanned`, `removed`, `attic_removed`, `skipped_locked`, `skipped_active`, `kept_dirty`, `reclaimed_bytes`, `worktrees`, and `elapsed_ms`. |
+
+Locked worktrees, the current worktree containing `cwd`, missing directories, active Git lock files, live PID or session lock files, and worktrees newer than `--older-than` are always skipped, even with `--attic` and `--older-than 0`. Invalid durations or unknown flags exit `128`. See `man/cleft.1` for the full skip rules, `main_ref` resolution order, snapshot layout, and JSON schema.
+
+### attic
+
+`cleft attic` manages verified snapshots created by `cleft gc --attic` under `<common_dir>/cleft-attic/`.
+
+| Subcommand | Effect |
+| --- | --- |
+| `cleft attic list [--json]` | List snapshots sorted newest-first. |
+| `cleft attic restore [--json] [--] <id> [path]` | Verify snapshot integrity, recreate a CoW worktree at `path`, unbundle unmerged commits, apply staged and unstaged patches, and restore untracked files and symlinks. Restoring keeps the snapshot. |
+| `cleft attic drop [--json] <id>` | Permanently delete snapshot `<id>`. |
+
 ### include, doctor, and passthrough commands
 
 - `cleft include [--json] <worktree-path>` applies the source worktree's include manifest to an existing worktree. Pass `--` before paths starting with `-`.
@@ -58,9 +83,9 @@ Source and destination must be on the same writable reflink-capable volume: APFS
 
 ## Worktree teardown and troubleshooting
 
-Always remove worktrees with `cleft remove` or `git worktree remove` instead of deleting directories by hand, and branch detached commits before removal. For agent hooks and Git wrappers, see [contrib/worktree-hooks](../contrib/worktree-hooks/README.md) and [contrib/git-wrapper](../contrib/git-wrapper/README.md).
+Always remove worktrees with `cleft remove`, `cleft gc`, or `git worktree remove` instead of deleting directories by hand, and branch detached commits before manual removal. For agent hooks and Git wrappers, see [contrib/worktree-hooks](../contrib/worktree-hooks/README.md) and [contrib/git-wrapper](../contrib/git-wrapper/README.md).
 
 | Symptom | Check |
 | --- | --- |
 | `add` is slower than expected | Inspect `cleft doctor --json` and `backend` / `fallback_reason` from `cleft add --json`. |
-| `doctor` reports CoW but `add` delegates | Confirm source and destination share one volume and check for partial clones or unsupported config modes. |
+| `doctor` reports CoW but `add` delegates | Doctor probes the source volume, not the requested destination. Confirm both paths are on the same volume and check for partial clones or unsupported config modes. |

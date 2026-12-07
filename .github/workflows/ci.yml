@@ -69,6 +69,7 @@ jobs:
           make asan
           ./tests/test_unit
           bash tests/test_parity.sh ./cleft
+          bash tests/test_gc.sh ./cleft
 
   linux-reflink:
     runs-on: ubuntu-latest
@@ -163,3 +164,4 @@ jobs:
           make asan
           ./tests/test_unit
           bash tests/test_parity.sh ./cleft
+          bash tests/test_gc.sh ./cleft

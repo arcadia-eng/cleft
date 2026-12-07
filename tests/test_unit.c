@@ -7,6 +7,7 @@
 #include "../src/cleft.h"
 #include "../src/config.h"
 #include "../src/dedupe.h"
+#include "../src/gc.h"
 #include "../src/hash.h"
 #include "../src/index.h"
 #include "../src/inflate.h"
@@ -1107,6 +1108,134 @@ static void test_dedupe_dry_run_and_guards(void) {
     g_passed += 5;
 }
 
+static void test_gc_parse_duration(void) {
+    uint64_t secs = 999u;
+
+    assert(cleft_parse_duration("0", &secs) == CLEFT_OK);
+    assert(secs == 0u);
+    assert(cleft_parse_duration("0s", &secs) == CLEFT_OK);
+    assert(secs == 0u);
+    assert(cleft_parse_duration("0m", &secs) == CLEFT_OK);
+    assert(secs == 0u);
+    assert(cleft_parse_duration("0h", &secs) == CLEFT_OK);
+    assert(secs == 0u);
+    assert(cleft_parse_duration("0d", &secs) == CLEFT_OK);
+    assert(secs == 0u);
+    assert(cleft_parse_duration("0w", &secs) == CLEFT_OK);
+    assert(secs == 0u);
+
+    assert(cleft_parse_duration("1s", &secs) == CLEFT_OK);
+    assert(secs == 1u);
+    assert(cleft_parse_duration("45s", &secs) == CLEFT_OK);
+    assert(secs == 45u);
+    assert(cleft_parse_duration("1m", &secs) == CLEFT_OK);
+    assert(secs == 60u);
+    assert(cleft_parse_duration("30m", &secs) == CLEFT_OK);
+    assert(secs == 1800u);
+    assert(cleft_parse_duration("1h", &secs) == CLEFT_OK);
+    assert(secs == 3600u);
+    assert(cleft_parse_duration("24h", &secs) == CLEFT_OK);
+    assert(secs == 86400u);
+    assert(cleft_parse_duration("1d", &secs) == CLEFT_OK);
+    assert(secs == 86400u);
+    assert(cleft_parse_duration("7d", &secs) == CLEFT_OK);
+    assert(secs == 604800u);
+    assert(cleft_parse_duration("1w", &secs) == CLEFT_OK);
+    assert(secs == 604800u);
+    assert(cleft_parse_duration("2w", &secs) == CLEFT_OK);
+    assert(secs == 1209600u);
+    assert(cleft_parse_duration("365d", &secs) == CLEFT_OK);
+    assert(secs == 31536000u);
+    assert(cleft_parse_duration("18446744073709551615s", &secs) == CLEFT_OK);
+    assert(secs == UINT64_MAX);
+    assert(cleft_parse_duration("307445734561825860m", &secs) == CLEFT_OK);
+    assert(secs == 307445734561825860ULL * 60ULL);
+    assert(cleft_parse_duration("30500568904943w", &secs) == CLEFT_OK);
+    assert(secs == 30500568904943ULL * 604800ULL);
+    g_passed += 20;
+
+    static const char *const k_invalid_durations[] = {
+        NULL,
+        "",
+        " ",
+        " 10s",
+        "10s ",
+        "-0",
+        "-1s",
+        "-24h",
+        "10",
+        "86400",
+        "s",
+        "m",
+        "h",
+        "d",
+        "w",
+        "10x",
+        "10y",
+        "10ms",
+        "10sec",
+        "10min",
+        "10hr",
+        "10days",
+        "1h2m",
+        "10s1",
+        "1.5h",
+        "abc",
+        "18446744073709551616s",
+        "99999999999999999999999s",
+        "307445734561825861m",
+        "5124095576030432h",
+        "213503982334602d",
+        "30500568904944w"
+    };
+    for (size_t i = 0; i < sizeof(k_invalid_durations) / sizeof(k_invalid_durations[0]); i++) {
+        assert(cleft_parse_duration(k_invalid_durations[i], &secs) != CLEFT_OK);
+        g_passed++;
+    }
+}
+
+static void test_gc_attic_id_is_valid(void) {
+    static const char *const k_valid_ids[] = {
+        "20261206T231500Z-feat-auth",
+        "20261206T000000Z-wt_1",
+        "20261206T123456Z-v1.2",
+        "20261206T231500Z-my-branch.v2_rc1",
+        "snap1",
+        "a"
+    };
+    for (size_t i = 0; i < sizeof(k_valid_ids) / sizeof(k_valid_ids[0]); i++) {
+        assert(cleft_attic_id_is_valid(k_valid_ids[i]));
+        g_passed++;
+    }
+
+    static const char *const k_invalid_ids[] = {
+        NULL,
+        "",
+        ".",
+        "..",
+        ".hidden",
+        ".tmp-stage",
+        "../escape",
+        "..\\escape",
+        "foo/bar",
+        "foo\\bar",
+        "/abs",
+        "\\abs",
+        "a..b",
+        "foo..",
+        "has space",
+        "has\ttab",
+        "has\nnewline",
+        "has\rcr",
+        "ctrl\x01" "char",
+        "del\x7f" "char"
+    };
+    for (size_t i = 0; i < sizeof(k_invalid_ids) / sizeof(k_invalid_ids[0]); i++) {
+        assert(!cleft_attic_id_is_valid(k_invalid_ids[i]));
+        g_passed++;
+    }
+}
+
 int main(void) {
     test_hashes();
     test_sha1_dc_collision();
@@ -1124,6 +1253,8 @@ int main(void) {
     test_gitignore_match();
     test_symlink_containment();
     test_dedupe_dry_run_and_guards();
+    test_gc_parse_duration();
+    test_gc_attic_id_is_valid();
     printf("test_unit: %d checks passed\n", g_passed);
     return 0;
 }

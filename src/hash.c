@@ -71,65 +71,73 @@ typedef struct {
     uint32_t v[5];
 } sha1_state5;
 
-static void sha1_compress_scalar(
-    uint32_t state[5],
-    const uint8_t block[64],
-    uint32_t w_out[80],
+static const uint32_t k_sha1[4] = {
+    0x5a827999u, 0x6ed9eba1u, 0x8f1bbcdcu, 0xca62c1d6u
+};
+
+static __attribute__((noinline)) uint32_t sha1_fk(int i, uint32_t b, uint32_t c, uint32_t d) {
+    int r = i / 20;
+    uint32_t f = r == 0 ? (d ^ (b & (c ^ d)))
+        : (r == 2 ? ((b & c) | (d & (b | c))) : (b ^ c ^ d));
+    return f + k_sha1[r];
+}
+
+static __attribute__((noinline)) void sha1_fwd_rounds(
+    uint32_t st[5],
+    const uint32_t w[80],
+    const uint32_t dm[80],
+    int start_i,
     sha1_state5 mid_out[SHA1_DC_STEP_SLOTS]
 ) {
-    uint32_t w[80];
-    for (int i = 0; i < 16; i++) {
-        w[i] = cleft_get_be32(block + (size_t)i * 4);
-    }
-    for (int i = 16; i < 80; i++) {
-        w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
-    if (w_out != NULL) {
-        memcpy(w_out, w, sizeof(w));
-    }
-
-    uint32_t a = state[0];
-    uint32_t b = state[1];
-    uint32_t c = state[2];
-    uint32_t d = state[3];
-    uint32_t e = state[4];
-
-    for (int i = 0; i < 80; i++) {
+    uint32_t a = st[0];
+    uint32_t b = st[1];
+    uint32_t c = st[2];
+    uint32_t d = st[3];
+    uint32_t e = st[4];
+    for (int i = start_i; i < 80; i++) {
         if (mid_out != NULL && i >= SHA1_DC_MIN_STEP && i <= SHA1_DC_MAX_STEP) {
-            mid_out[i - SHA1_DC_MIN_STEP].v[0] = a;
-            mid_out[i - SHA1_DC_MIN_STEP].v[1] = b;
-            mid_out[i - SHA1_DC_MIN_STEP].v[2] = c;
-            mid_out[i - SHA1_DC_MIN_STEP].v[3] = d;
-            mid_out[i - SHA1_DC_MIN_STEP].v[4] = e;
+            uint32_t *mv = mid_out[i - SHA1_DC_MIN_STEP].v;
+            mv[0] = a;
+            mv[1] = b;
+            mv[2] = c;
+            mv[3] = d;
+            mv[4] = e;
         }
-        uint32_t f;
-        uint32_t k;
-        if (i < 20) {
-            f = (b & c) | ((~b) & d);
-            k = 0x5a827999u;
-        } else if (i < 40) {
-            f = b ^ c ^ d;
-            k = 0x6ed9eba1u;
-        } else if (i < 60) {
-            f = (b & c) | (b & d) | (c & d);
-            k = 0x8f1bbcdcu;
-        } else {
-            f = b ^ c ^ d;
-            k = 0xca62c1d6u;
-        }
-        uint32_t tmp = rotl32(a, 5) + f + e + k + w[i];
+        uint32_t wi = dm != NULL ? (w[i] ^ dm[i]) : w[i];
+        uint32_t tmp = rotl32(a, 5) + sha1_fk(i, b, c, d) + e + wi;
         e = d;
         d = c;
         c = rotl32(b, 30);
         b = a;
         a = tmp;
     }
+    st[0] = a;
+    st[1] = b;
+    st[2] = c;
+    st[3] = d;
+    st[4] = e;
+}
 
-    state[0] += a;
-    state[1] += b;
-    state[2] += c;
-    state[3] += d;
-    state[4] += e;
+static void sha1_compress_scalar(
+    uint32_t state[5],
+    const uint8_t block[64],
+    uint32_t w_out[80],
+    sha1_state5 mid_out[SHA1_DC_STEP_SLOTS]
+) {
+    uint32_t w_local[80];
+    uint32_t *w = w_out != NULL ? w_out : w_local;
+    for (int i = 0; i < 16; i++) {
+        w[i] = cleft_get_be32(block + (size_t)i * 4);
+    }
+    for (int i = 16; i < 80; i++) {
+        w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    uint32_t st[5];
+    memcpy(st, state, sizeof(st));
+    sha1_fwd_rounds(st, w, NULL, 0, mid_out);
+    for (int i = 0; i < 5; i++) {
+        state[i] += st[i];
+    }
 }
 
 static bool sha1_check_dv_pair(
@@ -139,11 +147,6 @@ static bool sha1_check_dv_pair(
     int step_t,
     const uint32_t dm[80]
 ) {
-    uint32_t w2[80];
-    for (int i = 0; i < 80; i++) {
-        w2[i] = w[i] ^ dm[i];
-    }
-
     uint32_t a2 = st_t[0];
     uint32_t b2 = st_t[1];
     uint32_t c2 = st_t[2];
@@ -154,22 +157,7 @@ static bool sha1_check_dv_pair(
         uint32_t nb = rotr32(c2, 30);
         uint32_t nc = d2;
         uint32_t nd = e2;
-        uint32_t f;
-        uint32_t k;
-        if (i < 20) {
-            f = (nb & nc) | ((~nb) & nd);
-            k = 0x5a827999u;
-        } else if (i < 40) {
-            f = nb ^ nc ^ nd;
-            k = 0x6ed9eba1u;
-        } else if (i < 60) {
-            f = (nb & nc) | (nb & nd) | (nc & nd);
-            k = 0x8f1bbcdcu;
-        } else {
-            f = nb ^ nc ^ nd;
-            k = 0xca62c1d6u;
-        }
-        uint32_t ne = a2 - rotl32(na, 5) - f - k - w2[i];
+        uint32_t ne = a2 - rotl32(na, 5) - sha1_fk(i, nb, nc, nd) - (w[i] ^ dm[i]);
         a2 = na;
         b2 = nb;
         c2 = nc;
@@ -177,50 +165,25 @@ static bool sha1_check_dv_pair(
         e2 = ne;
     }
     uint32_t ihv2[5] = {a2, b2, c2, d2, e2};
-
-    uint32_t fa = st_t[0];
-    uint32_t fb = st_t[1];
-    uint32_t fc = st_t[2];
-    uint32_t fd = st_t[3];
-    uint32_t fe = st_t[4];
-    for (int i = step_t; i < 80; i++) {
-        uint32_t f;
-        uint32_t k;
-        if (i < 20) {
-            f = (fb & fc) | ((~fb) & fd);
-            k = 0x5a827999u;
-        } else if (i < 40) {
-            f = fb ^ fc ^ fd;
-            k = 0x6ed9eba1u;
-        } else if (i < 60) {
-            f = (fb & fc) | (fb & fd) | (fc & fd);
-            k = 0x8f1bbcdcu;
-        } else {
-            f = fb ^ fc ^ fd;
-            k = 0xca62c1d6u;
+    uint32_t fwd[5];
+    memcpy(fwd, st_t, sizeof(fwd));
+    sha1_fwd_rounds(fwd, w, dm, step_t, NULL);
+    for (int i = 0; i < 5; i++) {
+        if (ihv2[i] + fwd[i] != orig_out[i]) {
+            return false;
         }
-        uint32_t tmp = rotl32(fa, 5) + f + fe + k + w2[i];
-        fe = fd;
-        fd = fc;
-        fc = rotl32(fb, 30);
-        fb = fa;
-        fa = tmp;
     }
-    return (ihv2[0] + fa == orig_out[0]) &&
-           (ihv2[1] + fb == orig_out[1]) &&
-           (ihv2[2] + fc == orig_out[2]) &&
-           (ihv2[3] + fd == orig_out[3]) &&
-           (ihv2[4] + fe == orig_out[4]);
+    return true;
 }
 
 static void sha1_dc_make_dm(int type, int k, unsigned b, uint32_t dm[80]) {
     uint32_t dw[85];
     memset(dw, 0, sizeof(dw));
     uint32_t bit = 1u << b;
-    dw[k + 15 + 5] = bit;
+    dw[k + 20] = bit;
     if (type == 2) {
-        dw[k + 1 + 5] = rotr32(bit, 1);
-        dw[k + 3 + 5] = rotr32(bit, 1);
+        dw[k + 6] = rotr32(bit, 1);
+        dw[k + 8] = rotr32(bit, 1);
     }
     for (int i = k + 16; i < 80; i++) {
         dw[i + 5] = rotl32(dw[i + 2] ^ dw[i - 3] ^ dw[i - 9] ^ dw[i - 11], 1);
@@ -230,37 +193,23 @@ static void sha1_dc_make_dm(int type, int k, unsigned b, uint32_t dm[80]) {
     }
     for (int i = 0; i < 80; i++) {
         dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^
-                rotl32(dw[i + 2], 30) ^ rotl32(dw[i + 1], 30) ^ rotl32(dw[i], 30);
+                rotl32(dw[i + 2] ^ dw[i + 1] ^ dw[i], 30);
     }
 }
 
 static bool sha1_dc_ubc_pass(int type, int k, unsigned b, const uint32_t w[80]) {
-    int t0 = k + 15;
-    if ((((w[t0] >> b) ^ (w[t0 + 1] >> (b + 5))) & 1u) == 0u) {
-        return false;
-    }
-    int t1 = k + 18;
-    if ((((w[t1] >> (b + 1)) ^ (w[t1 + 1] >> (b + 6))) & 1u) == 0u) {
-        return false;
-    }
-    if (type == 2 && k + 20 < 78) {
-        if ((((w[k + 19] >> b) ^ (w[k + 20] >> (b + 5))) & 1u) == 0u) {
-            return false;
+    static const uint8_t k_ubc[6] = {15, 50, 147, 85, 182, 55};
+    for (size_t i = 0; i < 6; i++) {
+        uint8_t e = k_ubc[i];
+        int t = k + (int)(e & 31u);
+        if ((e & 0x80u) != 0u && type != 2) {
+            continue;
         }
-    }
-    if (k + 22 < 78) {
-        if ((((w[k + 21] >> (b + 2)) ^ (w[k + 22] >> (b + 7))) & 1u) == 0u) {
-            return false;
-        }
-    }
-    if (type == 2 && k + 23 < 78) {
-        if ((((w[k + 22] >> (b + 1)) ^ (w[k + 23] >> (b + 6))) & 1u) == 0u) {
-            return false;
-        }
-    }
-    if (k + 24 < 78) {
-        if ((((w[k + 23] >> (b + 1)) ^ (w[k + 24] >> (b + 6))) & 1u) == 0u) {
-            return false;
+        if (t + 1 < 78) {
+            unsigned sh = b + ((unsigned)(e >> 5) & 3u);
+            if ((((w[t] >> sh) ^ (w[t + 1] >> (sh + 5))) & 1u) == 0u) {
+                return false;
+            }
         }
     }
     return true;
@@ -271,31 +220,22 @@ static bool sha1_dc_check_block(
     const uint32_t w[80],
     const sha1_state5 mid_states[SHA1_DC_STEP_SLOTS]
 ) {
-    static const struct {
-        uint8_t type;
-        uint8_t k;
-        uint8_t b;
-    } dvs[] = {
-        {1, 42, 0}, {1, 43, 0}, {1, 44, 0}, {1, 45, 0}, {1, 46, 0}, {1, 47, 0},
-        {1, 48, 0}, {1, 49, 0}, {1, 50, 0}, {1, 51, 0}, {1, 52, 0},
-        {1, 46, 2}, {1, 47, 2}, {1, 48, 2}, {1, 49, 2}, {1, 50, 2},
-        {2, 45, 0}, {2, 46, 0}, {2, 47, 0}, {2, 48, 0}, {2, 49, 0}, {2, 50, 0},
-        {2, 51, 0}, {2, 52, 0}, {2, 53, 0}, {2, 54, 0}, {2, 55, 0}, {2, 56, 0},
-        {2, 57, 0}, {2, 58, 0},
-        {2, 46, 2}, {2, 49, 2}, {2, 50, 2}, {2, 51, 2}
+    static const uint8_t k_ranges[5][3] = {
+        {0, 42, 52}, {1, 46, 50}, {2, 45, 58}, {3, 46, 46}, {3, 49, 51}
     };
-    for (size_t i = 0; i < sizeof(dvs) / sizeof(dvs[0]); i++) {
-        int type = dvs[i].type;
-        int k = dvs[i].k;
-        unsigned b = dvs[i].b;
-        if (!sha1_dc_ubc_pass(type, k, b, w)) {
-            continue;
-        }
-        uint32_t dm[80];
-        sha1_dc_make_dm(type, k, b, dm);
-        int step_t = type == 1 ? (k + 10) : (k + 12);
-        if (sha1_check_dv_pair(ihv_out, mid_states[step_t - SHA1_DC_MIN_STEP].v, w, step_t, dm)) {
-            return true;
+    for (size_t i = 0; i < 5; i++) {
+        int type = (int)(k_ranges[i][0] >> 1) + 1;
+        unsigned b = (unsigned)(k_ranges[i][0] & 1u) * 2u;
+        for (int k = k_ranges[i][1]; k <= k_ranges[i][2]; k++) {
+            if (!sha1_dc_ubc_pass(type, k, b, w)) {
+                continue;
+            }
+            uint32_t dm[80];
+            sha1_dc_make_dm(type, k, b, dm);
+            int step_t = type == 1 ? (k + 10) : (k + 12);
+            if (sha1_check_dv_pair(ihv_out, mid_states[step_t - SHA1_DC_MIN_STEP].v, w, step_t, dm)) {
+                return true;
+            }
         }
     }
     return false;
@@ -313,125 +253,23 @@ static CLEFT_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t 
     uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
     uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
 
-    uint32x4_t k0 = vdupq_n_u32(0x5a827999u);
-    uint32x4_t k1 = vdupq_n_u32(0x6ed9eba1u);
-    uint32x4_t k2 = vdupq_n_u32(0x8f1bbcdcu);
-    uint32x4_t k3 = vdupq_n_u32(0xca62c1d6u);
-
-    uint32x4_t t0;
-    uint32x4_t t1;
-    uint32_t e1;
-
-    t0 = vaddq_u32(m0, k0);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1cq_u32(abcd, e0, t0);
-    t1 = vaddq_u32(m1, k0);
-    m0 = vsha1su0q_u32(m0, m1, m2);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1cq_u32(abcd, e1, t1);
-    m0 = vsha1su1q_u32(m0, m3);
-
-    t0 = vaddq_u32(m2, k0);
-    m1 = vsha1su0q_u32(m1, m2, m3);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1cq_u32(abcd, e0, t0);
-    m1 = vsha1su1q_u32(m1, m0);
-
-    t1 = vaddq_u32(m3, k0);
-    m2 = vsha1su0q_u32(m2, m3, m0);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1cq_u32(abcd, e1, t1);
-    m2 = vsha1su1q_u32(m2, m1);
-
-    t0 = vaddq_u32(m0, k0);
-    m3 = vsha1su0q_u32(m3, m0, m1);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1cq_u32(abcd, e0, t0);
-    m3 = vsha1su1q_u32(m3, m2);
-
-    t1 = vaddq_u32(m1, k1);
-    m0 = vsha1su0q_u32(m0, m1, m2);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e1, t1);
-    m0 = vsha1su1q_u32(m0, m3);
-
-    t0 = vaddq_u32(m2, k1);
-    m1 = vsha1su0q_u32(m1, m2, m3);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e0, t0);
-    m1 = vsha1su1q_u32(m1, m0);
-
-    t1 = vaddq_u32(m3, k1);
-    m2 = vsha1su0q_u32(m2, m3, m0);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e1, t1);
-    m2 = vsha1su1q_u32(m2, m1);
-
-    t0 = vaddq_u32(m0, k1);
-    m3 = vsha1su0q_u32(m3, m0, m1);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e0, t0);
-    m3 = vsha1su1q_u32(m3, m2);
-
-    t1 = vaddq_u32(m1, k1);
-    m0 = vsha1su0q_u32(m0, m1, m2);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e1, t1);
-    m0 = vsha1su1q_u32(m0, m3);
-
-    t0 = vaddq_u32(m2, k2);
-    m1 = vsha1su0q_u32(m1, m2, m3);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1mq_u32(abcd, e0, t0);
-    m1 = vsha1su1q_u32(m1, m0);
-
-    t1 = vaddq_u32(m3, k2);
-    m2 = vsha1su0q_u32(m2, m3, m0);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1mq_u32(abcd, e1, t1);
-    m2 = vsha1su1q_u32(m2, m1);
-
-    t0 = vaddq_u32(m0, k2);
-    m3 = vsha1su0q_u32(m3, m0, m1);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1mq_u32(abcd, e0, t0);
-    m3 = vsha1su1q_u32(m3, m2);
-
-    t1 = vaddq_u32(m1, k2);
-    m0 = vsha1su0q_u32(m0, m1, m2);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1mq_u32(abcd, e1, t1);
-    m0 = vsha1su1q_u32(m0, m3);
-
-    t0 = vaddq_u32(m2, k2);
-    m1 = vsha1su0q_u32(m1, m2, m3);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1mq_u32(abcd, e0, t0);
-    m1 = vsha1su1q_u32(m1, m0);
-
-    t1 = vaddq_u32(m3, k3);
-    m2 = vsha1su0q_u32(m2, m3, m0);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e1, t1);
-    m2 = vsha1su1q_u32(m2, m1);
-
-    t0 = vaddq_u32(m0, k3);
-    m3 = vsha1su0q_u32(m3, m0, m1);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e0, t0);
-    m3 = vsha1su1q_u32(m3, m2);
-
-    t1 = vaddq_u32(m1, k3);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e1, t1);
-
-    t0 = vaddq_u32(m2, k3);
-    e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e0, t0);
-
-    t1 = vaddq_u32(m3, k3);
-    e0 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
-    abcd = vsha1pq_u32(abcd, e1, t1);
+    for (int r = 0; r < 20; r++) {
+        uint32x4_t t = vaddq_u32(m0, vdupq_n_u32(k_sha1[r / 5]));
+        uint32_t e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+        if (r < 5) {
+            abcd = vsha1cq_u32(abcd, e0, t);
+        } else if (r < 10 || r >= 15) {
+            abcd = vsha1pq_u32(abcd, e0, t);
+        } else {
+            abcd = vsha1mq_u32(abcd, e0, t);
+        }
+        e0 = e1;
+        uint32x4_t nm = vsha1su1q_u32(vsha1su0q_u32(m0, m1, m2), m3);
+        m0 = m1;
+        m1 = m2;
+        m2 = m3;
+        m3 = nm;
+    }
 
     abcd = vaddq_u32(abcd, abcd_saved);
     e0 += e0_saved;
@@ -658,45 +496,16 @@ static CLEFT_SHA_TARGET void sha256_compress_arm(uint32_t state[8], const uint8_
     uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
     uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
 
-    for (int i = 0; i < 64; i += 16) {
-        uint32x4_t tmp;
-        uint32x4_t t;
-
-        t = vaddq_u32(m0, vld1q_u32(sha256_k + i));
-        tmp = s0;
+    for (int i = 0; i < 64; i += 4) {
+        uint32x4_t t = vaddq_u32(m0, vld1q_u32(sha256_k + i));
+        uint32x4_t tmp = s0;
         s0 = vsha256hq_u32(s0, s1, t);
         s1 = vsha256h2q_u32(s1, tmp, t);
-        if (i < 48) {
-            m0 = vsha256su0q_u32(m0, m1);
-            m0 = vsha256su1q_u32(m0, m2, m3);
-        }
-
-        t = vaddq_u32(m1, vld1q_u32(sha256_k + i + 4));
-        tmp = s0;
-        s0 = vsha256hq_u32(s0, s1, t);
-        s1 = vsha256h2q_u32(s1, tmp, t);
-        if (i < 48) {
-            m1 = vsha256su0q_u32(m1, m2);
-            m1 = vsha256su1q_u32(m1, m3, m0);
-        }
-
-        t = vaddq_u32(m2, vld1q_u32(sha256_k + i + 8));
-        tmp = s0;
-        s0 = vsha256hq_u32(s0, s1, t);
-        s1 = vsha256h2q_u32(s1, tmp, t);
-        if (i < 48) {
-            m2 = vsha256su0q_u32(m2, m3);
-            m2 = vsha256su1q_u32(m2, m0, m1);
-        }
-
-        t = vaddq_u32(m3, vld1q_u32(sha256_k + i + 12));
-        tmp = s0;
-        s0 = vsha256hq_u32(s0, s1, t);
-        s1 = vsha256h2q_u32(s1, tmp, t);
-        if (i < 48) {
-            m3 = vsha256su0q_u32(m3, m0);
-            m3 = vsha256su1q_u32(m3, m1, m2);
-        }
+        uint32x4_t nm = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        m0 = m1;
+        m1 = m2;
+        m2 = m3;
+        m3 = nm;
     }
 
     s0 = vaddq_u32(s0, s0_save);
@@ -706,26 +515,22 @@ static CLEFT_SHA_TARGET void sha256_compress_arm(uint32_t state[8], const uint8_
 }
 #endif
 
+#if CLEFT_ARM_RUNTIME
 typedef void (*compress_fn)(uint32_t *, const uint8_t *);
 
 static compress_fn select_compressor(cleft_hash_alg alg) {
-#if CLEFT_ARM_RUNTIME
     unsigned long caps = getauxval(AT_HWCAP);
     if (alg == CLEFT_HASH_SHA256) {
         return (caps & HWCAP_SHA2) != 0 ? sha256_compress_arm : sha256_compress_scalar;
     }
     return (caps & HWCAP_SHA1) != 0 ? sha1_compress_arm : sha1_compress_plain;
-#elif CLEFT_HAS_ARM_CRYPTO
-    return alg == CLEFT_HASH_SHA256 ? sha256_compress_arm : sha1_compress_arm;
-#elif CLEFT_HAS_X86_SHA
-    return alg == CLEFT_HASH_SHA256 ? sha256_compress_scalar : sha1_compress_x86;
-#else
-    return alg == CLEFT_HASH_SHA256 ? sha256_compress_scalar : sha1_compress_plain;
-#endif
 }
+#endif
 
 static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
+#if CLEFT_ARM_RUNTIME
     compress_fn compress = select_compressor(ctx->alg);
+#endif
     while (count != 0) {
         if (ctx->detect_collision) {
             uint32_t w[80];
@@ -735,7 +540,27 @@ static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
                 ctx->collision_found = true;
             }
         } else {
+#if CLEFT_ARM_RUNTIME
             compress(ctx->state, p);
+#elif CLEFT_HAS_ARM_CRYPTO
+            if (ctx->alg == CLEFT_HASH_SHA256) {
+                sha256_compress_arm(ctx->state, p);
+            } else {
+                sha1_compress_arm(ctx->state, p);
+            }
+#elif CLEFT_HAS_X86_SHA
+            if (ctx->alg == CLEFT_HASH_SHA256) {
+                sha256_compress_scalar(ctx->state, p);
+            } else {
+                sha1_compress_x86(ctx->state, p);
+            }
+#else
+            if (ctx->alg == CLEFT_HASH_SHA256) {
+                sha256_compress_scalar(ctx->state, p);
+            } else {
+                sha1_compress_plain(ctx->state, p);
+            }
+#endif
         }
         p += 64;
         count--;
@@ -743,31 +568,29 @@ static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
 }
 
 void cleft_hash_init(cleft_hash_ctx *ctx, cleft_hash_alg alg, bool detect_collision) {
+    static const uint32_t k_iv[13] = {
+        0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u,
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
     memset(ctx, 0, sizeof(*ctx));
     ctx->alg = alg;
     ctx->detect_collision = detect_collision && alg == CLEFT_HASH_SHA1;
-    if (alg == CLEFT_HASH_SHA256) {
-        ctx->state[0] = 0x6a09e667u;
-        ctx->state[1] = 0xbb67ae85u;
-        ctx->state[2] = 0x3c6ef372u;
-        ctx->state[3] = 0xa54ff53au;
-        ctx->state[4] = 0x510e527fu;
-        ctx->state[5] = 0x9b05688cu;
-        ctx->state[6] = 0x1f83d9abu;
-        ctx->state[7] = 0x5be0cd19u;
-    } else {
-        ctx->state[0] = 0x67452301u;
-        ctx->state[1] = 0xefcdab89u;
-        ctx->state[2] = 0x98badcfeu;
-        ctx->state[3] = 0x10325476u;
-        ctx->state[4] = 0xc3d2e1f0u;
-    }
+    bool s256 = alg == CLEFT_HASH_SHA256;
+    memcpy(ctx->state, k_iv + (s256 ? 5 : 0), (s256 ? 8u : 5u) * sizeof(uint32_t));
 }
 
 void cleft_hash_update(cleft_hash_ctx *ctx, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     ctx->total_len += (uint64_t)len;
-    if (ctx->buf_len > 0) {
+    while (len > 0) {
+        if (ctx->buf_len == 0 && len >= 64) {
+            size_t blocks = len / 64;
+            hash_blocks(ctx, p, blocks);
+            p += blocks * 64;
+            len -= blocks * 64;
+            continue;
+        }
         size_t take = 64 - ctx->buf_len;
         if (take > len) {
             take = len;
@@ -781,28 +604,23 @@ void cleft_hash_update(cleft_hash_ctx *ctx, const void *data, size_t len) {
             ctx->buf_len = 0;
         }
     }
-    if (len >= 64) {
-        size_t blocks = len / 64;
-        hash_blocks(ctx, p, blocks);
-        p += blocks * 64;
-        len -= blocks * 64;
-    }
-    if (len > 0) {
-        memcpy(ctx->buf, p, len);
-        ctx->buf_len = len;
-    }
 }
 
 int cleft_hash_final(cleft_hash_ctx *ctx, cleft_oid *out) {
     uint64_t total_bits = ctx->total_len * 8u;
-    uint8_t pad[64];
-    memset(pad, 0, sizeof(pad));
-    pad[0] = 0x80u;
-    size_t pad_len = ctx->buf_len < 56 ? (56 - ctx->buf_len) : (120 - ctx->buf_len);
-    cleft_hash_update(ctx, pad, pad_len);
-    uint8_t len_be[8];
-    cleft_put_be64(len_be, total_bits);
-    cleft_hash_update(ctx, len_be, 8);
+    ctx->buf[ctx->buf_len++] = 0x80u;
+    if (ctx->buf_len > 56) {
+        if (ctx->buf_len < 64) {
+            memset(ctx->buf + ctx->buf_len, 0, 64 - ctx->buf_len);
+        }
+        hash_blocks(ctx, ctx->buf, 1);
+        ctx->buf_len = 0;
+    }
+    if (ctx->buf_len < 56) {
+        memset(ctx->buf + ctx->buf_len, 0, 56 - ctx->buf_len);
+    }
+    cleft_put_be64(ctx->buf + 56, total_bits);
+    hash_blocks(ctx, ctx->buf, 1);
 
     memset(out, 0, sizeof(*out));
     size_t words = ctx->alg == CLEFT_HASH_SHA256 ? 8 : 5;
@@ -813,37 +631,51 @@ int cleft_hash_final(cleft_hash_ctx *ctx, cleft_oid *out) {
     return ctx->collision_found ? CLEFT_ERR_FORMAT : CLEFT_OK;
 }
 
-int cleft_hash_buffer(cleft_hash_alg alg, const void *data, size_t len, cleft_oid *out) {
-    cleft_hash_ctx ctx;
-    cleft_hash_init(&ctx, alg, false);
-    cleft_hash_update(&ctx, data, len);
-    return cleft_hash_final(&ctx, out);
-}
-
-int cleft_hash_git_object(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
-    char hdr[64];
-    int hlen = snprintf(hdr, sizeof(hdr), "%s %zu", type, len);
-    if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) {
+static __attribute__((noinline)) int hash_init_git_hdr(cleft_hash_ctx *ctx, cleft_hash_alg alg, const char *type, uint64_t size, bool detect_collision) {
+    cleft_hash_init(ctx, alg, detect_collision);
+    int hlen = snprintf((char *)ctx->buf, sizeof(ctx->buf), "%s %llu", type, (unsigned long long)size);
+    if (hlen < 0 || (size_t)hlen >= sizeof(ctx->buf)) {
         return CLEFT_ERR_FORMAT;
     }
+    ctx->buf_len = (size_t)hlen + 1;
+    ctx->total_len = ctx->buf_len;
+    if (ctx->buf_len == 64) {
+        hash_blocks(ctx, ctx->buf, 1);
+        ctx->buf_len = 0;
+    }
+    return CLEFT_OK;
+}
+
+static __attribute__((noinline)) int hash_one_shot(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
     cleft_hash_ctx ctx;
-    cleft_hash_init(&ctx, alg, detect_collision);
-    cleft_hash_update(&ctx, hdr, (size_t)hlen + 1);
+    if (type != NULL) {
+        int rc = hash_init_git_hdr(&ctx, alg, type, (uint64_t)len, detect_collision);
+        if (rc != CLEFT_OK) {
+            return rc;
+        }
+    } else {
+        cleft_hash_init(&ctx, alg, false);
+    }
     if (len > 0) {
         cleft_hash_update(&ctx, data, len);
     }
     return cleft_hash_final(&ctx, out);
 }
 
+int cleft_hash_buffer(cleft_hash_alg alg, const void *data, size_t len, cleft_oid *out) {
+    return hash_one_shot(alg, NULL, data, len, false, out);
+}
+
+int cleft_hash_git_object(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
+    return hash_one_shot(alg, type, data, len, detect_collision, out);
+}
+
 int cleft_hash_file_as_blob(cleft_hash_alg alg, int fd, uint64_t size, bool detect_collision, cleft_oid *out) {
-    char hdr[64];
-    int hlen = snprintf(hdr, sizeof(hdr), "blob %llu", (unsigned long long)size);
-    if (hlen < 0 || (size_t)hlen >= sizeof(hdr)) {
-        return CLEFT_ERR_FORMAT;
-    }
     cleft_hash_ctx ctx;
-    cleft_hash_init(&ctx, alg, detect_collision);
-    cleft_hash_update(&ctx, hdr, (size_t)hlen + 1);
+    int rc = hash_init_git_hdr(&ctx, alg, "blob", size, detect_collision);
+    if (rc != CLEFT_OK) {
+        return rc;
+    }
     uint8_t buf[65536];
     uint64_t seen = 0;
     for (;;) {

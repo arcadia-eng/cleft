@@ -1,6 +1,7 @@
 #include "cleft.h"
 #include "util.h"
 #include "dedupe.h"
+#include "gc.h"
 #include "worktree.h"
 
 #include <errno.h>
@@ -11,31 +12,58 @@
 #include <unistd.h>
 
 #if defined(__clang__)
-#define CLEFT_MAIN_COLD __attribute__((cold, minsize))
+#define CLEFT_MAIN_COLD __attribute__((minsize))
+#define CLEFT_MAIN_AI __attribute__((always_inline, minsize)) inline
 #else
-#define CLEFT_MAIN_COLD __attribute__((cold))
+#define CLEFT_MAIN_COLD
+#define CLEFT_MAIN_AI inline __attribute__((cold))
 #endif
 
 static CLEFT_MAIN_COLD void print_usage(void) {
     puts(
         "usage: cleft [-C <dir>] <cmd> [args]\n"
-        "add|list|lock|unlock|move|remove|repair|prune|include|doctor|dedupe\n"
+        "add|list|lock|unlock|move|remove|repair|prune|include|doctor|dedupe|gc|attic\n"
         "add: --verify=stat|hash --[no-]include --require-cow --index-version=2|3|4 --json\n"
-        "dedupe: --apply --json -q"
+        "dedupe: --apply --json -q\n"
+        "gc: -n --dry-run --older-than <dur> --attic --json | attic: list|restore|drop"
     );
 }
 
-static CLEFT_MAIN_COLD __attribute__((noinline)) int delegate_cli_add(
+static CLEFT_MAIN_COLD int err_rc(bool json_out, const char *msg, int rc) {
+    cleft_dedupe_emit_error(json_out, msg);
+    return rc;
+}
+
+static CLEFT_MAIN_AI bool opt_val(
+    const char *a,
+    const char *name,
     int argc,
     char **argv,
-    int scan_start,
-    bool require_cow,
-    bool json_out,
-    const char *reason
+    int *ip,
+    const char **out
 ) {
+    while (*name != '\0') {
+        if (*a++ != *name++) {
+            return false;
+        }
+    }
+    if (*a == '=') {
+        *out = a + 1;
+        return true;
+    }
+    if (*a != '\0') {
+        return false;
+    }
+    *out = ++(*ip) < argc ? argv[*ip] : NULL;
+    return true;
+}
+
+static CLEFT_MAIN_AI int delegate_cli_add(const cleft_add_opts *o, int scan_start, const char *reason) {
     static const char *const k_scan[3] = {"--", "--require-cow", "--json"};
-    for (int i = scan_start; i < argc; i++) {
-        int si = cleft_str_index(argv[i], k_scan, 3, false);
+    bool require_cow = o->require_cow;
+    bool json_out = o->json_output;
+    for (int i = scan_start; i < o->orig_argc; i++) {
+        int si = cleft_str_index(o->orig_argv[i], k_scan, 3, false);
         if (si == 0) {
             break;
         }
@@ -48,7 +76,7 @@ static CLEFT_MAIN_COLD __attribute__((noinline)) int delegate_cli_add(
     if (require_cow) {
         return cleft_refuse_require_cow(json_out, reason);
     }
-    cleft_exec_git_worktree(argc, argv);
+    cleft_exec_git_worktree(o->orig_argc, o->orig_argv);
     return 127;
 }
 
@@ -60,10 +88,11 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
 
     bool end_of_opts = false;
     unsigned bmask = 0;
-    int pos_count = 0;
+    const char *bad_opt = NULL;
 
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
+        bad_opt = a;
         if (!end_of_opts && a[0] == '-' && a[1] != '\0') {
             if (a[1] == '-' && a[2] == '\0') {
                 end_of_opts = true;
@@ -81,18 +110,14 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     } else if (c == 'b' || c == 'B') {
                         bmask |= c == 'B' ? 2u : 1u;
                         opts.force_branch = c == 'B';
-                        if (a[j + 1] != '\0') {
-                            opts.new_branch = a + j + 1;
-                        } else if (++i < argc) {
-                            opts.new_branch = argv[i];
-                        } else {
-                            fprintf(stderr, "error: switch '%c' requires a value\n", c);
-                            return 129;
+                        opts.new_branch = a[j + 1] != '\0' ? a + j + 1 : (++i < argc ? argv[i] : NULL);
+                        if (opts.new_branch == NULL) {
+                            goto bad129;
                         }
                         break;
                     } else {
                     delegate_flag:
-                        return delegate_cli_add(argc, argv, i + 1, opts.require_cow, opts.json_output, "flag_delegated");
+                        return delegate_cli_add(&opts, i + 1, "flag_delegated");
                     }
                 }
                 continue;
@@ -133,16 +158,16 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 continue;
             }
             static const char *const k_val_opts[3] = {"--reason", "--verify", "--index-version"};
-            bool matched = false;
-            for (int k = 0; k < 3; k++) {
-                size_t nlen = strlen(k_val_opts[k]);
-                if (strncmp(a, k_val_opts[k], nlen) != 0 || (a[nlen] != '=' && a[nlen] != '\0')) {
+            for (int k = 0;; k++) {
+                if (k == 3) {
+                    goto delegate_flag;
+                }
+                const char *v = NULL;
+                if (!opt_val(a, k_val_opts[k], argc, argv, &i, &v)) {
                     continue;
                 }
-                const char *v = a[nlen] == '=' ? a + nlen + 1 : (++i < argc ? argv[i] : NULL);
                 if (v == NULL) {
-                    fprintf(stderr, "error: option '%s' requires a value\n", k_val_opts[k]);
-                    return 129;
+                    goto bad129;
                 }
                 if (k == 0) {
                     opts.lock_reason = v;
@@ -150,161 +175,184 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     static const char *const k_vm[2] = {"stat", "hash"};
                     int vm = cleft_str_index(v, k_vm, 2, false);
                     if (vm < 0) {
-                        fprintf(stderr, "error: unknown --verify mode '%s'\n", v);
-                        return 129;
+                            goto bad129;
                     }
                     opts.verify_mode = (cleft_verify_mode)vm;
                 } else {
-                    int iv = (int)strtol(v, NULL, 10);
-                    if (iv < 2 || iv > 4) {
-                        fprintf(stderr, "error: --index-version must be 2, 3, or 4\n");
-                        return 129;
+                    if ((unsigned)(v[0] - '2') > 2u || v[1] != '\0') {
+                            goto bad129;
                     }
-                    opts.index_version_override = iv;
+                    opts.index_version_override = v[0] - '0';
                 }
-                matched = true;
                 break;
-            }
-            if (!matched) {
-                goto delegate_flag;
             }
             continue;
         }
-        if (pos_count == 0) {
+        if (opts.dest_path == NULL) {
             opts.dest_path = a;
-        } else if (pos_count == 1) {
+        } else if (opts.commit_ish == NULL) {
             opts.commit_ish = a;
         } else {
             goto delegate_flag;
         }
-        pos_count++;
     }
 
-    const char *fatal_msg = NULL;
-    if (bmask == 3u || (opts.detach && opts.new_branch != NULL)) {
-        fatal_msg = "options '-b', '-B', and '--detach' cannot be used together";
-    } else if (opts.lock_reason != NULL && !opts.lock) {
-        fatal_msg = "the option '--reason' requires '--lock'";
+    const char *emsg = (bmask == 3u || (opts.detach && opts.new_branch != NULL))
+        ? "options '-b', '-B', and '--detach' cannot be used together"
+        : (opts.lock_reason != NULL && !opts.lock ? "the option '--reason' requires '--lock'" : NULL);
+    if (emsg != NULL) {
+        return err_rc(false, emsg, 128);
     }
-    if (fatal_msg != NULL) {
-        cleft_dedupe_emit_error(false, fatal_msg);
-        return 128;
-    }
-    if (pos_count == 0) {
-        return delegate_cli_add(argc, argv, argc, opts.require_cow, opts.json_output, "missing_path");
+    if (opts.dest_path == NULL) {
+        return delegate_cli_add(&opts, argc, "missing_path");
     }
     return cleft_cmd_add(&opts);
+bad129: {
+    static char eb[256];
+    snprintf(eb, sizeof(eb), "invalid value for '%s'", bad_opt);
+    return err_rc(false, eb, 129);
+}
 }
 
 CLEFT_MAIN_COLD int main(int argc, char **argv) {
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == 'C') {
-        const char *dir = argv[argi] + 2;
-        if (*dir == '\0') {
-            if (++argi >= argc) {
-                fprintf(stderr, "No directory given for -C.\n");
-                return 129;
-            }
-            dir = argv[argi];
+        const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : (++argi < argc ? argv[argi] : NULL);
+        if (dir == NULL) {
+            return err_rc(false, "No directory given for -C.", 129);
         }
         argi++;
         if (dir[0] != '\0' && chdir(dir) != 0) {
-            fprintf(stderr, "fatal: cannot change to '%s': %s\n", dir, strerror(errno));
-            return 128;
+            return err_rc(false, strerror(errno), 128);
         }
     }
     if (argi >= argc) {
         print_usage();
         return 1;
     }
-    if (argi > 1) {
-        argv[argi - 1] = argv[0];
-        argv += (argi - 1);
-        argc -= (argi - 1);
-    }
+    argv[argi - 1] = argv[0];
+    argv += argi - 1;
+    argc -= argi - 1;
 
-    static const char *const k_cmds[10] = {
-        "-h", "--help", "help", "-V", "--version", "version", "add", "dedupe", "doctor", "include"
+    static const char *const k_cmds[12] = {
+        "-h", "--help", "help", "-V", "--version", "version", "add", "dedupe", "doctor", "include", "gc", "attic"
     };
-    int ci = cleft_str_index(argv[1], k_cmds, 10, false);
-    if (ci >= 0 && ci < 6) {
+    int ci = cleft_str_index(argv[1], k_cmds, 12, false);
+    if (ci < 0) {
+        cleft_exec_git_worktree(argc, argv);
+        return 127;
+    }
+    if (ci < 6) {
         if (ci < 3) {
             print_usage();
         } else {
-            printf("cleft %s\n", CLEFT_VERSION);
+            puts("cleft " CLEFT_VERSION);
         }
         return 0;
     }
     if (ci == 6) {
         return parse_and_run_add(argc, argv);
     }
-    if (ci >= 7) {
-        cleft_dedupe_opts opts;
-        memset(&opts, 0, sizeof(opts));
-        const char *pos_arg = NULL;
-        const char *bad_arg = NULL;
-        bool end_opts = false;
-        bool want_help = false;
-        static const char *const k_df[6] = {"--apply", "--json", "-q", "--quiet", "-h", "--help"};
-        for (int i = 2; i < argc; i++) {
-            const char *arg = argv[i];
-            if (!end_opts) {
-                if (ci == 9 && strcmp(arg, "--") == 0) {
-                    end_opts = true;
-                    continue;
-                }
-                int di = cleft_str_index(arg, k_df, 6, false);
-                if (di >= 4) {
-                    want_help = true;
-                    continue;
-                }
-                if (ci == 7 && di == 0) {
-                    opts.apply = true;
-                    continue;
-                }
-                if (di == 1) {
-                    opts.json_output = true;
-                    continue;
-                }
-                if (ci == 7 && di >= 2) {
-                    opts.quiet = true;
-                    continue;
-                }
-                if (ci == 9 && arg[0] == '-' && arg[1] != '\0') {
-                    if (bad_arg == NULL) {
-                        bad_arg = arg;
-                    }
-                    continue;
-                }
-            }
-            if (ci == 9 && pos_arg == NULL) {
-                pos_arg = arg;
-            } else if (bad_arg == NULL) {
-                bad_arg = arg;
-            }
+
+    uint64_t older_than = 86400ULL;
+    const char *pos[2] = {NULL, NULL};
+    int npos = 0;
+    const char *bad = NULL;
+    bool end_opts = false;
+    uint16_t seen = 0;
+    int start = 2;
+    int sub = -1;
+    int max_pos = ci == 9 ? 1 : 0;
+
+    if (ci == 11) {
+        if (argc < 3) {
+            return err_rc(false, "missing attic subcommand", 128);
         }
-        if (want_help) {
-            print_usage();
-            return 0;
+        static const char *const k_sub[3] = {"list", "restore", "drop"};
+        sub = cleft_str_index(argv[2], k_sub, 3, false);
+        if (sub >= 0) {
+            start = 3;
+            max_pos = sub ? 3 - sub : 0;
+        } else {
+            bad = argv[2];
         }
-        if (bad_arg != NULL) {
-            char msg[256];
-            snprintf(msg, sizeof(msg), "unknown option '%s' for 'cleft %s'", bad_arg, k_cmds[ci]);
-            cleft_dedupe_emit_error(opts.json_output, msg);
-            return 128;
-        }
-        if (ci == 7) {
-            return cleft_cmd_dedupe(&opts);
-        }
-        if (ci == 8) {
-            return cleft_cmd_doctor(opts.json_output);
-        }
-        if (pos_arg == NULL) {
-            fprintf(stderr, "usage: cleft include [--json] <path>\n");
-            return 1;
-        }
-        return cleft_cmd_include(pos_arg, opts.json_output);
     }
-    cleft_exec_git_worktree(argc, argv);
-    return 127;
+
+    static const char *const k_df[9] = {
+        "--json", "-h", "--help", "--apply", "-q", "--quiet", "--dry-run", "-n", "--attic"
+    };
+
+    for (int i = start; i < argc; i++) {
+        const char *a = argv[i];
+        if (!end_opts) {
+            if (max_pos > 0 && strcmp(a, "--") == 0) {
+                end_opts = true;
+                continue;
+            }
+            int di = cleft_str_index(a, k_df, 9, false);
+            if (di >= 0 && (di < 3 || (di < 6 ? ci == 7 : ci == 10))) {
+                seen |= (uint16_t)(1u << (unsigned)di);
+                continue;
+            }
+            const char *v = NULL;
+            if (ci == 10 && opt_val(a, "--older-than", argc, argv, &i, &v)) {
+                if (v == NULL || cleft_parse_duration(v, &older_than) != CLEFT_OK) {
+                    if (v != NULL) {
+                        a = v;
+                    }
+                    goto bad_opt;
+                }
+                continue;
+            }
+            if (a[0] == '-' && a[1] != '\0') {
+                goto bad_opt;
+            }
+        }
+        if (npos < max_pos) {
+            pos[npos++] = a;
+            continue;
+        }
+    bad_opt:
+        if (bad == NULL) {
+            bad = a;
+        }
+    }
+
+    if ((seen & 6u) != 0u) {
+        print_usage();
+        return 0;
+    }
+    bool json_out = (seen & 1u) != 0u;
+    if (bad != NULL) {
+        static char eb[256];
+        snprintf(eb, sizeof(eb), "unknown option '%s' for 'cleft %s'", bad, k_cmds[ci]);
+        return err_rc(json_out, eb, 128);
+    }
+    if (ci == 7) {
+        cleft_dedupe_opts dopts = {(seen & 8u) != 0u, json_out, (seen & 0x30u) != 0u};
+        return cleft_cmd_dedupe(&dopts);
+    }
+    if (ci == 8) {
+        return cleft_cmd_doctor(json_out);
+    }
+    if (ci == 9) {
+        return pos[0] == NULL ? err_rc(json_out, "usage: cleft include [--json] <path>", 1) : cleft_cmd_include(pos[0], json_out);
+    }
+    if (ci == 10) {
+        cleft_gc_opts gopts;
+        gopts.dry_run = (seen & 0x0c0u) != 0u;
+        gopts.attic = (seen & 0x100u) != 0u;
+        gopts.json_output = json_out;
+        gopts.older_than_seconds = older_than;
+        return cleft_cmd_gc(&gopts);
+    }
+    if (sub > 0 && pos[0] == NULL) {
+        return err_rc(json_out, "missing snapshot id", 128);
+    }
+    cleft_attic_opts aopts;
+    aopts.action = (cleft_attic_action)sub;
+    aopts.json_output = json_out;
+    aopts.id = pos[0];
+    aopts.dest_path = pos[1];
+    return cleft_cmd_attic(&aopts);
 }

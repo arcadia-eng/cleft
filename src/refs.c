@@ -23,10 +23,13 @@
 
 static CLEFT_REF_COLD bool is_per_wt_ref(const char *refname) {
     if (strncmp(refname, "refs/", 5) == 0) {
-        const char *s = refname + 5;
-        return strncmp(s, "bisect/", 7) == 0 ||
-               strncmp(s, "worktree/", 9) == 0 ||
-               strncmp(s, "rewritten/", 10) == 0;
+        static const char *const k_wt[3] = {"bisect/", "worktree/", "rewritten/"};
+        for (int i = 0; i < 3; i++) {
+            if (strncmp(refname + 5, k_wt[i], strlen(k_wt[i])) == 0) {
+                return true;
+            }
+        }
+        return false;
     }
     if (refname[0] == '\0') {
         return false;
@@ -323,7 +326,10 @@ CLEFT_REF_COLD int cleft_refs_resolve_commitish(
     int prc = CLEFT_ERR_NOTFOUND;
     if (spec[0] == ':' ||
         (cleft_buf_appendf(&qbuf, "%s^{commit}", spec) == CLEFT_OK && (q = qbuf.data) != NULL)) {
-        const char *argv[] = {"rev-parse", "--verify", "--quiet", q, NULL};
+        static const char *const k_argv[5] = {"rev-parse", "--verify", "--quiet", NULL, NULL};
+        const char *argv[5];
+        memcpy(argv, k_argv, sizeof(k_argv));
+        argv[3] = q;
         cleft_buf out;
         cleft_buf_init(&out);
         if (cleft_run_git_trimmed(worktree_dir, argv, false, &out)) {
@@ -432,11 +438,14 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *
     if (buf == NULL) {
         return *ep == ENOMEM;
     }
-    const char *want = full_ref;
-    if (mode == 2 && buf[0] != '\0' && strncmp(buf, "refs/heads/", 11) != 0) {
-        want = strncmp(full_ref, "refs/heads/", 11) == 0 ? full_ref + 11 : NULL;
+    bool ok = false;
+    if (mode != 2 || buf[0] != '\0') {
+        const char *want = full_ref;
+        if (mode == 2 && strncmp(buf, "refs/heads/", 11) != 0) {
+            want = strncmp(full_ref, "refs/heads/", 11) == 0 ? full_ref + 11 : NULL;
+        }
+        ok = want != NULL && strcmp(buf, want) == 0;
     }
-    bool ok = want != NULL && (mode != 2 || buf[0] != '\0') && strcmp(buf, want) == 0;
     free(buf);
     return ok;
 }
@@ -448,9 +457,8 @@ static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *w
         "rebase-apply/head-name",
         "BISECT_START"
     };
-    static const uint8_t modes[4] = {1, 0, 0, 2};
     for (size_t i = 0; i < 4; i++) {
-        if (ref_file_matches(common_dir, wt_gitdir, files[i], full_ref, modes[i])) {
+        if (ref_file_matches(common_dir, wt_gitdir, files[i], full_ref, i == 0 ? 1 : (i == 3 ? 2 : 0))) {
             return true;
         }
     }

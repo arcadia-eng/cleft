@@ -65,6 +65,16 @@ share copy-on-write extents.
 Runs in dry-run mode by default and prints candidate files and
 reclaimable bytes without modifying files.
 .TP
+.B gc \fR[\fB\-\-dry\-run\fR|\fB\-n\fR] [\fB\-\-older\-than \fIdur\fR] [\fB\-\-attic\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
+Scan linked worktrees in the current repository, remove clean merged
+worktrees older than the threshold, and optionally archive dirty or
+unmerged worktrees to the attic before removal.
+Never touches the main worktree.
+.TP
+.B attic \fR<\fBlist\fR|\fBrestore\fR|\fBdrop\fR> [\fIargs\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
+List, restore, or drop worktree snapshots created by
+.BR "cleft gc \-\-attic" .
+.TP
 .B doctor \fR[\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
 Probe the worktree filesystem, or the current directory outside a worktree.
 An unsupported filesystem is a probe result, not a command failure.
@@ -75,21 +85,21 @@ to Git. See
 for their options and version requirements.
 .SH ADD OPTIONS
 .TP
-.B \-\-require-cow
+.B \-\-require\-cow
 Require the copy-on-write path instead of falling back to Git.
 .TP
 .B \-\-verify=stat|hash
 Check donor files by index stat data (default), or also verify their
 content hash before reuse.
 .TP
-.BR \-\-include ", " \-\-no-include
+.BR \-\-include ", " \-\-no\-include
 Enable or disable the include file, overriding the configuration.
 .TP
-.B \-\-index-version=2|3|4
+.B \-\-index\-version=2|3|4
 Select the format of the index written by cleft.
 .TP
 .B \-\-json
-Write a machine-readable result. Also accepted by include, dedupe and doctor.
+Write a machine-readable result. Also accepted by include, dedupe, gc, attic and doctor.
 .TP
 .BI \-b " branch" "\fR,\fP \-B " branch
 Create a branch, or create or reset it, respectively.
@@ -104,7 +114,7 @@ Override Git worktree safeguards. Some operations require force twice.
 Suppress progress feedback.
 Short flags can be combined, for example \fB\-qd\fR.
 .TP
-.BR \-\-checkout ", " \-\-no-checkout
+.BR \-\-checkout ", " \-\-no\-checkout
 Populate the worktree or leave it unpopulated.
 .TP
 .B \-\-lock \fR[\fB\-\-reason \fItext\fR]
@@ -113,13 +123,13 @@ Lock the new worktree with an optional explanation.
 .B \-\-orphan
 Create an unborn branch.
 .TP
-.BR \-\-track ", " \-\-no-track
+.BR \-\-track ", " \-\-no\-track
 Set or suppress upstream tracking when creating a branch.
 .TP
-.BR \-\-guess-remote ", " \-\-no-guess-remote
+.BR \-\-guess\-remote ", " \-\-no\-guess\-remote
 Enable or disable Git's remote branch guessing.
 .TP
-.BR \-\-relative-paths ", " \-\-no-relative-paths
+.BR \-\-relative\-paths ", " \-\-no\-relative\-paths
 Use relative or absolute worktree administrative links.
 .TP
 .B \-\-
@@ -165,8 +175,192 @@ Byte totals count deduplicated logical extent bytes; actual freed disk
 blocks can be smaller under transparent filesystem compression or when
 external reflinks or snapshots hold references.
 On macOS APFS, avoid running
-.B --apply
+.B \-\-apply
 concurrently with editors writing to those worktrees.
+.SH GC OPTIONS
+.TP
+.BR \-\-dry\-run ", " \-n
+Classify eligible linked worktrees and print planned actions without
+removing worktrees or writing attic snapshots.
+.TP
+.BI \-\-older\-than " dur"
+Require the latest modification time across the worktree root and its
+non-.git entries to be at least
+.I dur
+seconds old before removal or archiving.
+Accepts
+.BR 0 ,
+.IR N s,
+.IR N m,
+.IR N h,
+.IR N d,
+or
+.IR N w,
+in either
+.B \-\-older\-than
+.I dur
+or
+.BI \-\-older\-than= dur
+form. Defaults to
+.B 24h
+(86400 seconds). Invalid durations or unknown options exit 128.
+.TP
+.B \-\-attic
+Archive dirty or unmerged stale worktrees into
+.I <common_dir>/cleft-attic/<YYYYMMDDTHHMMSSZ>-<slug>/
+before removing them with
+.BR "git worktree remove \-\-force" .
+Snapshots are staged in a temporary directory, verified against
+.I manifest.sha256
+and
+.BR "git bundle verify" ,
+and renamed atomically before worktree removal.
+Each snapshot can contain
+.IR staged.patch ,
+.IR unstaged.patch ,
+.IR commits.bundle ,
+.IR untracked/ ,
+.IR untracked.list ,
+.IR manifest.sha256 ,
+and
+.IR meta.json .
+Without
+.BR \-\-attic ,
+dirty or unmerged worktrees are kept untouched.
+.TP
+.B \-\-json
+Write a JSON object with
+.BR ok ,
+.BR dry_run ,
+.BR attic ,
+.BR older_than_seconds ,
+.BR main_ref ,
+.BR scanned ,
+.BR removed ,
+.BR attic_removed ,
+.BR skipped_locked ,
+.BR skipped_active ,
+.BR kept_dirty ,
+.BR reclaimed_bytes ,
+.BR worktrees ,
+and
+.BR elapsed_ms .
+Each element of
+.B worktrees
+contains
+.BR path ,
+.BR admin_name ,
+.BR branch ,
+.BR head ,
+.BR status ,
+.BR action ,
+.BR reason ,
+.BR locked ,
+.BR dirty_files ,
+.BR untracked_files ,
+.BR unmerged_commits ,
+.BR disk_bytes ,
+.BR last_mtime ,
+and
+.BR attic_id .
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit 0.
+.PP
+Active and locked linked worktrees are never removed or archived, even
+with
+.B \-\-attic
+and
+.BR "\-\-older\-than 0" :
+Git-locked worktrees
+.RI ( git_locked ),
+the worktree containing the current working directory
+.RI ( current_worktree ),
+worktrees with Git lock files
+.RI ( index.lock ,
+.IR HEAD.lock ,
+or
+.IR .git.lock ;
+.IR git_lock_file ),
+worktrees with live PID or session lock files
+.RI ( cleft.pid ,
+.IR .cleft.lock ,
+.IR .act.lock ,
+.IR .act/lock ,
+.IR .act/pid ,
+or
+.IR .agent.lock ;
+.I live_pid
+for active processes,
+.I live_lock
+for sentinel or flock locks),
+missing directories
+.RI ( prunable ,
+.IR missing_dir ),
+and worktrees newer than the threshold
+.RI ( newer_than_threshold ).
+Dead PID files do not block cleanup.
+The target reference
+.B main_ref
+resolves from
+.I origin/HEAD
+when valid, then
+.IR refs/heads/main ,
+.IR refs/heads/master ,
+.IR refs/remotes/origin/main ,
+.IR refs/remotes/origin/master ,
+or the main worktree HEAD.
+In-progress Git states
+.RI ( MERGE_HEAD ,
+.IR REBASE_HEAD ,
+.IR CHERRY_PICK_HEAD ,
+.IR REVERT_HEAD ,
+.IR rebase-merge ,
+.IR rebase-apply ,
+or
+.IR BISECT_LOG )
+count as dirty.
+.SH ATTIC SUBCOMMANDS
+.TP
+.B list \fR[\fB\-\-json\fR]
+List snapshots in
+.I <common_dir>/cleft-attic/
+sorted newest-first. JSON output includes
+.BR ok ,
+.BR attic_dir ,
+and
+.BR snapshots .
+.TP
+.B restore \fR[\fB\-\-json\fR] [\fB\-\-\fR] \fIid\fR [\fIpath\fR]
+Validate
+.IR id ,
+verify
+.I manifest.sha256
+and any bundle, unbundle commits if present, recreate a CoW worktree at
+.I path
+(or the original path), apply staged and unstaged patches, and restore
+untracked files and symlinks. Restoring is non-destructive and keeps the
+snapshot. JSON output includes
+.BR ok ,
+.BR id ,
+.BR path ,
+.BR branch ,
+.BR head ,
+.BR detached ,
+.BR staged_applied ,
+.BR unstaged_applied ,
+.BR bundle_applied ,
+and
+.BR untracked_restored .
+.TP
+.B drop \fR[\fB\-\-json\fR] \fIid\fR
+Validate
+.I id
+and delete the snapshot directory. JSON output includes
+.BR ok ,
+.BR id ,
+and
+.BR dropped .
 .SH FILES AND CONFIGURATION
 .B .cleftinclude
 in the source worktree lists paths or patterns, one per line, for local
@@ -176,7 +370,7 @@ a hash are ignored. If this file cannot be read, cleft tries
 By default add applies the file if present. Only matching Git-ignored
 paths are eligible; matches must stay within the worktree.
 Use
-.B \-\-no-include
+.B \-\-no\-include
 for one addition, or
 .B git config cleft.autoInclude false
 to disable automatic includes.

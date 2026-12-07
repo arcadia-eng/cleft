@@ -7,14 +7,16 @@ done
 if (( i > CURRENT )); then
     _directories
 elif (( i == CURRENT )); then
-    compadd -- -C -h --help -V --version add list lock unlock move remove repair prune include dedupe doctor help version
+    compadd -- -C -h --help -V --version add list lock unlock move remove repair prune include dedupe gc attic doctor help version
 else
     case $words[CURRENT-1] in
         --verify) compadd stat hash; return ;;
         --index-version) compadd 2 3 4; return ;;
+        --older-than) compadd 0 1h 6h 12h 24h 7d; return ;;
     esac
     if compset -P '--verify='; then compadd stat hash
     elif compset -P '--index-version='; then compadd 2 3 4
+    elif compset -P '--older-than='; then compadd 0 1h 6h 12h 24h 7d
     elif [[ $PREFIX == -* ]]; then
         case $words[i] in
             add) compadd -- -b -B -f -ff --force -d --detach -q --quiet --checkout --no-checkout --lock --reason --orphan --track --no-track --guess-remote --no-guess-remote --relative-paths --no-relative-paths --include --no-include --json --verify --index-version --require-cow ;;
@@ -26,8 +28,12 @@ else
             doctor) compadd -- --json -h --help ;;
             include) compadd -- --json -h --help ;;
             dedupe) compadd -- --apply --json -q --quiet -h --help ;;
+            gc) compadd -- --dry-run -n --older-than --attic --json -h --help ;;
+            attic) compadd -- --json -h --help ;;
             repair) compadd -- --relative-paths --no-relative-paths ;;
         esac
+    elif [[ $words[i] == attic ]] && (( CURRENT == i + 1 )); then
+        compadd -- list restore drop
     else
         _files
     fi

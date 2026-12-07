@@ -17,7 +17,7 @@ ifeq ($(UNAME_S),Linux)
   LDLIBS := -lpthread
   STRIP_FLAGS := --strip-unneeded
   REL_GC_CFLAGS := -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
-  REL_GC_LDFLAGS := -Wl,--gc-sections
+  REL_GC_LDFLAGS := -Wl,--gc-sections -Wl,-z,max-page-size=4096
   COLD_OPT_FLAGS := -Os
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
@@ -44,13 +44,17 @@ CORE_SRCS := \
   src/cow_linux.c \
   src/cow_darwin.c \
   src/worktree.c \
-  src/dedupe.c
+  src/dedupe.c \
+  src/gc.c
 
 HDRS := $(wildcard src/*.h)
 SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 COLD_OBJS := $(OBJS)
+
+TARGET := cleft
+UNIT_BIN := tests/test_unit
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
@@ -62,9 +66,6 @@ ifeq ($(OPT_FLAGS),-O2)
 endif
 
 CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
-
-TARGET := cleft
-UNIT_BIN := tests/test_unit
 
 .PHONY: all clean test test-unit test-parity bench debug asan size install uninstall dist
 
@@ -96,7 +97,10 @@ test-unit: $(UNIT_BIN)
 test-parity: $(TARGET)
 	bash tests/test_parity.sh ./$(TARGET)
 
-test: test-unit test-parity
+test-gc: $(TARGET)
+	bash tests/test_gc.sh ./$(TARGET)
+
+test: test-unit test-parity test-gc
 
 bench: $(TARGET)
 	python3 bench/bench.py --cleft ./$(TARGET)
