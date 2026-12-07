@@ -88,7 +88,9 @@ typedef struct {
 typedef struct {
     size_t file_idx;
     uint64_t unshared_bytes;
+#if defined(__linux__)
     uint64_t gained;
+#endif
     bool mapped;
     bool ok;
 } cluster_member;
@@ -123,21 +125,28 @@ typedef struct {
 } span_ev;
 
 typedef struct {
-    bool large_odb_open;
-    dedupe_wt *wts;
-    size_t wt_count;
-    size_t wt_cap;
-    dedupe_file *files;
-    size_t file_count;
-    size_t file_cap;
-    cleft_buf ob;
-    cleft_cow_probe_result probe;
-    cleft_config base_cfg;
-    cleft_repo repo;
+    union {
+        struct {
+            bool large_odb_open;
+            dedupe_wt *wts;
+            size_t wt_count;
+            size_t wt_cap;
+            dedupe_file *files;
+            size_t file_count;
+            size_t file_cap;
+            cleft_buf ob;
+            cleft_cow_probe_result probe;
+            cleft_config base_cfg;
+            cleft_repo repo;
+        };
+        char hdr_pad[7 * CLEFT_PATH_MAX];
+    };
     char index_override[CLEFT_PATH_MAX];
     char scratch[2][CLEFT_PATH_MAX];
     cleft_odb large_odb;
 } dedupe_run_state;
+
+_Static_assert(offsetof(dedupe_run_state, index_override) == 7 * CLEFT_PATH_MAX, "dedupe_run_state path slots not 4K aligned");
 
 static CLEFT_DEDUPE_NOINLINE void close_fd_pair(int fd, int dirfd, int root_fd) {
     if (fd >= 0) {
@@ -179,22 +188,24 @@ static CLEFT_DEDUPE_NOINLINE void set_wt_probe(dedupe_wt *w, bool cow_ok, bool r
 }
 
 static CLEFT_DEDUPE_NOINLINE bool resolve_path_from(const char *base_dir, const char *p, bool require_real, char out[CLEFT_PATH_MAX]) {
-    if (p == NULL || p[0] == '\0') {
+    if (p == NULL || p[0] == '\0' ||
+        !cleft_path_join_rel((base_dir != NULL && base_dir[0] != '\0') ? base_dir : ".", p, out, CLEFT_PATH_MAX)) {
+        out[0] = '\0';
         return false;
     }
-    char *joined = malloc(CLEFT_PATH_MAX);
-    if (joined == NULL) {
-        return false;
+    if (cleft_path_realpath(out, out, CLEFT_PATH_MAX) == CLEFT_OK) {
+        return true;
     }
-    bool ok = cleft_path_join_rel((base_dir != NULL && base_dir[0] != '\0') ? base_dir : ".", p, joined, CLEFT_PATH_MAX);
-    if (ok && cleft_path_realpath(joined, out, CLEFT_PATH_MAX) != CLEFT_OK) {
-        const char *slash = require_real ? NULL : strrchr(joined, '/');
-        ok = slash != NULL &&
-             cleft_path_dirname(joined, out, CLEFT_PATH_MAX) == CLEFT_OK &&
-             cleft_path_realpath(out, out, CLEFT_PATH_MAX) == CLEFT_OK &&
-             cleft_path_join(out, CLEFT_PATH_MAX, out, slash + 1) == CLEFT_OK;
+    const char *slash = require_real ? NULL : strrchr(out, '/');
+    char *leaf = slash != NULL ? strdup(slash + 1) : NULL;
+    bool ok = leaf != NULL &&
+              cleft_path_dirname(out, out, CLEFT_PATH_MAX) == CLEFT_OK &&
+              cleft_path_realpath(out, out, CLEFT_PATH_MAX) == CLEFT_OK &&
+              cleft_path_join(out, CLEFT_PATH_MAX, out, leaf) == CLEFT_OK;
+    free(leaf);
+    if (!ok) {
+        out[0] = '\0';
     }
-    free(joined);
     return ok;
 }
 
@@ -392,6 +403,11 @@ static CLEFT_DEDUPE_COLD int cmp_span_phys(const void *a, const void *b) {
 
 static CLEFT_DEDUPE_COLD int query_extent_range(int fd, uint64_t off, uint64_t rem, extent_info *out) {
     memset(out, 0, sizeof(*out));
+    if (fd < 0) {
+        out->is_hole = true;
+        out->len = rem;
+        return 1;
+    }
 #if defined(__linux__)
     union {
         struct fiemap fm;
@@ -497,15 +513,7 @@ static CLEFT_DEDUPE_NOINLINE int inspect_extent_diff(
         uint64_t rem = size - off;
         extent_info ea;
         extent_info eb;
-        int ra;
-        if (fd_a < 0) {
-            memset(&ea, 0, sizeof(ea));
-            ea.len = rem;
-            ea.is_hole = true;
-            ra = 1;
-        } else {
-            ra = query_extent_range(fd_a, off, rem, &ea);
-        }
+        int ra = query_extent_range(fd_a, off, rem, &ea);
 #if defined(__linux__)
         int rb = ra < 0 ? 0 : query_extent_range(fd_b, off, rem, &eb);
         if (fd_a < 0 && (rb <= 0 || eb.len == 0)) {
@@ -595,7 +603,11 @@ static CLEFT_DEDUPE_NOINLINE bool compute_cluster_bytes(
             continue;
         }
         if (!members[k].mapped) {
+#if defined(__linux__)
             unmapped_total += apply_mode ? members[k].gained : members[k].unshared_bytes;
+#else
+            unmapped_total += members[k].unshared_bytes;
+#endif
         } else {
             mapped_alloc_cap += files[members[k].file_idx].alloc_bytes;
         }
@@ -703,10 +715,10 @@ static CLEFT_DEDUPE_NOINLINE bool compute_cluster_bytes(
             bool held = s->owner == UINT32_MAX || (apply_mode && !members[s->owner].ok);
 #if defined(__linux__)
             bool ext_sh = (s->flags & EXT_FLAG_SHARED) != 0 && (peer_ov == NULL || peer_ov[i] == 0);
-#else
-            bool ext_sh = false;
-#endif
             int tag = held ? 2 : (ext_sh ? 3 : 1);
+#else
+            int tag = held ? 2 : 1;
+#endif
             evs[ec++] = (span_ev){s->phys, tag};
             evs[ec++] = (span_ev){s->phys + s->len, -tag};
         }
@@ -811,21 +823,27 @@ static CLEFT_DEDUPE_COLD bool pread_exact(int fd, uint8_t *buf, size_t want, uin
 }
 
 static CLEFT_DEDUPE_NOINLINE int compare_fds_equal(int fd_a, int fd_b, uint64_t expected_size, uint8_t *cmp_buf) {
-    uint8_t *buf_b = cmp_buf + DEDUPE_CMP_BUFSZ;
+    int fds[2] = {fd_a, fd_b};
     for (uint64_t off = 0; off < expected_size;) {
         uint64_t rem = expected_size - off;
         size_t want = rem > DEDUPE_CMP_BUFSZ ? DEDUPE_CMP_BUFSZ : (size_t)rem;
-        if (!pread_exact(fd_a, cmp_buf, want, off) || !pread_exact(fd_b, buf_b, want, off)) {
-            return -1;
+        for (int k = 0; k < 2; k++) {
+            if (!pread_exact(fds[k], cmp_buf + (size_t)k * DEDUPE_CMP_BUFSZ, want, off)) {
+                return -1;
+            }
         }
-        if (memcmp(cmp_buf, buf_b, want) != 0) {
+        if (memcmp(cmp_buf, cmp_buf + DEDUPE_CMP_BUFSZ, want) != 0) {
             return 0;
         }
         off += want;
     }
     struct stat st;
-    return (fstat(fd_a, &st) == 0 && (uint64_t)st.st_size == expected_size &&
-            fstat(fd_b, &st) == 0 && (uint64_t)st.st_size == expected_size) ? 1 : -1;
+    for (int k = 0; k < 2; k++) {
+        if (fstat(fds[k], &st) != 0 || (uint64_t)st.st_size != expected_size) {
+            return -1;
+        }
+    }
+    return 1;
 }
 
 static CLEFT_DEDUPE_NOINLINE bool stat_matches_candidate(const struct stat *st, const dedupe_file *f) {
@@ -970,10 +988,10 @@ static CLEFT_DEDUPE_COLD int apply_dedupe_darwin(
     int target_fd,
     const dedupe_file *target,
     const struct stat *target_st,
-    uint8_t *cmp_buf
+    uint8_t *cmp_buf,
+    char *tmp_name
 ) {
-    char tmp_name[64];
-    snprintf(tmp_name, sizeof(tmp_name), ".cleft-dedupe-%lx-%u", (unsigned long)getpid(), (unsigned int)arc4random());
+    snprintf(tmp_name, 64, ".cleft-dedupe-%lx-%u", (unsigned long)getpid(), (unsigned int)arc4random());
     if (clonefileat(donor_dirfd, donor_name, dst_dirfd, tmp_name, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) != 0) {
         return -1;
     }
@@ -1022,6 +1040,7 @@ static CLEFT_DEDUPE_COLD int process_group(
     const cleft_dedupe_opts *opts,
     bool any_cow,
     uint8_t *cmp_buf,
+    char *tmp_name,
     cleft_dedupe_report *rep,
     bool *saw_unsupported_io
 ) {
@@ -1155,7 +1174,11 @@ static CLEFT_DEDUPE_COLD int process_group(
                 goto skip_other;
             }
 #endif
+#if defined(__linux__)
             members[mcount++] = (cluster_member){ti, unshared, 0, mapped, false};
+#else
+            members[mcount++] = (cluster_member){ti, unshared, mapped, false};
+#endif
         mark_matched:
             state[di] |= 4u;
             state[ti] |= 5u;
@@ -1193,11 +1216,12 @@ static CLEFT_DEDUPE_COLD int process_group(
                         record_skip(rep, tfd == -2);
                         continue;
                     }
-                    uint64_t gained = 0;
 #if defined(__linux__)
+                    uint64_t gained = 0;
+                    (void)tmp_name;
                     int arc = apply_dedupe_linux(donor_fd, tfd, tf->size, tf->alloc_bytes, cm->unshared_bytes, &sv, &gained);
 #elif defined(__APPLE__)
-                    int arc = apply_dedupe_darwin(donor_dirfd, donor_leaf, dst_dirfd, dst_leaf, tfd, tf, &tst, cmp_buf);
+                    int arc = apply_dedupe_darwin(donor_dirfd, donor_leaf, dst_dirfd, dst_leaf, tfd, tf, &tst, cmp_buf, tmp_name);
 #endif
                     close_fd_pair(tfd, dst_dirfd, twt->root_fd);
 #if defined(__linux__)
@@ -1208,14 +1232,13 @@ static CLEFT_DEDUPE_COLD int process_group(
                     if (arc == -2 && saw_unsupported_io != NULL) {
                         *saw_unsupported_io = true;
                     }
+                    cm->gained = gained;
 #else
                     (void)saw_unsupported_io;
                     if (arc == 0) {
                         twt->index_dirty = true;
-                        gained = cm->unshared_bytes;
                     }
 #endif
-                    cm->gained = gained;
                     if (arc == 0) {
                         cm->ok = true;
                         any_applied = true;
@@ -1323,9 +1346,12 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
     struct stat st;
 
     bool has_index_override = false;
+    static const char *const k_ge[3] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"};
     const char *env_idx = cleft_getenv_nonempty("GIT_INDEX_FILE");
-    bool has_ge = env_idx != NULL || getenv("GIT_DIR") != NULL ||
-                  getenv("GIT_COMMON_DIR") != NULL || getenv("GIT_WORK_TREE") != NULL;
+    bool has_ge = env_idx != NULL;
+    for (int gi = 0; !has_ge && gi < 3; gi++) {
+        has_ge = getenv(k_ge[gi]) != NULL;
+    }
     bool repo_ok = false;
     if (!has_ge) {
         repo_ok = cleft_repo_discover(start_dir, repo) == CLEFT_OK;
@@ -1354,7 +1380,6 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
         goto finish;
     }
 
-    cleft_config_init(&rs->base_cfg);
     (void)cleft_config_load(repo->git_dir, repo->common_dir, repo->is_bare ? repo->git_dir : repo->top_level, &rs->base_cfg);
 
     size_t sort_start = 0;
@@ -1464,7 +1489,7 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
     const char *fs_name;
     if (wt_count > 0) {
         fs_name = wts[rep_wt_idx != SIZE_MAX ? rep_wt_idx : 0].fs_type;
-        report_out->cow_supported = (rep_wt_idx != SIZE_MAX);
+        report_out->cow_supported = rep_wt_idx != SIZE_MAX;
     } else {
         (void)cleft_cow_probe(repo->common_dir, repo->common_dir, &rs->probe);
         fs_name = rs->probe.fs_type;
@@ -1473,9 +1498,7 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
         if (!cow_ok && strncmp(rs->probe.detail, "FICLONE unsupported", 19) != 0) {
             int bfd = open(repo->common_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             (void)probe_linux_cow_noalloc(bfd, fs_name, &cow_ok);
-            if (bfd >= 0) {
-                close(bfd);
-            }
+            close_fd_pair(bfd, -1, -1);
         }
 #endif
         report_out->cow_supported = cow_ok;
@@ -1494,7 +1517,6 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
 #endif
     for (size_t w = 0; fatal_msg == NULL && w < wt_count; w++) {
         dedupe_wt *wt = &wts[w];
-        cleft_config_init(&rs->base_cfg);
         (void)cleft_config_load(wt->git_dir, repo->common_dir, wt->root_dir, &rs->base_cfg);
         wt->trust_ctime = rs->base_cfg.trust_ctime;
         if (cleft_index_read(wt->index_path, rs->base_cfg.hash_alg, &wt->index) != CLEFT_OK) {
@@ -1553,10 +1575,8 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
             if (st.st_nlink > 1 || (e->file_size == 0 && st.st_size == 0 && cleft_oid_is_empty_blob(&e->oid))) {
                 goto scan_other;
             }
-            if (!cleft_index_entry_is_certifiable(e, &wt->index.index_mtime)) {
-                goto scan_dirty;
-            }
-            if (!cleft_index_entry_matches_stat_ex(e, &st, wt->trust_ctime, rs->base_cfg.file_mode, false)) {
+            if (!cleft_index_entry_is_certifiable(e, &wt->index.index_mtime) ||
+                !cleft_index_entry_matches_stat_ex(e, &st, wt->trust_ctime, rs->base_cfg.file_mode, false)) {
                 goto scan_dirty;
             }
             if (st.st_size > 0 && ((uint64_t)st.st_size >= 0x100000000ULL || e->file_size == 0x80000000u)) {
@@ -1617,7 +1637,7 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
                 j++;
             }
             if (j - i >= 2 &&
-                process_group(wts, files + i, j - i, opts, report_out->cow_supported, cmp_buf, report_out, &saw_unsupported) != 0) {
+                process_group(wts, files + i, j - i, opts, report_out->cow_supported, cmp_buf, scratch[0], report_out, &saw_unsupported) != 0) {
                 free(cmp_buf);
                 goto fail_oom;
             }
@@ -1643,7 +1663,8 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
             continue;
         }
         const char *uargv[] = {"--git-dir", wts[i].git_dir, "--work-tree", wts[i].root_dir, "update-index", "-q", "--refresh", NULL};
-        int urc = cleft_run_git_capture(wts[i].root_dir, uargv, true, &rs->ob);
+        int urc = 0;
+        (void)run_git_split(rs, wts[i].root_dir, uargv, NULL, 0, &urc);
         if (urc != 0 && urc != 1) {
             fatal_msg = "failed to refresh git index after dedupe";
             break;
@@ -1675,19 +1696,19 @@ finish:
     return fatal_msg != NULL ? 128 : 0;
 }
 
-static CLEFT_DEDUPE_COLD void format_bytes(uint64_t bytes, char *out, size_t out_sz) {
+static CLEFT_DEDUPE_COLD void format_bytes(uint64_t bytes, char *out) {
     static const char *const k_units[4] = {"B", "KiB", "MiB", "GiB"};
     unsigned u = 0;
     while (u < 3 && bytes >= (1024ULL << (u * 10))) {
         u++;
     }
     if (u == 0) {
-        snprintf(out, out_sz, "%llu B", (unsigned long long)bytes);
-    } else {
-        unsigned sh = u * 10;
-        uint64_t tenths = (bytes * 10ULL + (1ULL << (sh - 1))) >> sh;
-        snprintf(out, out_sz, "%llu.%llu %s", (unsigned long long)(tenths / 10ULL), (unsigned long long)(tenths % 10ULL), k_units[u]);
+        snprintf(out, 32, "%llu B", (unsigned long long)bytes);
+        return;
     }
+    unsigned sh = u * 10;
+    uint64_t tenths = (bytes * 10ULL + (1ULL << (sh - 1))) >> sh;
+    snprintf(out, 32, "%llu.%llu %s", (unsigned long long)(tenths / 10ULL), (unsigned long long)(tenths % 10ULL), k_units[u]);
 }
 
 CLEFT_DEDUPE_COLD void cleft_dedupe_emit_error(bool json_output, const char *err_msg) {
@@ -1714,30 +1735,24 @@ CLEFT_DEDUPE_COLD int cleft_cmd_dedupe(const cleft_dedupe_opts *opts) {
         static const char *const k_tf[2] = {"false", "true"};
         cleft_buf j;
         cleft_buf_init(&j);
-        (void)cleft_buf_appendf(
-            &j,
-            "{\"ok\":true,\"dry_run\":%s,\"worktrees_scanned\":%llu,\"files_scanned\":%llu,"
-            "\"candidate_files\":%llu,\"deduped_files\":%llu,\"skipped_already_shared\":%llu,"
-            "\"skipped_dirty\":%llu,\"skipped_other\":%llu,\"reclaimable_bytes\":%llu,"
-            "\"reclaimed_bytes\":%llu",
-            k_tf[!opts->apply],
-            (unsigned long long)rep.worktrees_scanned,
-            (unsigned long long)rep.files_scanned,
-            (unsigned long long)rep.candidate_files,
-            (unsigned long long)rep.deduped_files,
-            (unsigned long long)rep.skipped_already_shared,
-            (unsigned long long)rep.skipped_dirty,
-            (unsigned long long)rep.skipped_other,
-            (unsigned long long)rep.reclaimable_bytes,
-            (unsigned long long)rep.reclaimed_bytes
-        );
+        _Static_assert(offsetof(cleft_dedupe_report, reclaimed_bytes) - offsetof(cleft_dedupe_report, worktrees_scanned) == 8 * sizeof(uint64_t), "dedupe report u64 layout");
+        static const char *const k_dk[9] = {
+            "worktrees_scanned", "files_scanned", "candidate_files", "deduped_files",
+            "skipped_already_shared", "skipped_dirty", "skipped_other",
+            "reclaimable_bytes", "reclaimed_bytes"
+        };
+        (void)cleft_buf_appendf(&j, "{\"ok\":true,\"dry_run\":%s", k_tf[!opts->apply]);
+        const uint64_t *dv = &rep.worktrees_scanned;
+        for (size_t i = 0; i < 9; i++) {
+            (void)cleft_buf_appendf(&j, ",\"%s\":%llu", k_dk[i], (unsigned long long)dv[i]);
+        }
         cleft_json_append_kv(&j, ",\"filesystem\":", rep.filesystem);
         (void)cleft_buf_appendf(&j, ",\"cow_supported\":%s,\"elapsed_ms\":%.2f}\n", k_tf[rep.cow_supported], rep.elapsed_ms);
         cleft_flush_buf_stdout(&j);
     } else if (!opts->quiet) {
         bool ap = opts->apply;
         char sz_buf[32];
-        format_bytes(ap ? rep.reclaimed_bytes : rep.reclaimable_bytes, sz_buf, sizeof(sz_buf));
+        format_bytes(ap ? rep.reclaimed_bytes : rep.reclaimable_bytes, sz_buf);
         printf(
             "Scanned %llu worktrees (%llu files): %llu %s files, %s %s\n",
             (unsigned long long)rep.worktrees_scanned,

@@ -11,8 +11,17 @@ function __cleft_subcommand
     end
 end
 
+function __cleft_attic_needs_action
+    set -l words (commandline -opc)
+    set -e words[1]
+    while test (count $words) -ge 2; and test "$words[1]" = -C
+        set -e words[1..2]
+    end
+    test (count $words) -eq 1; and test "$words[1]" = attic
+end
+
 for name in cleft git-cleft
-    complete -c $name -n __cleft_subcommand -f -a 'add list lock unlock move remove repair prune include dedupe doctor help version'
+    complete -c $name -n __cleft_subcommand -f -a 'add list lock unlock move remove repair prune include dedupe gc attic doctor help version'
     complete -c $name -n __cleft_subcommand -s C -x -a '(__fish_complete_directories)'
     complete -c $name -n __cleft_subcommand -s h -l help
     complete -c $name -n __cleft_subcommand -s V -l version
@@ -66,6 +75,14 @@ for name in cleft git-cleft
     complete -c $name -n '__cleft_subcommand dedupe' -s q
     complete -c $name -n '__cleft_subcommand dedupe' -l quiet
     complete -c $name -n '__cleft_subcommand dedupe' -s h -l help
+    complete -c $name -n '__cleft_subcommand gc' -s n -l dry-run
+    complete -c $name -n '__cleft_subcommand gc' -l older-than -x -a '0 1h 6h 12h 24h 7d'
+    complete -c $name -n '__cleft_subcommand gc' -l attic
+    complete -c $name -n '__cleft_subcommand gc' -l json
+    complete -c $name -n '__cleft_subcommand gc' -s h -l help
+    complete -c $name -n __cleft_attic_needs_action -f -a 'list restore drop'
+    complete -c $name -n '__cleft_subcommand attic' -l json
+    complete -c $name -n '__cleft_subcommand attic' -s h -l help
     complete -c $name -n '__cleft_subcommand repair' -l relative-paths
     complete -c $name -n '__cleft_subcommand repair' -l no-relative-paths
 end

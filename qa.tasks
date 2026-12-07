@@ -1,5 +1,5 @@
 task hygiene land : python3 -B tests/check_hygiene.py && python3 -B tests/check_cli_docs.py && python3 -B bench/check_bench_tables.py
 task build-size land : make clean && make && make size
 task unit land : make clean && make tests/test_unit && ./tests/test_unit
-task parity land : make clean && make && bash tests/test_parity.sh ./cleft
-task asan land : make clean && make asan && ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./tests/test_unit && ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 bash tests/test_parity.sh ./cleft
+task parity land : make clean && make && bash tests/test_parity.sh ./cleft && bash tests/test_gc.sh ./cleft
+task asan land : make clean && make asan && ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./tests/test_unit && ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 bash tests/test_parity.sh ./cleft && ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 bash tests/test_gc.sh ./cleft

@@ -37,6 +37,8 @@ On macOS APFS (`clonefileat`) and Linux XFS or Btrfs (`FICLONE`), clean tracked 
 cleft add -b feature/parser ../wt-parser
 cleft dedupe                  # dry run across existing worktrees
 cleft dedupe --apply          # deduplicate clean tracked files in place
+cleft gc --dry-run            # preview stale linked worktree cleanup
+cleft attic list              # list snapshots saved by cleft gc --attic
 cleft doctor --json           # inspect local CoW support
 cleft list && cleft remove ../wt-parser
 ```

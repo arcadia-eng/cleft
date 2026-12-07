@@ -11,18 +11,21 @@ _cleft_complete() {
         done < <(compgen -d -- "$cur")
         return 0
     elif (( i == COMP_CWORD )); then
-        options='-C -h --help -V --version add list lock unlock move remove repair prune include dedupe doctor help version'
+        options='-C -h --help -V --version add list lock unlock move remove repair prune include dedupe gc attic doctor help version'
     else
         case "$prev" in
             --verify) options='stat hash' ;;
             --index-version) options='2 3 4' ;;
+            --older-than) options='0 1h 6h 12h 24h 7d' ;;
             =) case "${COMP_WORDS[COMP_CWORD-2]}" in
                    --verify) options='stat hash' ;;
                    --index-version) options='2 3 4' ;;
+                   --older-than) options='0 1h 6h 12h 24h 7d' ;;
                esac ;;
             *) case "$cur" in
                    --verify=*) prefix=--verify=; options='stat hash' ;;
                    --index-version=*) prefix=--index-version=; options='2 3 4' ;;
+                   --older-than=*) prefix=--older-than=; options='0 1h 6h 12h 24h 7d' ;;
                    -*) case "${COMP_WORDS[i]}" in
                            add) options='-b -B -f -ff --force -d --detach -q --quiet --checkout --no-checkout --lock --reason --orphan --track --no-track --guess-remote --no-guess-remote --relative-paths --no-relative-paths --include --no-include --json --verify --index-version --require-cow' ;;
                            list) options='--porcelain -z -v --verbose --expire' ;;
@@ -33,8 +36,13 @@ _cleft_complete() {
                            doctor) options='--json -h --help' ;;
                            include) options='--json -h --help' ;;
                            dedupe) options='--apply --json -q --quiet -h --help' ;;
+                           gc) options='--dry-run -n --older-than --attic --json -h --help' ;;
+                           attic) options='--json -h --help' ;;
                            repair) options='--relative-paths --no-relative-paths' ;;
                        esac ;;
+                   *) if [[ "${COMP_WORDS[i]}" == attic ]] && (( COMP_CWORD == i + 1 )); then
+                          options='list restore drop'
+                      fi ;;
                esac ;;
         esac
     fi
