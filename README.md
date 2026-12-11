@@ -16,7 +16,7 @@
   </p>
 </div>
 
-Cleft is a copy-on-write replacement for `git worktree` written in pure C17. On filesystems without reflink support, Cleft delegates to `git worktree add`. Windows is not supported.
+Cleft is a copy-on-write replacement for `git worktree` written in pure C23. On filesystems without reflink support, Cleft delegates to `git worktree add`. Windows is not supported.
 
 ## Why Cleft
 
@@ -29,7 +29,7 @@ On macOS APFS (`clonefileat`) and Linux XFS or Btrfs (`FICLONE`), clean tracked 
 | Method | Command |
 | --- | --- |
 | Homebrew (macOS / Linux) | `brew install arcadia-eng/cleft/cleft` |
-| Source (C17 compiler + make) | `make && sudo make install` |
+| Source (C23 compiler + make) | `make && sudo make install` |
 | Release binaries | [GitHub Releases](https://github.com/arcadia-eng/cleft/releases) |
 | Nix flake | `nix profile install github:arcadia-eng/cleft` |
 

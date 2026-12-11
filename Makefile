@@ -6,7 +6,8 @@ UNAME_M := $(shell uname -m)
 DIST_OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 SIZE_LIMIT := 153600
 
-WARN_FLAGS := -std=c17 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wdouble-promotion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wvla
+CSTD := $(shell printf 'int x;\n' | $(CC) -std=c23 -x c -fsyntax-only - 2>/dev/null && printf '%s' -std=c23 || printf '%s' -std=c2x)
+WARN_FLAGS := $(CSTD) -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wdouble-promotion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wvla
 OPT_FLAGS ?= -O2
 ARCH_FLAGS ?=
 EXTRA_CFLAGS ?=
