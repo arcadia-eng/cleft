@@ -1,6 +1,6 @@
 # cleft agent instructions
 
-C17 copy-on-write replacement for `git worktree` on macOS APFS and Linux XFS/Btrfs; delegates unsupported filesystems to `git worktree add`. Windows is not supported.
+C23 copy-on-write replacement for `git worktree` on macOS APFS and Linux XFS/Btrfs; delegates unsupported filesystems to `git worktree add`. Windows is not supported.
 
 ## Guardrails
 
