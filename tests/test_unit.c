@@ -139,6 +139,10 @@ static void test_index_v4_roundtrip(void) {
         assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", paths[i], strlen(paths[i]), false, &entries[i].oid) == CLEFT_OK);
     }
 
+    assert(cleft_index_write(idx_path, 4, CLEFT_HASH_SHA1, entries, 4, false) == CLEFT_OK);
+    struct stat plain;
+    assert(stat(idx_path, &plain) == 0 && plain.st_size >= CLEFT_OID_SHA1_RAWSZ);
+    size_t tree_pos = (size_t)plain.st_size - CLEFT_OID_SHA1_RAWSZ;
     assert(cleft_index_write(idx_path, 4, CLEFT_HASH_SHA1, entries, 4, true) == CLEFT_OK);
 
     cleft_index read_back;
@@ -146,6 +150,13 @@ static void test_index_v4_roundtrip(void) {
     assert(read_back.version == 4);
     assert(read_back.count == 4);
     assert(read_back.has_root_tree);
+    size_t end = read_back.mmap_len - CLEFT_OID_SHA1_RAWSZ;
+    assert(tree_pos + 8 < end);
+    const uint8_t *tree = read_back.mmap_base + tree_pos;
+    assert(memcmp(tree, "TREE", 4) == 0 && cleft_get_be32(tree + 4) == end - tree_pos - 8);
+    cleft_oid sum;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, read_back.mmap_base, end, &sum) == CLEFT_OK);
+    assert(memcmp(read_back.mmap_base + end, sum.bytes, CLEFT_OID_SHA1_RAWSZ) == 0);
     for (int i = 0; i < 4; i++) {
         assert(read_back.entries[i].path_len == strlen(paths[i]));
         assert(strcmp(read_back.entries[i].path, paths[i]) == 0);

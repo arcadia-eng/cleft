@@ -497,14 +497,21 @@ int cleft_index_write(
     if (emit_cache_tree && count > 0) {
         cleft_buf tree_ext;
         cleft_buf_init(&tree_ext);
-        if (build_cache_tree_ext(entries, count, alg, &tree_ext) == CLEFT_OK && tree_ext.len <= UINT32_MAX) {
+        int tree_rc = build_cache_tree_ext(entries, count, alg, &tree_ext);
+        if (tree_rc == CLEFT_OK && tree_ext.len <= UINT32_MAX) {
             uint8_t ehdr[8];
             cleft_put_be32(ehdr, 0x54524545u);
             cleft_put_be32(ehdr + 4, (uint32_t)tree_ext.len);
-            (void)cleft_buf_append(&out, ehdr, 8);
-            (void)cleft_buf_append(&out, tree_ext.data, tree_ext.len);
+            if (cleft_buf_append(&out, ehdr, sizeof(ehdr)) != CLEFT_OK ||
+                cleft_buf_append(&out, tree_ext.data, tree_ext.len) != CLEFT_OK) {
+                tree_rc = CLEFT_ERR_NOMEM;
+            }
         }
         cleft_buf_free(&tree_ext);
+        if (tree_rc == CLEFT_ERR_NOMEM) {
+            rc = tree_rc;
+            goto done;
+        }
     }
 
     cleft_oid cksum;

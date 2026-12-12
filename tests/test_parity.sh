@@ -475,6 +475,22 @@ if "$CLEFT_BIN" -C "$RETRY" add -q -B retry "$TMP_ROOT/retried" retry~1 2>/dev/n
 fi
 assert_eq "$(git -C "$RETRY" rev-parse retry)" "$(git -C "$RETRY" rev-parse main~1)" "branch reset twice"
 [ ! -e "$TMP_ROOT/retried" ] || fail "required filter left a partial worktree"
+for branch in moved unchanged; do
+    filter='kill -TERM "$ADD_PID" && cat'
+    if [ "$branch" = moved ]; then
+        filter='git update-ref -m advanced refs/heads/moved main && '"$filter"
+    fi
+    git -C "$RETRY" config filter.required.smudge "$filter"
+    rc=0
+    sh -c 'export ADD_PID=$$; exec "$@"' sh "$CLEFT_BIN" -C "$RETRY" add -q -b "$branch" "$TMP_ROOT/cancelled" main~1 || rc=$?
+    assert_eq "$rc" 143 "SIGTERM during attribute checkout"
+    [ ! -e "$TMP_ROOT/cancelled" ] && [ ! -e "$RETRY/.git/worktrees/cancelled" ] || fail "partial checkout after SIGTERM"
+done
+assert_eq "$(git -C "$RETRY" rev-parse moved)" "$(git -C "$RETRY" rev-parse main)" "rollback lost branch update"
+assert_eq "$(git -C "$RETRY" reflog show -1 --format=%gs moved)" advanced "rollback lost reflog"
+if git -C "$RETRY" show-ref --verify --quiet refs/heads/unchanged; then
+    fail "rollback left the new branch"
+fi
 pass "19 .gitattributes smudge filter + eol=crlf per-file hybrid parity"
 
 REPO_WTCFG="$TMP_ROOT/repo_wtcfg"
@@ -1500,16 +1516,26 @@ git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "two"
 printf "three\n" > "$REPO_R50/marker.txt"
 git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "three"
 
-sleep 0.25 &
-LOCK_PID=$!
-printf "%s\n" "$LOCK_PID" > "$REPO_R50/.git/cleft-worktree.lock"
-"$CLEFT_BIN" -C "$REPO_R50" add -q "$TMP_ROOT/wt_r50_race" topic &
-RACE_PID=$!
-sleep 0.08
-git -C "$REPO_R50" branch -f topic main
-wait "$LOCK_PID" 2>/dev/null || true
-rm -f "$REPO_R50/.git/cleft-worktree.lock"
-wait "$RACE_PID"
+python3 - "$CLEFT_BIN" "$REPO_R50" "$TMP_ROOT/wt_r50_race" <<'PY'
+import fcntl, os, subprocess, sys
+cleft, repo, dest = sys.argv[1:]
+path = repo + "/.git/cleft-worktree.lock"
+with open(path, "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    stale = subprocess.Popen(["true"])
+    stale.wait()
+    print(stale.pid, file=lock, flush=True)
+    add = subprocess.Popen([cleft, "-C", repo, "add", "-q", dest, "topic"])
+    try:
+        add.wait(timeout=0.25)
+        raise AssertionError("add completed under the registration lock")
+    except subprocess.TimeoutExpired:
+        assert not os.path.exists(dest)
+    subprocess.check_call(["git", "-C", repo, "branch", "-f", "topic", "main"])
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    assert add.wait(timeout=10) == 0
+    assert os.path.samestat(os.fstat(lock.fileno()), os.stat(path))
+PY
 assert_clean_worktree "$TMP_ROOT/wt_r50_race" "concurrent branch update must yield clean worktree"
 assert_eq "$(git -C "$TMP_ROOT/wt_r50_race" log -1 --format=%s HEAD)" "three" "concurrent branch update HEAD"
 assert_eq "$(cat "$TMP_ROOT/wt_r50_race/marker.txt")" "three" "concurrent branch update working tree"

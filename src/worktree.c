@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1076,36 +1077,25 @@ static CLEFT_WT_COLD int check_existing_registered_worktree(
     return rc;
 }
 
-static CLEFT_WT_COLD int acquire_wt_lock(const char *common_dir, char *lock_path, size_t lock_sz) {
-    if (cleft_path_join(lock_path, lock_sz, common_dir, "cleft-worktree.lock") != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+static CLEFT_WT_COLD int acquire_wt_lock(const char *common_dir, char *path) {
+    if (cleft_path_join(path, CLEFT_PATH_MAX, common_dir, "cleft-worktree.lock") != CLEFT_OK) {
+        return -1;
     }
-    char pbuf[32];
-    for (int attempt = 0; attempt < 2500; attempt++) {
-        int fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
-        if (fd >= 0) {
-            int n = snprintf(pbuf, sizeof(pbuf), "%ld\n", (long)getpid());
-            if (n > 0) {
-                (void)cleft_write_all(fd, pbuf, (size_t)n);
-            }
-            close(fd);
-            return CLEFT_OK;
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
+    if (fd < 0) {
+        return -1;
+    }
+    for (int attempt = 0; attempt < 2500 && !g_cleft_cancel; attempt++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            return fd;
         }
-        if (errno != EEXIST) {
-            return CLEFT_ERR_IO;
-        }
-        if ((attempt & 31) == 31) {
-            if (cleft_read_trimmed_file(lock_path, pbuf, sizeof(pbuf))) {
-                long holder_pid = strtol(pbuf, NULL, 10);
-                if (holder_pid > 0 && kill((pid_t)holder_pid, 0) < 0 && errno == ESRCH) {
-                    (void)unlink(lock_path);
-                    continue;
-                }
-            }
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            break;
         }
         (void)poll(NULL, 0, 2);
     }
-    return CLEFT_ERR_IO;
+    close(fd);
+    return -1;
 }
 
 static CLEFT_WT_NOINLINE int find_existing_ancestor_dir(const char *path, char *out, size_t out_sz, struct stat *st_out) {
@@ -1346,7 +1336,6 @@ typedef struct {
             const char *cleanup_del_reason;
             size_t donor_count;
             int fail_exit_code;
-            bool wt_lock_held;
             bool branch_created;
             bool branch_reset;
             bool dest_created;
@@ -1373,7 +1362,6 @@ typedef struct {
     char resolved_branch_ref[CLEFT_PATH_MAX];
     char planned_admin[CLEFT_PATH_MAX];
     char source_head_full_ref[CLEFT_PATH_MAX];
-    char wt_lock_path[CLEFT_PATH_MAX];
     char scratch[CLEFT_PATH_MAX];
     char scratch2[CLEFT_PATH_MAX];
     char src_hooks_path[CLEFT_PATH_MAX];
@@ -1532,11 +1520,6 @@ static CLEFT_WT_COLD int register_worktree_git(add_ctx *a, const cleft_add_opts 
 }
 
 static CLEFT_WT_COLD int register_worktree_native(add_ctx *a, const cleft_add_opts *opts) {
-    if (acquire_wt_lock(a->common_dir, a->wt_lock_path, sizeof(a->wt_lock_path)) != CLEFT_OK) {
-        return CLEFT_ERR_IO;
-    }
-    a->wt_lock_held = true;
-
     bool locked_now = false;
     if (check_existing_registered_worktree(a->common_dir, a->dest_abs, &locked_now) != CLEFT_OK) {
         a->fail_exit_code = fatal_err("'%s' is already registered as a worktree", opts->dest_path);
@@ -1619,9 +1602,6 @@ static CLEFT_WT_COLD int register_worktree_native(add_ctx *a, const cleft_add_op
     if (branch_moved_fallback(a)) {
         return CLEFT_ERR_FALLBACK;
     }
-
-    (void)unlink(a->wt_lock_path);
-    a->wt_lock_held = false;
 
     if ((!a->cfg_extra.log_all_ref_updates_explicit || a->cfg_extra.log_all_ref_updates) &&
         cleft_path_join(a->scratch, CLEFT_PATH_MAX, a->admin_dir, "logs/HEAD") == CLEFT_OK) {
@@ -2039,9 +2019,23 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
     a->check_admin_change = a->src_has_gitdir || a->cfg_extra.has_gitdir_include;
     a->admin_dir[0] = '\0';
 
+    int lock_fd = -1;
+    if (!a->relative) {
+        lock_fd = acquire_wt_lock(a->common_dir, a->scratch);
+        if (lock_fd < 0) {
+            if (!g_cleft_cancel) {
+                a->fail_exit_code = fatal_err("cannot lock worktree registration");
+            }
+            goto cleanup_fail;
+        }
+    }
     rc = a->relative ? register_worktree_git(a, opts) : register_worktree_native(a, opts);
-    if (rc != CLEFT_OK) {
+    if (rc != CLEFT_OK || g_cleft_cancel) {
         goto cleanup_fail;
+    }
+    if (lock_fd >= 0) {
+        close(lock_fd);
+        lock_fd = -1;
     }
 
     (void)write_joined_fmt(a->admin_dir, "ORIG_HEAD", "%s\n", a->target_hex);
@@ -2084,15 +2078,15 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
     }
 
     for (int pass = 0; ; pass++) {
-        if (write_plan_index(a->scratch, index_ver, a->cfg.hash_alg, &a->plan) != CLEFT_OK) {
-            rc = CLEFT_ERR_IO;
+        rc = write_plan_index(a->scratch, index_ver, a->cfg.hash_alg, &a->plan);
+        if (rc != CLEFT_OK || g_cleft_cancel) {
             goto cleanup_fail;
         }
         if (pass > 0 || a->plan.attr_checkout_count == 0) {
             break;
         }
-        if (run_attr_checkout_hybrid(a->admin_dir, a->dest_abs, &a->plan) != CLEFT_OK) {
-            rc = CLEFT_ERR_IO;
+        rc = run_attr_checkout_hybrid(a->admin_dir, a->dest_abs, &a->plan);
+        if (rc != CLEFT_OK || g_cleft_cancel) {
             goto cleanup_fail;
         }
     }
@@ -2104,6 +2098,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
 
     a->stats.ms_index = stamp_ms(&t_prev);
 
+    if (g_cleft_cancel) {
+        goto cleanup_fail;
+    }
     if (!a->relative) {
         finalize_worktree_lock(a->admin_dir, opts);
     }
@@ -2125,9 +2122,6 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
     goto out;
 
 cleanup_fail:
-    if (a->wt_lock_held) {
-        (void)unlink(a->wt_lock_path);
-    }
     if (a->dest_created) {
         (void)cleft_rm_rf(a->dest_abs);
     }
@@ -2135,10 +2129,11 @@ cleanup_fail:
         (void)cleft_rm_rf(a->admin_dir);
     }
     if (a->branch_created && a->target_full_ref[0] != '\0') {
-        (void)cleft_refs_delete_branch(a->common_dir, a->target_full_ref);
-        if (join_branch_reflog_path(a->common_dir, a->target_full_ref, a->scratch, sizeof(a->scratch))) {
-            (void)unlink(a->scratch);
-        }
+        const char *argv[] = {"update-ref", "--no-deref", "-d", a->target_full_ref, a->target_hex, NULL};
+        (void)cleft_run_git_capture(a->repo_cwd, argv, true, NULL);
+    }
+    if (lock_fd >= 0) {
+        close(lock_fd);
     }
     set_cancel_signals(false, old_sa);
 
