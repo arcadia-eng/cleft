@@ -286,7 +286,49 @@ static void test_symlink_containment(void) {
 }
 
 
+bool cleft_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]);
+
+static void check_sha1_dc(const void *data, size_t len, int expected) {
+    cleft_hash_ctx scalar;
+    cleft_hash_init(&scalar, CLEFT_HASH_SHA1, true);
+    uint8_t padded[384] = {0};
+    assert(len <= sizeof(padded) - 9);
+    size_t total = (len + 9 + 63) & ~(size_t)63;
+    memcpy(padded, data, len);
+    padded[len] = 0x80u;
+    cleft_put_be64(padded + total - 8, (uint64_t)len * 8u);
+    for (size_t i = 0; i < total; i += 64) {
+        if (cleft_sha1_dc_scalar(scalar.state, padded + i)) {
+            scalar.collision_found = true;
+        }
+    }
+
+    cleft_hash_ctx ctx;
+    cleft_oid oid;
+    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
+    cleft_hash_update(&ctx, data, len);
+    assert(cleft_hash_final(&ctx, &oid) == expected);
+    assert(ctx.collision_found == scalar.collision_found);
+    cleft_oid plain;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, data, len, &plain) == CLEFT_OK);
+    assert(oid.len == 20 && cleft_oid_eq(&oid, &plain));
+    for (size_t i = 0; i < 5; i++) {
+        assert(cleft_get_be32(oid.bytes + i * 4) == scalar.state[i]);
+    }
+    g_passed++;
+}
+
 static void test_sha1_dc_collision(void) {
+    static const size_t lengths[] = {0, 55, 56, 63, 64, 65, 128};
+    uint8_t input[128];
+    for (size_t i = 0; i < sizeof(input); i++) {
+        input[i] = (uint8_t)(i * 197u + 31u);
+    }
+    check_sha1_dc("abc", 3, CLEFT_OK);
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        check_sha1_dc(input, lengths[i], CLEFT_OK);
+    }
+
     static const uint8_t shattered1[320] = {
         0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x33, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a, 0x0a,
         0x0a, 0x31, 0x20, 0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x2f, 0x57, 0x69, 0x64, 0x74,
@@ -338,22 +380,13 @@ static void test_sha1_dc_collision(void) {
     check_hex(&oid1, "f92d74e3874587aaf443d1db961d4e26dde13e9c", "shattered1_sha1");
     check_hex(&oid2, "f92d74e3874587aaf443d1db961d4e26dde13e9c", "shattered2_sha1");
 
-    cleft_hash_ctx ctx;
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
-    cleft_hash_update(&ctx, shattered1, sizeof(shattered1));
-    assert(cleft_hash_final(&ctx, &oid1) == CLEFT_ERR_FORMAT);
-
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
-    cleft_hash_update(&ctx, shattered2, sizeof(shattered2));
-    assert(cleft_hash_final(&ctx, &oid2) == CLEFT_ERR_FORMAT);
+    check_sha1_dc(shattered1, sizeof(shattered1), CLEFT_ERR_FORMAT);
+    check_sha1_dc(shattered2, sizeof(shattered2), CLEFT_ERR_FORMAT);
 
     uint8_t clean[320];
     memcpy(clean, shattered1, sizeof(clean));
     clean[319] ^= 0x01u;
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
-    cleft_hash_update(&ctx, clean, sizeof(clean));
-    assert(cleft_hash_final(&ctx, &oid1) == CLEFT_OK);
-    g_passed += 3;
+    check_sha1_dc(clean, sizeof(clean), CLEFT_OK);
 }
 
 static void test_index_certifiable_and_nsec(void) {

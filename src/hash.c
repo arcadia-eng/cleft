@@ -65,11 +65,13 @@ static const uint32_t sha256_k[64] = {
 
 #define SHA1_DC_MIN_STEP 52
 #define SHA1_DC_MAX_STEP 70
-#define SHA1_DC_STEP_SLOTS (SHA1_DC_MAX_STEP - SHA1_DC_MIN_STEP + 1)
+#define SHA1_DC_FIRST_A (SHA1_DC_MIN_STEP - 4)
+#define SHA1_DC_LAST_A ((SHA1_DC_MAX_STEP + 3) & ~3)
 
 typedef struct {
-    uint32_t v[5];
-} sha1_state5;
+    uint32_t w[80];
+    uint32_t a_desc[SHA1_DC_LAST_A - SHA1_DC_FIRST_A + 4];
+} sha1_dc_trace;
 
 static const uint32_t k_sha1[4] = {
     0x5a827999u, 0x6ed9eba1u, 0x8f1bbcdcu, 0xca62c1d6u
@@ -87,7 +89,7 @@ static __attribute__((noinline)) void sha1_fwd_rounds(
     const uint32_t w[80],
     const uint32_t dm[80],
     int start_i,
-    sha1_state5 mid_out[SHA1_DC_STEP_SLOTS]
+    sha1_dc_trace *trace
 ) {
     uint32_t a = st[0];
     uint32_t b = st[1];
@@ -95,13 +97,8 @@ static __attribute__((noinline)) void sha1_fwd_rounds(
     uint32_t d = st[3];
     uint32_t e = st[4];
     for (int i = start_i; i < 80; i++) {
-        if (mid_out != NULL && i >= SHA1_DC_MIN_STEP && i <= SHA1_DC_MAX_STEP) {
-            uint32_t *mv = mid_out[i - SHA1_DC_MIN_STEP].v;
-            mv[0] = a;
-            mv[1] = b;
-            mv[2] = c;
-            mv[3] = d;
-            mv[4] = e;
+        if (trace != NULL && i >= SHA1_DC_FIRST_A && i <= SHA1_DC_LAST_A) {
+            trace->a_desc[SHA1_DC_LAST_A - i] = a;
         }
         uint32_t wi = dm != NULL ? (w[i] ^ dm[i]) : w[i];
         uint32_t tmp = rotl32(a, 5) + sha1_fk(i, b, c, d) + e + wi;
@@ -121,11 +118,10 @@ static __attribute__((noinline)) void sha1_fwd_rounds(
 static void sha1_compress_scalar(
     uint32_t state[5],
     const uint8_t block[64],
-    uint32_t w_out[80],
-    sha1_state5 mid_out[SHA1_DC_STEP_SLOTS]
+    sha1_dc_trace *trace
 ) {
     uint32_t w_local[80];
-    uint32_t *w = w_out != NULL ? w_out : w_local;
+    uint32_t *w = trace != NULL ? trace->w : w_local;
     for (int i = 0; i < 16; i++) {
         w[i] = cleft_get_be32(block + (size_t)i * 4);
     }
@@ -134,7 +130,7 @@ static void sha1_compress_scalar(
     }
     uint32_t st[5];
     memcpy(st, state, sizeof(st));
-    sha1_fwd_rounds(st, w, NULL, 0, mid_out);
+    sha1_fwd_rounds(st, w, NULL, 0, trace);
     for (int i = 0; i < 5; i++) {
         state[i] += st[i];
     }
@@ -217,9 +213,9 @@ static bool sha1_dc_ubc_pass(int type, int k, unsigned b, const uint32_t w[80]) 
 
 static bool sha1_dc_check_block(
     const uint32_t ihv_out[5],
-    const uint32_t w[80],
-    const sha1_state5 mid_states[SHA1_DC_STEP_SLOTS]
+    const sha1_dc_trace *trace
 ) {
+    const uint32_t *w = trace->w;
     static const uint8_t k_ranges[5][3] = {
         {0, 42, 52}, {1, 46, 50}, {2, 45, 58}, {3, 46, 46}, {3, 49, 51}
     };
@@ -233,7 +229,9 @@ static bool sha1_dc_check_block(
             uint32_t dm[80];
             sha1_dc_make_dm(type, k, b, dm);
             int step_t = type == 1 ? (k + 10) : (k + 12);
-            if (sha1_check_dv_pair(ihv_out, mid_states[step_t - SHA1_DC_MIN_STEP].v, w, step_t, dm)) {
+            const uint32_t *a = trace->a_desc + (SHA1_DC_LAST_A - step_t);
+            uint32_t mid[5] = {a[0], a[1], rotr32(a[2], 2), rotr32(a[3], 2), rotr32(a[4], 2)};
+            if (sha1_check_dv_pair(ihv_out, mid, w, step_t, dm)) {
                 return true;
             }
         }
@@ -241,8 +239,18 @@ static bool sha1_dc_check_block(
     return false;
 }
 
+bool cleft_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]);
+
+bool cleft_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]) {
+    sha1_dc_trace trace;
+    sha1_compress_scalar(state, block, &trace);
+    return sha1_dc_check_block(state, &trace);
+}
+
 #if CLEFT_HAS_ARM_CRYPTO
-static CLEFT_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t block[64]) {
+static CLEFT_SHA_TARGET inline __attribute__((always_inline)) void sha1_rounds_arm(
+    uint32_t state[5], const uint8_t block[64], sha1_dc_trace *trace
+) {
     uint32x4_t abcd = vld1q_u32(state);
     uint32_t e0 = state[4];
     uint32x4_t abcd_saved = abcd;
@@ -254,6 +262,16 @@ static CLEFT_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t 
     uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
 
     for (int r = 0; r < 20; r++) {
+        if (trace != NULL) {
+            int step = r * 4;
+            vst1q_u32(trace->w + step, m0);
+            if (step >= SHA1_DC_FIRST_A && step <= SHA1_DC_LAST_A) {
+                uint32x2_t cd = vget_high_u32(abcd);
+                uint32x2_t prev_a = vsri_n_u32(vshl_n_u32(cd, 2), cd, 30);
+                uint32x4_t past = vcombine_u32(vget_low_u32(abcd), prev_a);
+                vst1q_u32(trace->a_desc + (SHA1_DC_LAST_A - step), past);
+            }
+        }
         uint32x4_t t = vaddq_u32(m0, vdupq_n_u32(k_sha1[r / 5]));
         uint32_t e1 = vsha1h_u32(vgetq_lane_u32(abcd, 0));
         if (r < 5) {
@@ -275,6 +293,16 @@ static CLEFT_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t 
     e0 += e0_saved;
     vst1q_u32(state, abcd);
     state[4] = e0;
+}
+
+static CLEFT_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t block[64]) {
+    sha1_rounds_arm(state, block, NULL);
+}
+
+static CLEFT_SHA_TARGET bool sha1_dc_arm(uint32_t state[5], const uint8_t block[64]) {
+    sha1_dc_trace trace;
+    sha1_rounds_arm(state, block, &trace);
+    return sha1_dc_check_block(state, &trace);
 }
 #elif CLEFT_HAS_X86_SHA
 static void sha1_compress_x86(uint32_t state[5], const uint8_t block[64]) {
@@ -429,7 +457,7 @@ static void sha1_compress_x86(uint32_t state[5], const uint8_t block[64]) {
 
 #if CLEFT_ARM_RUNTIME || (!CLEFT_HAS_ARM_CRYPTO && !CLEFT_HAS_X86_SHA)
 static void sha1_compress_plain(uint32_t state[5], const uint8_t block[64]) {
-    sha1_compress_scalar(state, block, NULL, NULL);
+    sha1_compress_scalar(state, block, NULL);
 }
 #endif
 
@@ -533,10 +561,16 @@ static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
 #endif
     while (count != 0) {
         if (ctx->detect_collision) {
-            uint32_t w[80];
-            sha1_state5 mid_states[SHA1_DC_STEP_SLOTS];
-            sha1_compress_scalar(ctx->state, p, w, mid_states);
-            if (sha1_dc_check_block(ctx->state, w, mid_states)) {
+#if CLEFT_ARM_RUNTIME
+            bool found = compress == sha1_compress_arm
+                ? sha1_dc_arm(ctx->state, p)
+                : cleft_sha1_dc_scalar(ctx->state, p);
+#elif CLEFT_HAS_ARM_CRYPTO
+            bool found = sha1_dc_arm(ctx->state, p);
+#else
+            bool found = cleft_sha1_dc_scalar(ctx->state, p);
+#endif
+            if (found) {
                 ctx->collision_found = true;
             }
         } else {
