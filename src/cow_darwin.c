@@ -1132,15 +1132,15 @@ static __attribute__((noinline)) bool verify_and_finalize_cloned(
 
     if ((vflags & VF_ALREADY_FAIL) != 0) {
         has_st = lstat_at(fd_base, rel, st);
-        existed = has_st;
+        existed = has_st || errno != ENOENT;
         goto bad;
     }
     if ((ctx->verify_hash || te->verify_donor) && is_reg) {
         int fd = openat(fd_base, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) {
-            if (errno != ENOENT && lstat_at(fd_base, rel, st)) {
-                existed = true;
-                has_st = true;
+            if (errno != ENOENT) {
+                has_st = lstat_at(fd_base, rel, st);
+                existed = has_st || errno != ENOENT;
             }
             goto bad;
         }
@@ -1163,7 +1163,8 @@ static __attribute__((noinline)) bool verify_and_finalize_cloned(
         if (be != NULL && be->has_file_stat) {
             *st = be->st;
         } else if (!lstat_at(fd_base, rel, st)) {
-            return false;
+            existed = errno != ENOENT;
+            goto bad;
         }
         existed = true;
         has_st = true;
@@ -1822,13 +1823,18 @@ next_p: ;
     return pairs;
 }
 
+static void record_file_error(darwin_pool_ctx *pool, int rc) {
+    int expected = CLEFT_OK;
+    (void)__atomic_compare_exchange_n(&pool->err, &expected, rc, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 static void *darwin_file_worker(void *arg) {
     darwin_worker_arg *wa = (darwin_worker_arg *)arg;
     darwin_pool_ctx *pool = wa->pool;
     darwin_file_queue *queue = wa->queue;
     for (;;) {
         if (pool->c.cancel_flag != NULL && *pool->c.cancel_flag != 0) {
-            __atomic_store_n(&pool->err, CLEFT_ERR_SIGNAL, __ATOMIC_RELEASE);
+            record_file_error(pool, CLEFT_ERR_SIGNAL);
             break;
         }
         if (__atomic_load_n(&pool->err, __ATOMIC_ACQUIRE) != CLEFT_OK) {
@@ -1869,7 +1875,7 @@ static void *darwin_file_worker(void *arg) {
             }
             int rc = materialize_odb_entry_darwin(pool->odb, pool->c.dst_root_fd, te, &wa->local_stats, is_sym);
             if (rc != CLEFT_OK) {
-                __atomic_store_n(&pool->err, rc, __ATOMIC_RELEASE);
+                record_file_error(pool, rc);
                 break;
             }
         }
