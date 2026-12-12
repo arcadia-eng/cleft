@@ -221,14 +221,22 @@ def measure_batch(repo, tool, paths, commit):
         errors = []
         for path in paths:
             try:
-                allowed = (0,) if created or path.exists() else (0, 128)
-                run_cmd(["git", "worktree", "remove", "--force", path],
-                        cwd=repo, env=tool.env, allowed=allowed)
-            except RuntimeError as err:
+                if path.is_dir() and not (path / ".git").exists():
+                    shutil.rmtree(path)
+                res = run_cmd(["git", "worktree", "remove", "--force", path],
+                              cwd=repo, env=tool.env, allowed=(0, 128))
+                if res.returncode == 128:
+                    if created or path.exists():
+                        raise RuntimeError(f"git worktree remove failed for {path}: {res.stderr.strip()}")
+                    listed = run_cmd(["git", "worktree", "list", "--porcelain", "-z"],
+                                     cwd=repo, env=tool.env, allowed=(0,)).stdout.split("\0")
+                    target = str(path.resolve())
+                    if any(line == f"worktree {target}" for line in listed):
+                        raise RuntimeError(f"worktree registration remained for {path}: {res.stderr.strip()}")
+            except (OSError, RuntimeError) as err:
                 errors.append(str(err))
             if path.exists():
                 shutil.rmtree(path, ignore_errors=True)
-        run_cmd(["git", "worktree", "prune"], cwd=repo, env=tool.env, allowed=(0, 128))
         if errors:
             message = "Worktree cleanup failed:\n" + "\n".join(errors)
             if not failed:

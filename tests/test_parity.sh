@@ -152,6 +152,48 @@ printf "node_modules/\n" > "$REPO/.gitignore"
 git -C "$REPO" add -A
 git -C "$REPO" commit -q -m "commit 3"
 
+OFFLINE="$TMP_ROOT/offline"
+git -C "$REPO" worktree add -q --detach "$OFFLINE" HEAD
+printf 'staged only\n' > "$OFFLINE/README.md"
+git -C "$OFFLINE" add README.md
+printf 'unstaged\n' > "$OFFLINE/README.md"
+mv "$OFFLINE" "$TMP_ROOT/unmounted"
+python3 -B "$SCRIPT_REPO_DIR/bench/bench.py" --repo "$REPO" --in-place --scratch "$TMP_ROOT" --cleft "$CLEFT_BIN" --runs 1 >/dev/null
+mv "$TMP_ROOT/unmounted" "$OFFLINE"
+assert_eq "$(git -C "$OFFLINE" show :README.md)" "staged only" "offline worktree index"
+assert_eq "$(cat "$OFFLINE/README.md")" "unstaged" "offline working file"
+FAIL_CREATOR="$TMP_ROOT/fail-creator.sh"
+cat > "$FAIL_CREATOR" <<'SH'
+#!/bin/sh
+set -eu
+dest=""
+rev=""
+for arg in "$@"; do
+  case "$arg" in
+    add|-q|--detach) ;;
+    *)
+      if [ -z "$dest" ]; then dest="$arg"; else rev="$arg"; fi
+      ;;
+  esac
+done
+git worktree add -q --detach "$dest" "$rev"
+rm -f "$dest/.git"
+exit 1
+SH
+chmod +x "$FAIL_CREATOR"
+BEFORE_WT="$(git -C "$REPO" worktree list --porcelain)"
+mv "$OFFLINE" "$TMP_ROOT/unmounted"
+if python3 -B "$SCRIPT_REPO_DIR/bench/bench.py" --repo "$REPO" --in-place --scratch "$TMP_ROOT" --cleft "$FAIL_CREATOR" --runs 1 >/dev/null 2>&1; then
+  fail "in-place benchmark should fail when creator exits nonzero"
+fi
+mv "$TMP_ROOT/unmounted" "$OFFLINE"
+AFTER_WT="$(git -C "$REPO" worktree list --porcelain)"
+assert_eq "$AFTER_WT" "$BEFORE_WT" "worktree registrations after failed creator"
+assert_eq "$(git -C "$OFFLINE" show :README.md)" "staged only" "offline worktree index after failed creator"
+assert_eq "$(cat "$OFFLINE/README.md")" "unstaged" "offline working file after failed creator"
+git -C "$REPO" worktree remove --force "$OFFLINE"
+pass "in-place benchmark preserves offline worktree and cleans interrupted creator"
+
 git -C "$REPO" gc --quiet
 git -C "$REPO" multi-pack-index write
 

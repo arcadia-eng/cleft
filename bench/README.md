@@ -2,21 +2,35 @@
 
 Reproducible benchmark protocol and recorded results for [`bench/bench.py`](bench.py).
 
-## Running
+## Run the comparison on React
+
+This run uses [React at `d1a08db8453d`](https://github.com/facebook/react/commit/d1a08db8453db70462bb43f156b2b34203d45ca3). It has 7,312 tracked files. The earlier checkout differs at 810 paths. Do not compare these times with the older results on a different repository.
+
+Use the [Cleft 0.2.0 release](https://github.com/arcadia-eng/cleft/releases/tag/v0.2.0) executable with `bench/bench.py` from this checkout (do not use the benchmark script bundled with 0.2.0). Put all four executables in a directory called `tools` under the Cleft checkout. Keep Git wrappers off `PATH`.
+
+Use an empty directory on a dedicated copy-on-write volume for `scratch`. The source repository and all worktrees must share this volume. Use a disposable clone. The runner removes only the worktrees it creates.
 
 ```sh
-python3 bench/bench.py \
-  --repo /path/to/repo \
-  --cleft /path/to/cleft \
-  --git-coworktree /path/to/git-coworktree \
-  --git-twig /path/to/git-twig \
-  --git-cow /path/to/git-cow \
-  --rounds 10 \
-  --swarms 8 \
-  --out results.json
+scratch=/path/to/benchmark-volume
+repo="$scratch/react"
+commit=d1a08db8453db70462bb43f156b2b34203d45ca3
+git init -q "$repo"
+git -C "$repo" fetch --no-tags --depth=230 https://github.com/facebook/react.git "$commit"
+git -C "$repo" checkout -q --detach "$commit"
+
+measure() {
+  python3 -B bench/bench.py --repo "$repo" --in-place --scratch "$scratch" \
+    --cleft "$PWD/tools/cleft" --cleft-hash --git-cow "$PWD/tools/git-cow" \
+    --git-twig "$PWD/tools/git-twig" --git-coworktree "$PWD/tools/git-coworktree" \
+    --seed 0 "$@"
+}
+
+measure --revs HEAD --runs 10 --json-out head.json
+measure --revs HEAD~200 --runs 10 --json-out earlier.json
+measure --revs HEAD --runs 3 --swarm 8 --json-out swarm.json
 ```
 
-Run `python3 bench/bench.py --help` for all flags, warmup/round-robin schedule, and statistical options.
+The last command also runs three single checkouts per tool. Each concurrent round counts as one batch of eight checkouts. The eight-worker results are under `swarm` in the JSON file. Do not mix the extra single checkouts into the ten-round results.
 
 ## Pinned competitors
 
@@ -32,12 +46,13 @@ The `--git-cow` flag expects Roasbeef's binary, not [Onni Monni's git-cow](https
 
 - **Dedicated CoW volume:** Measure on a quiet, dedicated APFS, XFS (`reflink=1`), or Btrfs volume. Do not use ext4 timings as reflink evidence.
 - **APFS container noise:** On macOS, `statvfs` reports space across the whole APFS container. Measure disk deltas on a dedicated Spotlight-disabled APFS sparse image while sibling volumes and background indexers are quiet.
-- **Apples-to-apples verification:** Always report both `cleft` (stat verification, matching `git-cow` and `git-coworktree`) and `cleft --verify=hash` (content hashing, matching `git-twig`). Note that `git-cow add` runs `git status` and `git clean -ffd` inside `add`, warming caches for the subsequent `git status` call.
+- **File checks:** Report Cleft with and without `--verify=hash`. Compare the default mode with `git-cow`. Compare hash mode with `git-twig` and `git-coworktree`, which [hashes eligible clones](https://github.com/dwisiswant0/git-coworktree/blob/4f5e181061b3fc560f4df61ce510dbbea0a1c417/seed_index.go#L161-L173). Include Git in both comparisons.
+- **First status:** `git-cow` runs status checks during creation. Report creation, first status and their sum. For concurrent batches, the sum uses the median status time, not the time to check every worktree.
 - **No synthetic cache flushes:** Do not report disk numbers from a noisy host volume; keep the machine quiet across all interleaved rounds.
 
 ## Recorded results (`vercel/next.js`, `f9e8eefcd32d`)
 
-Measured on Apple M5 (10 CPUs, 16 GiB RAM, macOS 27.3 arm64, APFS), Apple Git 2.54.0, Cleft 0.1.0 (142,792 bytes stripped), 35,856 tracked files, 1 warmup + 10 interleaved rounds (`seed=0`), disk deltas from 3 runs on a dedicated Spotlight-disabled APFS sparse volume. All wall-time differences vs `cleft` have two-sided Mann-Whitney U `p <= 0.00073`.
+Measured on Apple M5 (10 CPUs, 16 GiB RAM, macOS 27.3 arm64, APFS), Apple Git 2.54.0, Cleft 0.1.0 (142,792 bytes stripped), 35,856 tracked files, 1 warmup + 10 interleaved rounds (`seed=0`), disk deltas from 3 runs on a dedicated Spotlight-disabled APFS sparse volume.
 
 ### Single worktree at HEAD (35,856 files)
 
