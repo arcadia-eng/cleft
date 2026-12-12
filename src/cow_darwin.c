@@ -1125,7 +1125,7 @@ static __attribute__((noinline)) int verify_and_finalize_cloned(
         has_st = lstat_at(fd_base, rel, st);
         goto bad;
     }
-    if (ctx->verify_hash && is_reg) {
+    if ((ctx->verify_hash || te->verify_donor) && is_reg) {
         int fd = openat(fd_base, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) {
             if (errno != ENOENT && lstat_at(fd_base, rel, st)) {

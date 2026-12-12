@@ -837,7 +837,8 @@ static int process_linux_entry(
                     struct stat st_before;
                     if (fstat(sfd, &st_before) == 0 &&
                         cleft_index_entry_matches_stat(de, &st_before, pool->cfg->trust_ctime, pool->cfg->file_mode)) {
-                        int dflags = (pool->opts->verify_mode == CLEFT_VERIFY_HASH ? O_RDWR : O_WRONLY) |
+                        bool verify = pool->opts->verify_mode == CLEFT_VERIFY_HASH || te->verify_donor;
+                        int dflags = (verify ? O_RDWR : O_WRONLY) |
                                      O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
                         int dfd = openat(dst_dirfd, base, dflags, mode);
                         if (dfd >= 0) {
@@ -854,7 +855,7 @@ static int process_linux_entry(
                                 struct stat st_after;
                                 if (fstat(sfd, &st_after) == 0 && stat_same_toctou(&st_before, &st_after)) {
                                     bool hash_ok = true;
-                                    if (pool->opts->verify_mode == CLEFT_VERIFY_HASH) {
+                                    if (verify) {
                                         hash_ok = verify_cloned_fd(dfd, (uint64_t)st_before.st_size, pool->cfg->hash_alg, &te->oid) == CLEFT_OK;
                                     }
                                     if (hash_ok) {

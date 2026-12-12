@@ -61,7 +61,11 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           src="cleft-$version.tar.gz"
-          git archive --prefix="cleft-$version/" --format=tar HEAD | gzip -n > "dist/$src"
+          git archive --prefix="cleft-$version/" --format=tar HEAD \
+            Makefile LICENSE README.md CHANGELOG.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md \
+            .github/brand src tests docs man completions contrib bench flake.nix | gzip -n > "dist/$src"
+          awk -v version="$version" '/^## / { if (found) exit; found = $2 == version; next } found' CHANGELOG.md > dist/notes.md
+          test -s dist/notes.md
           cd dist
           digest=$(sha256sum "$src" | cut -d' ' -f1)
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$src"
@@ -72,5 +76,12 @@ jobs:
           sha256sum *.tar.gz cleft.rb > SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
-          files: dist/*
+          name: Cleft ${{ github.ref_name }}
+          body_path: dist/notes.md
+          make_latest: "true"
+          overwrite_files: false
+          files: |
+            dist/*.tar.gz
+            dist/cleft.rb
+            dist/SHA256SUMS
           fail_on_unmatched_files: true

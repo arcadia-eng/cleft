@@ -5,6 +5,7 @@
 #include "worktree.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -215,6 +216,11 @@ bad129: {
 }
 
 CLEFT_MAIN_COLD int main(int argc, char **argv) {
+    for (int fd = 0; fd < 3; fd++) {
+        if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) != fd) {
+            return 128;
+        }
+    }
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == 'C') {
         const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : (++argi < argc ? argv[argi] : NULL);

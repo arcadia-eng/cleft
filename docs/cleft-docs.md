@@ -52,7 +52,7 @@ On macOS APFS, avoid running `cleft dedupe --apply` while editors hold open writ
 | `--attic` | Snapshot dirty or unmerged stale worktrees into `<common_dir>/cleft-attic/<id>/` and verify SHA-256 digests and bundles before removing them. Without `--attic`, dirty or unmerged worktrees are kept untouched. |
 | `--json` | Emit JSON with `scanned`, `removed`, `attic_removed`, `skipped_locked`, `skipped_active`, `kept_dirty`, `reclaimed_bytes`, `worktrees`, and `elapsed_ms`. |
 
-Locked worktrees, the current worktree containing `cwd`, missing directories, active Git lock files, live PID or session lock files, and worktrees newer than `--older-than` are always skipped, even with `--attic` and `--older-than 0`. Invalid durations or unknown flags exit `128`. See `man/cleft.1` for the full skip rules, `main_ref` resolution order, snapshot layout, and JSON schema.
+Locked worktrees, the current worktree containing `cwd`, missing directories, active Git lock files, live PID or session lock files, and worktrees newer than `--older-than` are always skipped, even with `--attic` and `--older-than 0`. Cleft keeps worktrees that contain another registered checkout or have no commit to restore. Attic snapshots do not include Git-ignored files. Invalid durations or unknown flags exit `128`. See `man/cleft.1` for the full skip rules, `main_ref` resolution order, snapshot layout, and JSON schema.
 
 ### attic
 

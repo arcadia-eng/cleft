@@ -106,7 +106,7 @@ static CLEFT_WT_COLD bool is_git_dir(const char *dir) {
     return cleft_joined_stat(dir, "HEAD", &st, true) && S_ISREG(st.st_mode);
 }
 
-static CLEFT_WT_NOINLINE int read_dotgit_gitdir(const char *dir, char *out, size_t out_sz) {
+CLEFT_WT_NOINLINE int cleft_read_dotgit_gitdir(const char *dir, char *out, size_t out_sz) {
     char *buf = cleft_read_joined_trimmed_alloc(dir, ".git");
     if (buf == NULL) {
         return 0;
@@ -187,7 +187,7 @@ CLEFT_WT_COLD int cleft_repo_discover(const char *start_dir, cleft_repo *repo) {
                 if (S_ISDIR(st.st_mode) && is_git_dir(dotgit)) {
                     found_gd = dotgit;
                 } else if (S_ISREG(st.st_mode)) {
-                    int gr = read_dotgit_gitdir(cur, dotgit, CLEFT_PATH_MAX);
+                    int gr = cleft_read_dotgit_gitdir(cur, dotgit, CLEFT_PATH_MAX);
                     if (gr < 0) {
                         return CLEFT_ERR_FORMAT;
                     }
@@ -1348,6 +1348,7 @@ typedef struct {
             int fail_exit_code;
             bool wt_lock_held;
             bool branch_created;
+            bool branch_reset;
             bool dest_created;
             bool admin_created;
             bool relative;
@@ -1517,10 +1518,9 @@ static CLEFT_WT_COLD int register_worktree_git(add_ctx *a, const cleft_add_opts 
         return CLEFT_ERR_GENERIC;
     }
     a->dest_created = true;
-    if (a->create_new_branch && !a->overwrite_branch) {
-        a->branch_created = true;
-    }
-    if (read_dotgit_gitdir(a->dest_abs, a->admin_dir, sizeof(a->admin_dir)) <= 0 ||
+    a->branch_created = a->create_new_branch && !a->overwrite_branch;
+    a->branch_reset = a->overwrite_branch;
+    if (cleft_read_dotgit_gitdir(a->dest_abs, a->admin_dir, sizeof(a->admin_dir)) <= 0 ||
         cleft_path_realpath(a->admin_dir, a->admin_dir, sizeof(a->admin_dir)) != CLEFT_OK) {
         return CLEFT_ERR_IO;
     }
@@ -1595,6 +1595,7 @@ static CLEFT_WT_COLD int register_worktree_native(add_ctx *a, const cleft_add_op
             return CLEFT_ERR_EXISTS;
         }
         a->branch_created = !had_old_branch;
+        a->branch_reset = had_old_branch;
         if (need_log) {
             const char *from_desc = opts->commit_ish != NULL ? opts->commit_ish : "HEAD";
             snprintf(a->scratch2, 512, "branch: %s %s", had_old_branch ? "Reset to" : "Created from", from_desc);
@@ -2151,8 +2152,13 @@ cleanup_fail:
         ret = a->fail_exit_code;
         goto out;
     }
-    if (rc == CLEFT_ERR_NOTFOUND || rc == CLEFT_ERR_FORMAT) {
-        ret = fatal_err("failed to materialize worktree");
+    if (rc == CLEFT_ERR_NOTFOUND || rc == CLEFT_ERR_FORMAT || a->branch_reset) {
+        if (opts->json_output) {
+            emit_json_error("cleft", 128, NULL, "failed to materialize worktree");
+            ret = 128;
+        } else {
+            ret = fatal_err("failed to materialize worktree");
+        }
         goto out;
     }
     del_reason = a->cleanup_del_reason;

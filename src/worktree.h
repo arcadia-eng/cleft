@@ -10,6 +10,7 @@ typedef struct {
     char common_dir[CLEFT_PATH_MAX];
 } cleft_repo;
 
+int cleft_read_dotgit_gitdir(const char *dir, char *out, size_t out_sz);
 int cleft_repo_discover(const char *start_dir, cleft_repo *repo);
 int cleft_cmd_add(const cleft_add_opts *opts);
 int cleft_cmd_include(const char *dest_wt_path, bool json_output);

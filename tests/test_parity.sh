@@ -388,6 +388,51 @@ touch "$REPO_ATTR/.git/index"
 assert_clean_worktree "$TMP_ROOT/wt_attr" "gitattributes filter/crlf"
 assert_eq "$(cat "$TMP_ROOT/wt_attr/msg.up")" "HELLO FILTER" "smudge filter applied"
 python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); assert b"line1\r\nline2\r\n" == d, repr(d)' "$TMP_ROOT/wt_attr/win.crlf"
+REPO_LOCAL="$TMP_ROOT/local-filters"
+git init -q -b main "$REPO_LOCAL"
+git -C "$REPO_LOCAL" config filter.lower.clean 'tr A-Z a-z'
+mkdir -p "$REPO_LOCAL/sub/deep"
+printf 'file filter=lower\n' > "$REPO_LOCAL/sub/.gitattributes"
+printf 'HELLO\n' > "$REPO_LOCAL/sub/deep/file"
+touch -t 202001010000 "$REPO_LOCAL/sub/deep/file"
+git -C "$REPO_LOCAL" add sub/deep/file
+git -C "$REPO_LOCAL" commit -qm clean
+"$CLEFT_BIN" -C "$REPO_LOCAL" add -q -d "$TMP_ROOT/local-copy" HEAD
+assert_eq "$(cat "$TMP_ROOT/local-copy/sub/deep/file")" hello "untracked filter copied donor bytes instead of the committed blob"
+rm "$REPO_LOCAL/sub/.gitattributes"
+git -C "$REPO_LOCAL" config core.autocrlf input
+"$CLEFT_BIN" -C "$REPO_LOCAL" add -q -d "$TMP_ROOT/removed-rule" HEAD
+assert_eq "$(cat "$TMP_ROOT/removed-rule/sub/deep/file")" hello "removed filter copied stale donor bytes"
+REPO_SMUDGE="$TMP_ROOT/checkout-filter"
+git init -q -b main "$REPO_SMUDGE"
+git -C "$REPO_SMUDGE" config filter.local.smudge 'sed s/prod/test/'
+printf 'prod\n' > "$REPO_SMUDGE/env"
+git -C "$REPO_SMUDGE" add env
+git -C "$REPO_SMUDGE" commit -qm base
+printf 'env filter=local\n' > "$REPO_SMUDGE/.gitattributes"
+rm "$REPO_SMUDGE/env"
+git -C "$REPO_SMUDGE" checkout-index -u env
+rm "$REPO_SMUDGE/.gitattributes"
+assert_eq "$(cat "$REPO_SMUDGE/env")" test "local checkout rule did not run"
+python3 -c 'import os,sys,time; t=time.time()+2; os.utime(sys.argv[1],(t,t))' "$REPO_SMUDGE/.git/index"
+"$CLEFT_BIN" -C "$REPO_SMUDGE" add -q -d "$TMP_ROOT/smudge-result" HEAD
+assert_eq "$(cat "$TMP_ROOT/smudge-result/env")" prod "checkout reused previously filtered bytes"
+RETRY="$TMP_ROOT/reset-failure"
+git init -q -b main "$RETRY"
+git -C "$RETRY" commit --allow-empty -qm base
+printf '*.dat filter=required\n' > "$RETRY/.gitattributes"
+printf 'data\n' > "$RETRY/f.dat"
+git -C "$RETRY" add .
+git -C "$RETRY" commit -qm target
+git -C "$RETRY" commit -q --allow-empty -m tip
+git -C "$RETRY" branch retry
+git -C "$RETRY" config filter.required.smudge false
+git -C "$RETRY" config filter.required.required true
+if "$CLEFT_BIN" -C "$RETRY" add -q -B retry "$TMP_ROOT/retried" retry~1 2>/dev/null; then
+    fail "required filter failure checked out another revision"
+fi
+assert_eq "$(git -C "$RETRY" rev-parse retry)" "$(git -C "$RETRY" rev-parse main~1)" "branch reset twice"
+[ ! -e "$TMP_ROOT/retried" ] || fail "required filter left a partial worktree"
 pass "19 .gitattributes smudge filter + eol=crlf per-file hybrid parity"
 
 REPO_WTCFG="$TMP_ROOT/repo_wtcfg"
@@ -927,6 +972,17 @@ if "$CLEFT_BIN" -C "$REPO_BR" add -q -f -B main "$TMP_ROOT/wt_fb_active" HEAD~1 
 fi
 assert_eq "$(git -C "$REPO_BR" rev-parse main)" "$MAIN_BEFORE" "main ref unchanged after refused -f -B"
 
+if [ "$REPO_BR/.git/refs/heads/main" -ef "$REPO_BR/.git/refs/heads/Main" ]; then
+    for storage in loose packed; do
+        if [ "$storage" = packed ]; then
+            git -C "$REPO_BR" pack-refs --all --prune
+        fi
+        if "$CLEFT_BIN" -C "$REPO_BR" add -q -B Main "$TMP_ROOT/wt_case_alias" HEAD~1 2>/dev/null; then
+            fail "reset through an alias of the active $storage branch"
+        fi
+        assert_eq "$(git -C "$REPO_BR" rev-parse HEAD)" "$MAIN_BEFORE" "active branch moved through alias"
+    done
+fi
 git -C "$REPO_BR" branch topic HEAD~1
 "$CLEFT_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/topic"
 assert_clean_worktree "$TMP_ROOT/topic" "implicit existing local branch checkout"

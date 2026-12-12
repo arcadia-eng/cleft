@@ -412,6 +412,26 @@ CLEFT_REF_COLD bool cleft_refs_is_symref(const char *common_dir, const char *ful
     return cleft_read_symref_joined(common_dir, full_ref, NULL, 0);
 }
 
+static CLEFT_REF_COLD bool same_ref(const char *dir, const char *held, const char *requested) {
+    if (strcmp(held, requested) == 0) {
+        return true;
+    }
+    struct stat a, b;
+    if (cleft_str_eq_ci(held, requested)) {
+        return cleft_joined_stat(dir, "head", &a, false) &&
+               cleft_joined_stat(dir, "HEAD", &b, false) &&
+               a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    }
+    for (const unsigned char *p = (const unsigned char *)requested; *p; p++) {
+        if (*p >= 128) {
+            return cleft_joined_stat(dir, requested, &a, false) &&
+                   cleft_joined_stat(dir, held, &b, false) &&
+                   a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+        }
+    }
+    return false;
+}
+
 static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *wt_gitdir, const char *name, const char *full_ref, int mode) {
     int *ep = &errno;
     *ep = 0;
@@ -428,7 +448,7 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *
                     break;
                 }
             }
-            hit = strcmp(cur, full_ref) == 0;
+            hit = same_ref(common_dir, cur, full_ref);
         }
         hit = hit || *ep == ENOMEM;
         free(cur);
@@ -440,11 +460,14 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *
     }
     bool ok = false;
     if (mode != 2 || buf[0] != '\0') {
-        const char *want = full_ref;
         if (mode == 2 && strncmp(buf, "refs/heads/", 11) != 0) {
-            want = strncmp(full_ref, "refs/heads/", 11) == 0 ? full_ref + 11 : NULL;
+            cleft_buf branch = {0};
+            ok = cleft_buf_appendf(&branch, "refs/heads/%s", buf) != CLEFT_OK ||
+                 same_ref(common_dir, branch.data, full_ref);
+            cleft_buf_free(&branch);
+        } else {
+            ok = same_ref(common_dir, buf, full_ref);
         }
-        ok = want != NULL && strcmp(buf, want) == 0;
     }
     free(buf);
     return ok;
@@ -468,7 +491,6 @@ static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *w
     if (urc != CLEFT_OK) {
         return urc == CLEFT_ERR_NOMEM;
     }
-    size_t rlen = strlen(full_ref);
     bool matched = false;
     size_t pos = 0;
     const uint8_t *lp = NULL;
@@ -482,7 +504,8 @@ static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *w
             line += 11;
             l -= 11;
         }
-        if (l == rlen && memcmp(line, full_ref, rlen) == 0) {
+        raw[(size_t)(line - (const char *)raw) + l] = '\0';
+        if (strncmp(line, "refs/", 5) == 0 && same_ref(common_dir, line, full_ref)) {
             matched = true;
             break;
         }

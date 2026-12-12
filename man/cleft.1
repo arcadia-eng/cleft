@@ -320,6 +320,9 @@ In-progress Git states
 or
 .IR BISECT_LOG )
 count as dirty.
+Cleft keeps worktrees without a commit to restore and worktrees that
+contain another registered checkout.
+Attic snapshots do not include ignored files.
 .SH ATTIC SUBCOMMANDS
 .TP
 .B list \fR[\fB\-\-json\fR]

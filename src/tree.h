@@ -32,6 +32,7 @@ typedef struct {
     cleft_entry_action action;
     uint16_t donor_wt_idx;
     const cleft_index_entry *donor_entry;
+    bool verify_donor;
     bool case_collision;
     bool has_stat;
     bool materialized;
