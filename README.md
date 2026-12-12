@@ -26,9 +26,15 @@ On APFS, XFS with reflinks, and Btrfs, Cleft can share the disk blocks of unchan
 
 ## Quick start
 
-| Method | Command |
+To install with Homebrew, add this repository as a tap first:
+
+```sh
+brew tap arcadia-eng/cleft https://github.com/arcadia-eng/cleft.git
+brew install arcadia-eng/cleft/cleft
+```
+
+| Other methods | Command |
 | --- | --- |
-| Homebrew (macOS / Linux) | `brew install arcadia-eng/cleft/cleft` |
 | Source (C23 compiler + make) | `make && sudo make install` |
 | Release binaries | [GitHub Releases](https://github.com/arcadia-eng/cleft/releases/latest) |
 | Nix flake | `nix profile install github:arcadia-eng/cleft` |
