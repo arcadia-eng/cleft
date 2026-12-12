@@ -29,7 +29,8 @@
 #define CLEFT_COLD_FN __attribute__((cold))
 #endif
 #define APFS_CHUNK_LIMIT 65536u
-#define APFS_MAX_CONCURRENT_CLONES 3u
+#define APFS_MAX_CONCURRENT_CLONES 1u
+#define APFS_MAX_FILE_CLONES 4
 #define APFS_BULK_BUFSZ 65536u
 #define APFS_SUB_BUFSZ (NAME_MAX * 2 + 2)
 #define APFS_LOCK_FLAGS (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND)
@@ -1499,11 +1500,19 @@ static CLEFT_COLD_FN int collect_cloneable_subtrees(int dst_root_fd, apfs_dir *d
     return CLEFT_OK;
 }
 
-static CLEFT_COLD_FN void pipeline_set_err_locked(darwin_pipeline_pool *p, int err) {
+static CLEFT_COLD_FN void pipeline_notify_locked(darwin_pipeline_pool *p, int err, size_t pushed, bool released_clone) {
     if (err != CLEFT_OK && p->err == CLEFT_OK) {
         p->err = err;
     }
-    pthread_cond_broadcast(&p->cv);
+    if (p->err == CLEFT_OK && p->c.cancel_flag != NULL && *p->c.cancel_flag != 0) {
+        p->err = CLEFT_ERR_SIGNAL;
+    }
+    bool producers_done = p->inflight[0] == 0 && p->inflight[1] == 0 && p->q_head[1] == p->q[1].count;
+    if (p->err != CLEFT_OK || producers_done || pushed > 1) {
+        pthread_cond_broadcast(&p->cv);
+    } else if (pushed == 1 || released_clone) {
+        pthread_cond_signal(&p->cv);
+    }
     pthread_mutex_unlock(&p->mu);
 }
 
@@ -1525,7 +1534,7 @@ static CLEFT_COLD_FN void pipeline_finish_vec(
         }
     }
     p->inflight[qi]--;
-    pipeline_set_err_locked(p, lrc);
+    pipeline_notify_locked(p, lrc, src->count, qi == 0);
     free(src->items);
 }
 
@@ -1541,7 +1550,8 @@ static void *darwin_pipeline_worker(void *arg) {
         pthread_mutex_lock(&p->mu);
         for (;;) {
             if (p->c.cancel_flag != NULL && *p->c.cancel_flag != 0 && p->err == CLEFT_OK) {
-                p->err = CLEFT_ERR_SIGNAL;
+                pipeline_notify_locked(p, CLEFT_ERR_SIGNAL, 0, false);
+                return NULL;
             }
             if (p->err != CLEFT_OK) {
                 goto stop;
@@ -1572,7 +1582,7 @@ static void *darwin_pipeline_worker(void *arg) {
             }
             if (p->inflight[1] == 0 && p->inflight[0] == 0) {
 stop:
-                pipeline_set_err_locked(p, CLEFT_OK);
+                pthread_mutex_unlock(&p->mu);
                 return NULL;
             }
             pthread_cond_wait(&p->cv, &p->mu);
@@ -1605,7 +1615,7 @@ stop:
                 int hrc = harvest_cloned_dir_rec(p, wa, -1, init_depth, task.dir);
                 if (hrc != CLEFT_OK) {
                     pthread_mutex_lock(&p->mu);
-                    pipeline_set_err_locked(p, hrc);
+                    pipeline_notify_locked(p, hrc, 0, false);
                     return NULL;
                 }
             }
@@ -2014,6 +2024,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
         size_t *pending = malloc(plan->count * sizeof(size_t));
         size_t pending_count = 0;
         size_t mat_count = 0;
+        size_t clone_count = 0;
         if (pending == NULL) {
             rc = CLEFT_ERR_NOMEM;
         }
@@ -2029,6 +2040,8 @@ CLEFT_COLD_FN int cleft_cow_materialize(
             } else {
                 pending[pending_count++] = i;
                 mat_count += (size_t)(te->action == CLEFT_ACT_MATERIALIZE);
+                clone_count += (size_t)(te->donor_entry != NULL &&
+                                        (te->action <= CLEFT_ACT_CLONE_OID || te->action == CLEFT_ACT_SYMLINK));
             }
         }
         if (rc == CLEFT_OK) {
@@ -2046,8 +2059,9 @@ CLEFT_COLD_FN int cleft_cow_materialize(
                 .err = CLEFT_OK
             };
             int fnw = pending_count < 16 ? 1 : (int)((pending_count + 3) / 4);
-            if (fnw > nw) {
-                fnw = nw;
+            int limit = clone_count > APFS_MAX_FILE_CLONES && nw > APFS_MAX_FILE_CLONES ? APFS_MAX_FILE_CLONES : nw;
+            if (fnw > limit) {
+                fnw = limit;
             }
             char *pbufs = malloc((size_t)fnw * CLEFT_PATH_MAX);
             if (pbufs == NULL) {
