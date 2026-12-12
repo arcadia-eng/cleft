@@ -172,68 +172,144 @@ static bool sha1_check_dv_pair(
     return true;
 }
 
-static void sha1_dc_make_dm(int type, int k, unsigned b, uint32_t dm[80]) {
-    uint32_t dw[85];
-    memset(dw, 0, sizeof(dw));
-    uint32_t bit = 1u << b;
-    dw[k + 20] = bit;
-    if (type == 2) {
-        dw[k + 6] = rotr32(bit, 1);
-        dw[k + 8] = rotr32(bit, 1);
+static const uint32_t sha1_dm_i_0[90] = {
+    0x04000010u, 0xe8000000u, 0x0800000cu, 0x18000000u, 0xb800000au, 0xc8000010u,
+    0x2c000010u, 0xf4000014u, 0xb4000008u, 0x08000000u, 0x9800000cu, 0xd8000010u,
+    0x08000010u, 0xb8000010u, 0x98000000u, 0x60000000u, 0x00000008u, 0xc0000000u,
+    0x90000014u, 0x10000010u, 0xb8000014u, 0x28000000u, 0x20000010u, 0x48000000u,
+    0x08000018u, 0x60000000u, 0x90000010u, 0xf0000010u, 0x90000008u, 0xc0000000u,
+    0x90000010u, 0xf0000010u, 0xb0000008u, 0x40000000u, 0x90000000u, 0xf0000010u,
+    0x90000018u, 0x60000000u, 0x90000010u, 0x90000010u, 0x90000000u, 0x80000000u,
+    0x00000010u, 0xa0000000u, 0x20000000u, 0xa0000000u, 0x20000010u, 0x00000000u,
+    0x20000010u, 0x20000000u, 0x00000010u, 0x20000000u, 0x00000010u, 0xa0000000u,
+    0x00000000u, 0x20000000u, 0x20000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000001u, 0x00000020u, 0x00000001u, 0x40000002u, 0x40000040u,
+    0x40000002u, 0x80000004u, 0x80000080u, 0x80000006u, 0x00000049u, 0x00000103u,
+    0x80000009u, 0x80000012u, 0x80000202u, 0x00000018u, 0x00000164u, 0x00000408u,
+    0x800000e6u, 0x8000004cu, 0x00000803u, 0x80000161u, 0x80000599u, 0x00001032u
+};
+
+static const uint32_t sha1_dm_i_2[84] = {
+    0x20000030u, 0x60000000u, 0xe000002au, 0x20000043u, 0xb0000040u, 0xd0000053u,
+    0xd0000022u, 0x20000000u, 0x60000032u, 0x60000043u, 0x20000040u, 0xe0000042u,
+    0x60000002u, 0x80000001u, 0x00000020u, 0x00000003u, 0x40000052u, 0x40000040u,
+    0xe0000052u, 0xa0000000u, 0x80000040u, 0x20000001u, 0x20000060u, 0x80000001u,
+    0x40000042u, 0xc0000043u, 0x40000022u, 0x00000003u, 0x40000042u, 0xc0000043u,
+    0xc0000022u, 0x00000001u, 0x40000002u, 0xc0000043u, 0x40000062u, 0x80000001u,
+    0x40000042u, 0x40000042u, 0x40000002u, 0x00000002u, 0x00000040u, 0x80000002u,
+    0x80000000u, 0x80000002u, 0x80000040u, 0x00000000u, 0x80000040u, 0x80000000u,
+    0x00000040u, 0x80000000u, 0x00000040u, 0x80000002u, 0x00000000u, 0x80000000u,
+    0x80000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000004u,
+    0x00000080u, 0x00000004u, 0x00000009u, 0x00000101u, 0x00000009u, 0x00000012u,
+    0x00000202u, 0x0000001au, 0x00000124u, 0x0000040cu, 0x00000026u, 0x0000004au,
+    0x0000080au, 0x00000060u, 0x00000590u, 0x00001020u, 0x0000039au, 0x00000132u
+};
+
+static const uint32_t sha1_dm_ii_0[93] = {
+    0x2400001cu, 0x26000014u, 0x2600001au, 0x00000010u, 0x0400001cu, 0xcc000014u,
+    0x0c000002u, 0xc0000010u, 0xb400001cu, 0x3c000004u, 0xbc00001au, 0x20000010u,
+    0x2400001cu, 0xec000014u, 0x0c000002u, 0xc0000010u, 0xb400001cu, 0x2c000004u,
+    0xbc000018u, 0xb0000010u, 0x0000000cu, 0xb8000010u, 0x08000018u, 0x78000010u,
+    0x08000014u, 0x70000010u, 0xb800001cu, 0xe8000000u, 0xb0000004u, 0x58000010u,
+    0xb000000cu, 0x48000000u, 0xb0000000u, 0xb8000010u, 0x98000010u, 0xa0000000u,
+    0x00000000u, 0x00000000u, 0x20000000u, 0x80000000u, 0x00000010u, 0x00000000u,
+    0x20000010u, 0x20000000u, 0x00000010u, 0x60000000u, 0x00000018u, 0xe0000000u,
+    0x90000000u, 0x30000010u, 0xb0000000u, 0x20000000u, 0x20000000u, 0xa0000000u,
+    0x00000010u, 0x80000000u, 0x20000000u, 0x20000000u, 0x20000000u, 0x80000000u,
+    0x00000010u, 0x00000000u, 0x20000010u, 0xa0000000u, 0x00000000u, 0x20000000u,
+    0x20000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000001u, 0x00000020u, 0x00000001u, 0x40000002u, 0x40000041u,
+    0x40000022u, 0x80000005u, 0xc0000082u, 0xc0000046u, 0x4000004bu, 0x80000107u,
+    0x00000089u, 0x00000014u, 0x8000024bu, 0x0000011bu, 0x8000016du, 0x8000041au,
+    0x000002e4u, 0x80000054u, 0x00000967u
+};
+
+static const uint32_t sha1_dm_ii_2[85] = {
+    0x00000043u, 0xd0000072u, 0xf0000010u, 0xf000006au, 0x80000040u, 0x90000070u,
+    0xb0000053u, 0x30000008u, 0x00000043u, 0xd0000072u, 0xb0000010u, 0xf0000062u,
+    0xc0000042u, 0x00000030u, 0xe0000042u, 0x20000060u, 0xe0000041u, 0x20000050u,
+    0xc0000041u, 0xe0000072u, 0xa0000003u, 0xc0000012u, 0x60000041u, 0xc0000032u,
+    0x20000001u, 0xc0000002u, 0xe0000042u, 0x60000042u, 0x80000002u, 0x00000000u,
+    0x00000000u, 0x80000000u, 0x00000002u, 0x00000040u, 0x00000000u, 0x80000040u,
+    0x80000000u, 0x00000040u, 0x80000001u, 0x00000060u, 0x80000003u, 0x40000002u,
+    0xc0000040u, 0xc0000002u, 0x80000000u, 0x80000000u, 0x80000002u, 0x00000040u,
+    0x00000002u, 0x80000000u, 0x80000000u, 0x80000000u, 0x00000002u, 0x00000040u,
+    0x00000000u, 0x80000040u, 0x80000002u, 0x00000000u, 0x80000000u, 0x80000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000004u, 0x00000080u, 0x00000004u, 0x00000009u, 0x00000105u, 0x00000089u,
+    0x00000016u, 0x0000020bu, 0x0000011bu, 0x0000012du, 0x0000041eu, 0x00000224u,
+    0x00000050u, 0x0000092eu, 0x0000046cu, 0x000005b6u, 0x0000106au, 0x00000b90u,
+    0x00000152u
+};
+
+enum {
+    SHA1_DC_K_BASE = 42,
+    SHA1_DC_K_COUNT = 17,
+    SHA1_DC_I_0 = 0,
+    SHA1_DC_I_2 = SHA1_DC_K_COUNT,
+    SHA1_DC_II_0 = 2 * SHA1_DC_K_COUNT,
+    SHA1_DC_II_2 = 3 * SHA1_DC_K_COUNT
+};
+
+uint64_t cleft_sha1_dc_mask(const uint32_t w[80]);
+const uint32_t *cleft_sha1_dc_schedule(int candidate, int *step);
+
+uint64_t cleft_sha1_dc_mask(const uint32_t w[80]) {
+    uint32_t x[25];
+    for (int t = 57; t < 77; t++) {
+        x[t - 57] = w[t] ^ (w[t + 1] >> 5);
     }
-    for (int i = k + 16; i < 80; i++) {
-        dw[i + 5] = rotl32(dw[i + 2] ^ dw[i - 3] ^ dw[i - 9] ^ dw[i - 11], 1);
+    for (int t = 77; t <= 81; t++) {
+        x[t - 57] = UINT32_MAX;
     }
-    for (int i = k - 1; i >= -5; i--) {
-        dw[i + 5] = rotr32(dw[i + 21], 1) ^ dw[i + 18] ^ dw[i + 13] ^ dw[i + 7];
+
+    uint64_t mask = 0;
+    for (int i = SHA1_DC_K_COUNT - 1; i >= 0; i--) {
+        uint32_t common = x[i] & (x[i + 3] >> 1) & (x[i + 6] >> 2) & (x[i + 8] >> 1);
+        uint32_t type_ii = common & x[i + 4] & (x[i + 7] >> 1);
+        mask = (mask << 1)
+            | ((uint64_t)(common & 1u) << SHA1_DC_I_0)
+            | ((uint64_t)(common & 4u) << (SHA1_DC_I_2 - 2))
+            | ((uint64_t)(type_ii & 1u) << SHA1_DC_II_0)
+            | ((uint64_t)(type_ii & 4u) << (SHA1_DC_II_2 - 2));
     }
-    for (int i = 0; i < 80; i++) {
-        dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^
-                rotl32(dw[i + 2] ^ dw[i + 1] ^ dw[i], 30);
-    }
+    return mask & ((UINT64_C(0x7ff) << SHA1_DC_I_0)
+                 | (UINT64_C(0x1f0) << SHA1_DC_I_2)
+                 | (UINT64_C(0x1fff8) << SHA1_DC_II_0)
+                 | (UINT64_C(0x390) << SHA1_DC_II_2));
 }
 
-static bool sha1_dc_ubc_pass(int type, int k, unsigned b, const uint32_t w[80]) {
-    static const uint8_t k_ubc[6] = {15, 50, 147, 85, 182, 55};
-    for (size_t i = 0; i < 6; i++) {
-        uint8_t e = k_ubc[i];
-        int t = k + (int)(e & 31u);
-        if ((e & 0x80u) != 0u && type != 2) {
-            continue;
-        }
-        if (t + 1 < 78) {
-            unsigned sh = b + ((unsigned)(e >> 5) & 3u);
-            if ((((w[t] >> sh) ^ (w[t + 1] >> (sh + 5))) & 1u) == 0u) {
-                return false;
-            }
-        }
+const uint32_t *cleft_sha1_dc_schedule(int candidate, int *step) {
+    int k = SHA1_DC_K_BASE + candidate % SHA1_DC_K_COUNT;
+    *step = k + (candidate < SHA1_DC_II_0 ? 10 : 12);
+    if (candidate < SHA1_DC_I_2) {
+        return sha1_dm_i_0 + (52 - k);
     }
-    return true;
+    if (candidate < SHA1_DC_II_0) {
+        return sha1_dm_i_2 + (50 - k);
+    }
+    if (candidate < SHA1_DC_II_2) {
+        return sha1_dm_ii_0 + (58 - k);
+    }
+    return sha1_dm_ii_2 + (51 - k);
 }
 
 static bool sha1_dc_check_block(
     const uint32_t ihv_out[5],
     const sha1_dc_trace *trace
 ) {
-    const uint32_t *w = trace->w;
-    static const uint8_t k_ranges[5][3] = {
-        {0, 42, 52}, {1, 46, 50}, {2, 45, 58}, {3, 46, 46}, {3, 49, 51}
-    };
-    for (size_t i = 0; i < 5; i++) {
-        int type = (int)(k_ranges[i][0] >> 1) + 1;
-        unsigned b = (unsigned)(k_ranges[i][0] & 1u) * 2u;
-        for (int k = k_ranges[i][1]; k <= k_ranges[i][2]; k++) {
-            if (!sha1_dc_ubc_pass(type, k, b, w)) {
-                continue;
-            }
-            uint32_t dm[80];
-            sha1_dc_make_dm(type, k, b, dm);
-            int step_t = type == 1 ? (k + 10) : (k + 12);
-            const uint32_t *a = trace->a_desc + (SHA1_DC_LAST_A - step_t);
-            uint32_t mid[5] = {a[0], a[1], rotr32(a[2], 2), rotr32(a[3], 2), rotr32(a[4], 2)};
-            if (sha1_check_dv_pair(ihv_out, mid, w, step_t, dm)) {
-                return true;
-            }
+    uint64_t mask = cleft_sha1_dc_mask(trace->w);
+    while (mask != 0) {
+        int candidate = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        int step;
+        const uint32_t *dm = cleft_sha1_dc_schedule(candidate, &step);
+        const uint32_t *a = trace->a_desc + (SHA1_DC_LAST_A - step);
+        uint32_t mid[5] = {a[0], a[1], rotr32(a[2], 2), rotr32(a[3], 2), rotr32(a[4], 2)};
+        if (sha1_check_dv_pair(ihv_out, mid, trace->w, step, dm)) {
+            return true;
         }
     }
     return false;
