@@ -1713,13 +1713,19 @@ static __attribute__((noinline)) int materialize_odb_entry_darwin(cleft_odb *odb
 }
 
 typedef struct {
+    size_t next;
+    size_t end;
+    size_t batch;
+} darwin_file_queue;
+
+typedef struct {
     darwin_common_ctx c;
     cleft_odb *odb;
     int *donor_root_fds;
     size_t donor_count;
     const size_t *pending_indices;
-    size_t pending_count;
-    size_t next_idx;
+    darwin_file_queue clones;
+    darwin_file_queue writes;
     int err;
 } darwin_pool_ctx;
 
@@ -1727,6 +1733,7 @@ typedef struct {
     darwin_worker_stats local_stats;
     darwin_pool_ctx *pool;
     char *path_buf;
+    darwin_file_queue *queue;
 } darwin_worker_arg;
 
 static CLEFT_COLD_FN bool try_clone_verified_entry(const darwin_pool_ctx *pool, char *path_buf, cleft_target_entry *te, bool is_sym) {
@@ -1819,6 +1826,7 @@ next_p: ;
 static void *darwin_file_worker(void *arg) {
     darwin_worker_arg *wa = (darwin_worker_arg *)arg;
     darwin_pool_ctx *pool = wa->pool;
+    darwin_file_queue *queue = wa->queue;
     for (;;) {
         if (pool->c.cancel_flag != NULL && *pool->c.cancel_flag != 0) {
             __atomic_store_n(&pool->err, CLEFT_ERR_SIGNAL, __ATOMIC_RELEASE);
@@ -1827,13 +1835,17 @@ static void *darwin_file_worker(void *arg) {
         if (__atomic_load_n(&pool->err, __ATOMIC_ACQUIRE) != CLEFT_OK) {
             break;
         }
-        size_t start = __atomic_fetch_add(&pool->next_idx, 4, __ATOMIC_RELAXED);
-        if (start >= pool->pending_count) {
-            break;
+        size_t start = __atomic_fetch_add(&queue->next, queue->batch, __ATOMIC_RELAXED);
+        if (start >= queue->end) {
+            if (queue == &pool->writes) {
+                break;
+            }
+            queue = &pool->writes;
+            continue;
         }
-        size_t end = start + 4;
-        if (end > pool->pending_count) {
-            end = pool->pending_count;
+        size_t end = start + queue->batch;
+        if (end > queue->end) {
+            end = queue->end;
         }
         for (size_t k = start; k < end; k++) {
             cleft_target_entry *te = &pool->c.plan->entries[pool->pending_indices[k]];
@@ -1846,21 +1858,17 @@ static void *darwin_file_worker(void *arg) {
                 wa->local_stats.gitlink_entries++;
                 continue;
             }
-            if (te->action == CLEFT_ACT_SYMLINK && pool->c.cfg->symlinks &&
-                try_clone_verified_entry(pool, wa->path_buf, te, true)) {
-                wa->local_stats.symlink_files++;
-                continue;
-            }
-            if (te->action <= CLEFT_ACT_CLONE_OID &&
-                try_clone_verified_entry(pool, wa->path_buf, te, false)) {
-                wa->local_stats.cloned_files++;
-                if (te->action == CLEFT_ACT_CLONE_OID) {
-                    wa->local_stats.oid_donor_matches++;
+            bool is_sym = te->action == CLEFT_ACT_SYMLINK && pool->c.cfg->symlinks;
+            if (queue == &pool->clones && try_clone_verified_entry(pool, wa->path_buf, te, is_sym)) {
+                if (is_sym) {
+                    wa->local_stats.symlink_files++;
+                } else {
+                    wa->local_stats.cloned_files++;
+                    wa->local_stats.oid_donor_matches += (uint64_t)(te->action == CLEFT_ACT_CLONE_OID);
                 }
                 continue;
             }
-            int rc = materialize_odb_entry_darwin(pool->odb, pool->c.dst_root_fd, te, &wa->local_stats,
-                                                  te->action == CLEFT_ACT_SYMLINK && pool->c.cfg->symlinks);
+            int rc = materialize_odb_entry_darwin(pool->odb, pool->c.dst_root_fd, te, &wa->local_stats, is_sym);
             if (rc != CLEFT_OK) {
                 __atomic_store_n(&pool->err, rc, __ATOMIC_RELEASE);
                 break;
@@ -1986,32 +1994,32 @@ CLEFT_COLD_FN int cleft_cow_materialize(
                 stats->skipped_sparse_files++;
             } else if (te->action == CLEFT_ACT_ATTR_CHECKOUT) {
                 stats->attr_fallback_files++;
+            } else if (te->donor_entry != NULL && (te->action <= CLEFT_ACT_CLONE_OID ||
+                       (te->action == CLEFT_ACT_SYMLINK && cfg->symlinks))) {
+                clone_count++;
+                pending[plan->count - clone_count] = i;
             } else {
                 pending[pending_count++] = i;
                 mat_count += (size_t)(te->action == CLEFT_ACT_MATERIALIZE);
-                clone_count += (size_t)(te->donor_entry != NULL &&
-                                        (te->action <= CLEFT_ACT_CLONE_OID || te->action == CLEFT_ACT_SYMLINK));
             }
         }
         if (rc == CLEFT_OK) {
             dedups = extract_darwin_dedups(plan, pending, &pending_count, mat_count, &dedup_count);
         }
-        if (rc == CLEFT_OK && pending_count > 0) {
+        if (rc == CLEFT_OK && (pending_count > 0 || clone_count > 0)) {
             darwin_pool_ctx pool = {
                 .c = cctx,
                 .odb = odb,
                 .donor_root_fds = donor_root_fds,
                 .donor_count = donor_count,
                 .pending_indices = pending,
-                .pending_count = pending_count,
-                .next_idx = 0,
+                .clones = {plan->count - clone_count, plan->count, 1},
+                .writes = {0, pending_count, pending_count < (size_t)nw * 4 ? 1u : 4u},
                 .err = CLEFT_OK
             };
-            int fnw = pending_count < 16 ? 1 : (int)((pending_count + 3) / 4);
-            int limit = clone_count > APFS_MAX_FILE_CLONES && nw > APFS_MAX_FILE_CLONES ? APFS_MAX_FILE_CLONES : nw;
-            if (fnw > limit) {
-                fnw = limit;
-            }
+            size_t clone_workers = clone_count < APFS_MAX_FILE_CLONES ? clone_count : APFS_MAX_FILE_CLONES;
+            size_t jobs = clone_workers + pending_count;
+            int fnw = jobs < (size_t)nw ? (int)jobs : nw;
             char *pbufs = malloc((size_t)fnw * CLEFT_PATH_MAX);
             if (pbufs == NULL) {
                 rc = CLEFT_ERR_NOMEM;
@@ -2020,6 +2028,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
                 memset(wargs, 0, sizeof(wargs));
                 for (int t = 0; t < fnw; t++) {
                     wargs[t].pool = &pool;
+                    wargs[t].queue = (size_t)t < clone_workers ? &pool.clones : &pool.writes;
                     wargs[t].path_buf = pbufs + (size_t)t * CLEFT_PATH_MAX;
                 }
                 run_darwin_workers(fnw, darwin_file_worker, wargs, sizeof(wargs[0]), stats);
