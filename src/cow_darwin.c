@@ -43,6 +43,7 @@ typedef struct {
     uint32_t access_mask;
     uint32_t dir_entry_count;
     bool has_dir_entry_count;
+    bool has_file_stat;
     struct stat st;
     char name[NAME_MAX + 1];
 } bulk_entry;
@@ -123,17 +124,17 @@ static __attribute__((noinline)) bool parse_bulk_record(const uint8_t *rec, size
         }
         attrreference_t ref;
         memcpy(&ref, p, sizeof(ref));
-        const uint8_t *np = p + ref.attr_dataoffset;
-        if (np < rec || np >= end || ref.attr_length == 0) {
+        if (ref.attr_dataoffset < 0 || ref.attr_dataoffset >= end - p || ref.attr_length == 0) {
             return false;
         }
+        const uint8_t *np = p + ref.attr_dataoffset;
         size_t nlen = ref.attr_length;
         if (nlen > (size_t)(end - np)) {
-            nlen = (size_t)(end - np);
+            return false;
         }
         size_t copy_len = strnlen((const char *)np, nlen);
-        if (copy_len > NAME_MAX) {
-            copy_len = NAME_MAX;
+        if (copy_len == 0 || copy_len > NAME_MAX || copy_len == nlen) {
+            return false;
         }
         memcpy(out->name, np, copy_len);
         out->name[copy_len] = '\0';
@@ -175,11 +176,14 @@ static __attribute__((noinline)) bool parse_bulk_record(const uint8_t *rec, size
         off_t dl = 0;
         memcpy(&dl, p, sizeof(off_t));
         out->st.st_size = dl > 0 ? dl : 0;
+        uint32_t required = k_bulk_al.commonattr & ~(uint32_t)ATTR_CMN_RETURNED_ATTRS;
+        out->has_file_stat = dl >= 0 && (ret.commonattr & required) == required;
     }
     static const uint16_t k_vt[6] = {0, S_IFREG, S_IFDIR, 0, 0, S_IFLNK};
     mode_t ft = out->objtype < 6 ? k_vt[out->objtype] : 0;
     out->st.st_mode = (mode_t)(ft | (out->access_mask & 07777u));
-    return true;
+    out->st.st_flags = out->bsd_flags;
+    return out->name[0] != '\0' && out->objtype != VNON;
 }
 
 static CLEFT_COLD_FN int probe_same_dev(const char *donor_dir, const char *dest_parent_dir) {
@@ -623,9 +627,13 @@ static bool bulk_dir_walk(
         seen += n;
         size_t off = 0;
         for (int r = 0; r < n; r++) {
+            if (off > APFS_BULK_BUFSZ - sizeof(uint32_t)) {
+                return false;
+            }
             uint32_t rec_len = 0;
             memcpy(&rec_len, bulk_buf + off, sizeof(rec_len));
-            if (!parse_bulk_record(bulk_buf + off, rec_len, be) || !cb(be, ctx)) {
+            if (rec_len > APFS_BULK_BUFSZ - off ||
+                !parse_bulk_record(bulk_buf + off, rec_len, be) || !cb(be, ctx)) {
                 return false;
             }
             off += rec_len;
@@ -1104,16 +1112,16 @@ static CLEFT_COLD_FN int rm_rf_rel(char *buf, const char *dest_root, const char 
 }
 
 #define VF_IS_REG       1u
-#define VF_CHECK_DONOR  2u
-#define VF_ALREADY_FAIL 4u
+#define VF_ALREADY_FAIL 2u
 
-static __attribute__((noinline)) int verify_and_finalize_cloned(
+static __attribute__((noinline)) bool verify_and_finalize_cloned(
     const darwin_common_ctx *ctx,
     char *path_buf,
     int fd_base,
     const char *rel,
     cleft_target_entry *te,
-    unsigned vflags
+    unsigned vflags,
+    const bulk_entry *be
 ) {
     bool is_reg = (vflags & VF_IS_REG) != 0;
     bool existed = false;
@@ -1151,8 +1159,10 @@ static __attribute__((noinline)) int verify_and_finalize_cloned(
             goto bad;
         }
     } else {
-        if (!lstat_at(fd_base, rel, st)) {
-            return 0;
+        if (be != NULL && be->has_file_stat) {
+            *st = be->st;
+        } else if (!lstat_at(fd_base, rel, st)) {
+            return false;
         }
         existed = true;
         has_st = true;
@@ -1163,12 +1173,12 @@ static __attribute__((noinline)) int verify_and_finalize_cloned(
             cleft_oid got;
             ssize_t llen = S_ISLNK(st->st_mode) ? readlinkat(fd_base, rel, path_buf, CLEFT_PATH_MAX) : -1;
             if (llen < 0 || (size_t)llen >= CLEFT_PATH_MAX ||
-                ((vflags & VF_CHECK_DONOR) != 0 && (off_t)llen != st->st_size) ||
+                (be != NULL && (off_t)llen != st->st_size) ||
                 cleft_hash_git_object(ctx->cfg->hash_alg, "blob", path_buf, (size_t)llen, true, &got) != CLEFT_OK ||
                 !cleft_oid_eq(&got, &te->oid)) {
                 goto bad;
             }
-        } else if ((vflags & VF_CHECK_DONOR) != 0) {
+        } else if (be != NULL) {
             const cleft_index_entry *de = te->donor_entry;
             if (de == NULL || (is_reg ? !S_ISREG(st->st_mode) : !S_ISLNK(st->st_mode)) ||
                 (((uint64_t)st->st_size ^ (uint64_t)de->file_size) |
@@ -1211,11 +1221,11 @@ static __attribute__((noinline)) int verify_and_finalize_cloned(
         goto bad;
     }
     te->has_stat = true;
-    return 2;
+    return true;
 
 bad:
-    if (!existed) {
-        return 0;
+    if (!existed || be != NULL) {
+        return false;
     }
     if (has_st && S_ISDIR(st->st_mode)) {
         (void)rm_rf_rel(path_buf, ctx->dest_root, te->path, NULL);
@@ -1225,38 +1235,7 @@ bad:
         }
         (void)unlinkat(fd_base, rel, 0);
     }
-    return 1;
-}
-
-static bool harvest_cloned_entry(
-    const darwin_pipeline_pool *p,
-    darwin_pipeline_worker_arg *wa,
-    int fd_base,
-    const char *rel,
-    cleft_target_entry *te
-) {
-    if (te->has_stat) {
-        return true;
-    }
-    bool is_reg = te->action == CLEFT_ACT_CLONE_PATH;
-    if (!is_reg && !(te->action == CLEFT_ACT_SYMLINK && te->donor_entry != NULL)) {
-        return false;
-    }
-    int r = verify_and_finalize_cloned(&p->c, wa->path_buf, fd_base, rel, te,
-                                       (unsigned)is_reg | VF_CHECK_DONOR);
-    if (r == 2) {
-        if (is_reg) {
-            wa->local_stats.cloned_files++;
-        } else {
-            wa->local_stats.symlink_files++;
-        }
-        return true;
-    }
-    if (is_reg) {
-        te->action = CLEFT_ACT_MATERIALIZE;
-    }
-    te->donor_entry = NULL;
-    return r != 0;
+    return false;
 }
 
 static CLEFT_COLD_FN void unmark_subtree_cloned(apfs_dir *d) {
@@ -1268,61 +1247,74 @@ static CLEFT_COLD_FN void unmark_subtree_cloned(apfs_dir *d) {
 
 typedef struct {
     int dirfd;
-    cleft_plan *plan;
+    darwin_pipeline_worker_arg *wa;
     const apfs_dir *d;
     str_vec rm;
     int rc;
-} prune_cb_ctx;
+    size_t accepted;
+} harvest_cb_ctx;
 
-static CLEFT_COLD_FN bool prune_entry_cb(const bulk_entry *be, void *vctx) {
-    prune_cb_ctx *c = (prune_cb_ctx *)vctx;
+static bool harvest_entry_cb(const bulk_entry *be, void *vctx) {
+    harvest_cb_ctx *c = vctx;
+    darwin_pipeline_worker_arg *wa = c->wa;
+    const darwin_common_ctx *ctx = &wa->pool->c;
     bool is_dir = be->objtype == VDIR;
-    void *ent = find_dir_entry(c->plan, c->d, !is_dir, be->name);
-    bool keep = ent != NULL && (is_dir ? (((const apfs_dir *)ent)->flags & APFS_F_CLONED) != 0
-                                       : ((const cleft_target_entry *)ent)->has_stat);
-    if (!keep) {
-        if (!is_dir) {
-            (void)clear_flags_at(c->dirfd, be->name, be->bsd_flags, UF_IMMUTABLE | UF_APPEND);
+    void *ent = find_dir_entry(ctx->plan, c->d, !is_dir, be->name);
+    if (is_dir) {
+        if (ent != NULL && (((const apfs_dir *)ent)->flags & APFS_F_CLONED) != 0) {
+            return true;
         }
-        c->rc = apfs_strlist_push(&c->rm, be->name);
-        return c->rc == CLEFT_OK;
-    }
-    return true;
-}
-
-static CLEFT_COLD_FN int prune_cloned_dir(
-    const darwin_common_ctx *ctx,
-    darwin_pipeline_worker_arg *wa,
-    int dirfd,
-    int parent_fd,
-    int depth,
-    const apfs_dir *d
-) {
-    int fd = dirfd >= 0 ? dirfd : open_apfs_dirfd(ctx->dst_root_fd, parent_fd, depth, ctx->max_depth, d);
-    if (fd < 0) {
-        return CLEFT_ERR_IO;
-    }
-    int rc = CLEFT_OK;
-    if (lseek(fd, 0, SEEK_SET) < 0) {
-        rc = CLEFT_ERR_IO;
     } else {
-        prune_cb_ctx c = {fd, ctx->plan, d, {NULL, 0, 0}, CLEFT_OK};
-        if (!bulk_dir_walk(fd, false, wa->bulk_buf, &wa->be, -1, prune_entry_cb, &c) && c.rc == CLEFT_OK) {
-            c.rc = CLEFT_ERR_IO;
-        }
-        for (size_t i = 0; c.rc == CLEFT_OK && i < c.rm.count; i++) {
-            int rrc = rm_rf_rel(wa->path_buf, ctx->dest_root, d->rel_path, c.rm.items[i]);
-            if (rrc != CLEFT_OK) {
-                c.rc = rrc == CLEFT_ERR_FORMAT ? CLEFT_ERR_FORMAT : CLEFT_ERR_IO;
+        cleft_target_entry *te = ent;
+        if (te != NULL) {
+            if (te->has_stat) {
+                return true;
+            }
+            bool reg = te->action == CLEFT_ACT_CLONE_PATH;
+            bool sym = te->action == CLEFT_ACT_SYMLINK && te->donor_entry != NULL;
+            if (((reg && be->objtype == VREG) || (sym && be->objtype == VLNK)) &&
+                verify_and_finalize_cloned(ctx, wa->path_buf, c->dirfd, be->name, te, (unsigned)reg, be)) {
+                c->accepted++;
+                if (reg) {
+                    wa->local_stats.cloned_files++;
+                } else {
+                    wa->local_stats.symlink_files++;
+                }
+                return true;
             }
         }
-        free_strlist(&c.rm);
-        rc = c.rc;
+        (void)clear_flags_at(c->dirfd, be->name, be->bsd_flags, UF_IMMUTABLE | UF_APPEND);
     }
-    if (dirfd < 0) {
-        close(fd);
+    c->rc = apfs_strlist_push(&c->rm, be->name);
+    return c->rc == CLEFT_OK;
+}
+
+static int harvest_dir_entries(darwin_pipeline_worker_arg *wa, int fd, const apfs_dir *d) {
+    const darwin_common_ctx *ctx = &wa->pool->c;
+    harvest_cb_ctx c = {.dirfd = fd, .wa = wa, .d = d, .rc = CLEFT_OK};
+    if (!bulk_dir_walk(fd, false, wa->bulk_buf, &wa->be, -1, harvest_entry_cb, &c) && c.rc == CLEFT_OK) {
+        c.rc = CLEFT_ERR_IO;
     }
-    return rc;
+    for (size_t i = 0; c.rc == CLEFT_OK && i < c.rm.count; i++) {
+        int rrc = rm_rf_rel(wa->path_buf, ctx->dest_root, d->rel_path, c.rm.items[i]);
+        if (rrc != CLEFT_OK) {
+            c.rc = rrc == CLEFT_ERR_FORMAT ? CLEFT_ERR_FORMAT : CLEFT_ERR_IO;
+        }
+    }
+    free_strlist(&c.rm);
+    if (c.rc != CLEFT_OK || c.accepted == d->file_count) {
+        return c.rc;
+    }
+    for (size_t i = 0; i < d->file_count; i++) {
+        cleft_target_entry *te = &ctx->plan->entries[d->file_indices[i]];
+        if (!te->has_stat && (te->action == CLEFT_ACT_CLONE_PATH || te->action == CLEFT_ACT_SYMLINK)) {
+            if (te->action == CLEFT_ACT_CLONE_PATH) {
+                te->action = CLEFT_ACT_MATERIALIZE;
+            }
+            te->donor_entry = NULL;
+        }
+    }
+    return CLEFT_OK;
 }
 
 static int harvest_cloned_dir_rec(
@@ -1335,77 +1327,28 @@ static int harvest_cloned_dir_rec(
     if ((d->flags & APFS_F_CLONED) == 0) {
         return CLEFT_OK;
     }
+    int dirfd = open_apfs_dirfd(p->c.dst_root_fd, parent_fd, depth, p->c.max_depth, d);
+    if (dirfd < 0) {
+        if (errno == ENOENT) {
+            unmark_subtree_cloned(d);
+            return CLEFT_OK;
+        }
+        return CLEFT_ERR_IO;
+    }
     struct stat dst_st;
-    int dirfd = -1;
-    int rc = CLEFT_OK;
-    bool leaf_fast = false;
-    if (parent_fd >= 0 && d->child_count == 0 && d->file_count <= 3) {
-        if (!lstat_at(parent_fd, d->name, &dst_st)) {
-            goto open_fail;
-        }
-        if (S_ISDIR(dst_st.st_mode) && (dst_st.st_flags & (APFS_LOCK_FLAGS | APFS_USER_CLEAR_FLAGS)) == 0) {
-            if ((dst_st.st_mode & 07777u) != p->c.target_dir_mode &&
-                fchmodat(parent_fd, d->name, p->c.target_dir_mode, 0) != 0) {
-                return CLEFT_ERR_IO;
-            }
-            leaf_fast = true;
-        }
+    if (fstat(dirfd, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode) ||
+        (dst_st.st_flags & (SF_IMMUTABLE | SF_APPEND)) != 0 ||
+        ((dst_st.st_flags & APFS_USER_CLEAR_FLAGS) != 0 &&
+         fchflags(dirfd, dst_st.st_flags & ~(uint32_t)APFS_USER_CLEAR_FLAGS) != 0) ||
+        ((dst_st.st_mode & 07777u) != p->c.target_dir_mode && fchmod(dirfd, p->c.target_dir_mode) != 0)) {
+        close(dirfd);
+        return CLEFT_ERR_IO;
     }
-    if (!leaf_fast) {
-        dirfd = open_apfs_dirfd(p->c.dst_root_fd, parent_fd, depth, p->c.max_depth, d);
-        if (dirfd < 0) {
-open_fail:
-            if (errno == ENOENT) {
-                unmark_subtree_cloned(d);
-                return CLEFT_OK;
-            }
-            return CLEFT_ERR_IO;
-        }
-        if (fstat(dirfd, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode) ||
-            (dst_st.st_flags & (SF_IMMUTABLE | SF_APPEND)) != 0 ||
-            ((dst_st.st_flags & APFS_USER_CLEAR_FLAGS) != 0 &&
-             fchflags(dirfd, dst_st.st_flags & ~(uint32_t)APFS_USER_CLEAR_FLAGS) != 0) ||
-            ((dst_st.st_mode & 07777u) != p->c.target_dir_mode && fchmod(dirfd, p->c.target_dir_mode) != 0)) {
-            rc = CLEFT_ERR_IO;
-            goto done;
-        }
+    ssize_t xsz = listxattr_any(dirfd, NULL, NULL, 0);
+    if (xsz > 0) {
+        (void)cleft_darwin_xattrs_op(dirfd, NULL, xsz, true, false);
     }
-    const char *xpath = (leaf_fast && join_path_buf(wa->path_buf, CLEFT_PATH_MAX, p->c.dest_root, p->c.dest_root_len, d->rel_path, d->rel_len) > 0)
-        ? wa->path_buf : NULL;
-    if (dirfd >= 0 || xpath != NULL) {
-        ssize_t xsz = listxattr_any(dirfd, xpath, NULL, 0);
-        if (xsz > 0) {
-            (void)cleft_darwin_xattrs_op(dirfd, xpath, xsz, true, false);
-        }
-    }
-
-    int fd_base = leaf_fast ? parent_fd : dirfd;
-    uint64_t present = 0;
-    for (size_t i = 0; i < d->file_count; i++) {
-        cleft_target_entry *te = &p->c.plan->entries[d->file_indices[i]];
-        size_t blen = 0;
-        const char *rel = te_base_name(te, &blen);
-        if (leaf_fast) {
-            if (join_path_buf(wa->sub_buf, APFS_SUB_BUFSZ, d->name, d->name_len, rel, blen) == 0) {
-                continue;
-            }
-            rel = wa->sub_buf;
-        }
-        if (harvest_cloned_entry(p, wa, fd_base, rel, te)) {
-            present++;
-        }
-    }
-    for (size_t i = 0; i < d->child_count; i++) {
-        if ((d->children[i]->flags & APFS_F_CLONED) != 0) {
-            present++;
-        }
-    }
-    uint64_t initial_ec = (dst_st.st_nlink >= 2 && dst_st.st_nlink < 65535)
-        ? (uint64_t)(dst_st.st_nlink - 2)
-        : UINT64_MAX;
-    if ((d->flags & APFS_F_HAS_UNLINKS) != 0 || initial_ec != present) {
-        rc = prune_cloned_dir(&p->c, wa, dirfd, parent_fd, depth, d);
-    }
+    int rc = harvest_dir_entries(wa, dirfd, d);
     if (rc == CLEFT_OK && depth >= 0 && d->child_count > 0) {
         int child_pfd = depth + 1 < p->c.max_depth ? dirfd : -1;
         if (child_pfd < 0) {
@@ -1424,10 +1367,16 @@ open_fail:
             }
         }
         if (rc == CLEFT_OK && child_missing) {
-            rc = prune_cloned_dir(&p->c, wa, dirfd, parent_fd, depth, d);
+            if (dirfd < 0) {
+                dirfd = open_apfs_dirfd(p->c.dst_root_fd, parent_fd, depth, p->c.max_depth, d);
+            } else if (lseek(dirfd, 0, SEEK_SET) < 0) {
+                rc = CLEFT_ERR_IO;
+            }
+            if (rc == CLEFT_OK) {
+                rc = dirfd < 0 ? CLEFT_ERR_IO : harvest_dir_entries(wa, dirfd, d);
+            }
         }
     }
-done:
     if (dirfd >= 0) {
         close(dirfd);
     }
@@ -1811,7 +1760,7 @@ static CLEFT_COLD_FN bool try_clone_verified_entry(const darwin_pool_ctx *pool, 
                  ((uint64_t)sb.st_ctimespec.tv_sec ^ (uint64_t)sa.st_ctimespec.tv_sec) |
                  ((uint64_t)sb.st_ctimespec.tv_nsec ^ (uint64_t)sa.st_ctimespec.tv_nsec)) == 0;
     unsigned vf = (unsigned)(!is_sym) | (same ? 0u : VF_ALREADY_FAIL);
-    return verify_and_finalize_cloned(&pool->c, path_buf, droot, te->path, te, vf) == 2;
+    return verify_and_finalize_cloned(&pool->c, path_buf, droot, te->path, te, vf, NULL);
 }
 
 typedef struct {
