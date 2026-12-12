@@ -712,7 +712,8 @@ typedef struct {
 
     raw_vec q[2];
     size_t q_head[2];
-    size_t inflight[2];
+    size_t active_clones;
+    size_t producers;
 
     int err;
 } darwin_pipeline_pool;
@@ -990,7 +991,7 @@ static int collect_split_dir_tasks(apfs_dir *d, apfs_dir *top, raw_vec *out) {
     ((darwin_dir_task *)out->items)[out->count++] = (darwin_dir_task){
         d, top, split ? (uint32_t)(d->file_count + d->child_count) : d->subtree_nodes, !split
     };
-    for (size_t i = 0; split && i < d->child_count; i++) {
+    for (size_t i = 0; top != NULL && split && i < d->child_count; i++) {
         int rc = collect_split_dir_tasks(d->children[i], top, out);
         if (rc != CLEFT_OK) {
             return rc;
@@ -1130,8 +1131,8 @@ static __attribute__((noinline)) bool verify_and_finalize_cloned(
     struct stat *st = &te->out_stat;
 
     if ((vflags & VF_ALREADY_FAIL) != 0) {
-        existed = true;
         has_st = lstat_at(fd_base, rel, st);
+        existed = has_st;
         goto bad;
     }
     if ((ctx->verify_hash || te->verify_donor) && is_reg) {
@@ -1238,11 +1239,13 @@ bad:
     return false;
 }
 
-static CLEFT_COLD_FN void unmark_subtree_cloned(apfs_dir *d) {
-    d->flags &= (uint16_t)~(APFS_F_CLONED | APFS_F_DIR_CREATED | APFS_F_PURE);
-    for (size_t i = 0; i < d->child_count; i++) {
-        unmark_subtree_cloned(d->children[i]);
+static bool harvest_donor_matches(const darwin_pipeline_pool *p, const cleft_target_entry *te, bool reg) {
+    if (p->c.verify_hash || (reg && te->verify_donor)) {
+        return true;
     }
+    struct stat donor;
+    return te->donor_entry != NULL && lstat_at(p->donor_root_fd, te->path, &donor) &&
+           cleft_index_entry_matches_stat(te->donor_entry, &donor, true, p->c.cfg->file_mode);
 }
 
 typedef struct {
@@ -1261,7 +1264,9 @@ static bool harvest_entry_cb(const bulk_entry *be, void *vctx) {
     bool is_dir = be->objtype == VDIR;
     void *ent = find_dir_entry(ctx->plan, c->d, !is_dir, be->name);
     if (is_dir) {
-        if (ent != NULL && (((const apfs_dir *)ent)->flags & APFS_F_CLONED) != 0) {
+        apfs_dir *child = ent;
+        if (child != NULL && (child->flags & APFS_F_MISSING) == 0) {
+            child->flags |= APFS_F_CLONED;
             return true;
         }
     } else {
@@ -1273,6 +1278,7 @@ static bool harvest_entry_cb(const bulk_entry *be, void *vctx) {
             bool reg = te->action == CLEFT_ACT_CLONE_PATH;
             bool sym = te->action == CLEFT_ACT_SYMLINK && te->donor_entry != NULL;
             if (((reg && be->objtype == VREG) || (sym && be->objtype == VLNK)) &&
+                harvest_donor_matches(wa->pool, te, reg) &&
                 verify_and_finalize_cloned(ctx, wa->path_buf, c->dirfd, be->name, te, (unsigned)reg, be)) {
                 c->accepted++;
                 if (reg) {
@@ -1330,7 +1336,7 @@ static int harvest_cloned_dir_rec(
     int dirfd = open_apfs_dirfd(p->c.dst_root_fd, parent_fd, depth, p->c.max_depth, d);
     if (dirfd < 0) {
         if (errno == ENOENT) {
-            unmark_subtree_cloned(d);
+            d->flags &= (uint16_t)~APFS_F_CLONED;
             return CLEFT_OK;
         }
         return CLEFT_ERR_IO;
@@ -1348,6 +1354,7 @@ static int harvest_cloned_dir_rec(
     if (xsz > 0) {
         (void)cleft_darwin_xattrs_op(dirfd, NULL, xsz, true, false);
     }
+    d->flags |= APFS_F_DIR_CREATED;
     int rc = harvest_dir_entries(wa, dirfd, d);
     if (rc == CLEFT_OK && depth >= 0 && d->child_count > 0) {
         int child_pfd = depth + 1 < p->c.max_depth ? dirfd : -1;
@@ -1355,42 +1362,14 @@ static int harvest_cloned_dir_rec(
             close(dirfd);
             dirfd = -1;
         }
-        bool child_missing = false;
-        for (size_t i = 0; i < d->child_count; i++) {
-            bool was_cloned = (d->children[i]->flags & APFS_F_CLONED) != 0;
+        for (size_t i = 0; rc == CLEFT_OK && i < d->child_count; i++) {
             rc = harvest_cloned_dir_rec(p, wa, child_pfd, child_pfd >= 0 ? depth + 1 : 0, d->children[i]);
-            if (rc != CLEFT_OK) {
-                break;
-            }
-            if (was_cloned && (d->children[i]->flags & APFS_F_CLONED) == 0) {
-                child_missing = true;
-            }
-        }
-        if (rc == CLEFT_OK && child_missing) {
-            if (dirfd < 0) {
-                dirfd = open_apfs_dirfd(p->c.dst_root_fd, parent_fd, depth, p->c.max_depth, d);
-            } else if (lseek(dirfd, 0, SEEK_SET) < 0) {
-                rc = CLEFT_ERR_IO;
-            }
-            if (rc == CLEFT_OK) {
-                rc = dirfd < 0 ? CLEFT_ERR_IO : harvest_dir_entries(wa, dirfd, d);
-            }
         }
     }
     if (dirfd >= 0) {
         close(dirfd);
     }
     return rc;
-}
-
-static void mark_subtree_cloned(apfs_dir *d) {
-    if ((d->flags & APFS_F_MISSING) != 0) {
-        return;
-    }
-    d->flags |= APFS_F_CLONED | APFS_F_DIR_CREATED;
-    for (size_t i = 0; i < d->child_count; i++) {
-        mark_subtree_cloned(d->children[i]);
-    }
 }
 
 static CLEFT_COLD_FN void ensure_apfs_dir_created(int dst_root_fd, apfs_dir *d) {
@@ -1456,7 +1435,7 @@ static CLEFT_COLD_FN void pipeline_notify_locked(darwin_pipeline_pool *p, int er
     if (p->err == CLEFT_OK && p->c.cancel_flag != NULL && *p->c.cancel_flag != 0) {
         p->err = CLEFT_ERR_SIGNAL;
     }
-    bool producers_done = p->inflight[0] == 0 && p->inflight[1] == 0 && p->q_head[1] == p->q[1].count;
+    bool producers_done = p->producers == 0 && p->q_head[1] == p->q[1].count;
     if (p->err != CLEFT_OK || producers_done || pushed > 1) {
         pthread_cond_broadcast(&p->cv);
     } else if (pushed == 1 || released_clone) {
@@ -1465,12 +1444,19 @@ static CLEFT_COLD_FN void pipeline_notify_locked(darwin_pipeline_pool *p, int er
     pthread_mutex_unlock(&p->mu);
 }
 
+typedef enum {
+    APFS_SCAN,
+    APFS_CLONE,
+    APFS_HARVEST
+} pipeline_stage;
+
 static CLEFT_COLD_FN void pipeline_finish_vec(
     darwin_pipeline_pool *p,
-    int qi,
+    pipeline_stage stage,
     raw_vec *src,
     int lrc
 ) {
+    int qi = stage == APFS_SCAN ? 1 : 0;
     size_t elem_sz = qi != 0 ? sizeof(apfs_dir *) : sizeof(darwin_dir_task);
     raw_vec *dst = &p->q[qi];
     pthread_mutex_lock(&p->mu);
@@ -1482,8 +1468,11 @@ static CLEFT_COLD_FN void pipeline_finish_vec(
             dst->count += src->count;
         }
     }
-    p->inflight[qi]--;
-    pipeline_notify_locked(p, lrc, src->count, qi == 0);
+    p->producers--;
+    if (stage == APFS_CLONE) {
+        p->active_clones--;
+    }
+    pipeline_notify_locked(p, lrc, src->count, stage == APFS_CLONE);
     free(src->items);
 }
 
@@ -1492,7 +1481,7 @@ static void *darwin_pipeline_worker(void *arg) {
     darwin_pipeline_pool *p = wa->pool;
 
     for (;;) {
-        int kind = 0;
+        pipeline_stage stage;
         apfs_dir *clone_dir = NULL;
         darwin_dir_task task;
 
@@ -1505,7 +1494,7 @@ static void *darwin_pipeline_worker(void *arg) {
             if (p->err != CLEFT_OK) {
                 goto stop;
             }
-            if (p->q_head[1] < p->q[1].count && p->inflight[0] < APFS_MAX_CONCURRENT_CLONES) {
+            if (p->q_head[1] < p->q[1].count && p->active_clones < APFS_MAX_CONCURRENT_CLONES) {
                 apfs_dir **cq = (apfs_dir **)p->q[1].items;
                 size_t best = p->q_head[1];
                 for (size_t ci = best + 1; ci < p->q[1].count; ci++) {
@@ -1515,21 +1504,25 @@ static void *darwin_pipeline_worker(void *arg) {
                 }
                 clone_dir = cq[best];
                 cq[best] = cq[p->q_head[1]++];
-                p->inflight[0]++;
-                kind = 1;
+                p->active_clones++;
+                p->producers++;
+                stage = APFS_CLONE;
                 break;
             }
             if (p->scan_next < p->scan_count) {
                 task = p->scan_tasks[p->scan_next++];
-                kind = 2;
+                stage = APFS_SCAN;
                 break;
             }
             if (p->q_head[0] < p->q[0].count) {
                 task = ((const darwin_dir_task *)p->q[0].items)[p->q_head[0]++];
-                kind = 3;
+                if (!task.recurse) {
+                    p->producers++;
+                }
+                stage = APFS_HARVEST;
                 break;
             }
-            if (p->inflight[1] == 0 && p->inflight[0] == 0) {
+            if (p->producers == 0) {
 stop:
                 pthread_mutex_unlock(&p->mu);
                 return NULL;
@@ -1538,31 +1531,37 @@ stop:
         }
         pthread_mutex_unlock(&p->mu);
 
-        if (kind == 1) {
+        if (stage == APFS_CLONE) {
             raw_vec local_htasks = {NULL, 0, 0};
             int lrc = CLEFT_OK;
             if (clone_at(p->donor_root_fd, clone_dir->rel_path, p->c.dst_root_fd, clone_dir->rel_path)) {
                 wa->local_stats.dir_cloned_subtrees++;
-                mark_subtree_cloned(clone_dir);
+                clone_dir->flags |= APFS_F_CLONED;
                 lrc = collect_split_dir_tasks(clone_dir, NULL, &local_htasks);
-                if (lrc == CLEFT_OK && local_htasks.count > 1) {
-                    qsort(local_htasks.items, local_htasks.count, sizeof(darwin_dir_task), dir_task_weight_desc_cmp);
-                }
             }
-            pipeline_finish_vec(p, 0, &local_htasks, lrc);
+            pipeline_finish_vec(p, stage, &local_htasks, lrc);
         } else {
             int init_depth = task.recurse ? 0 : -1;
-            if (kind == 2) {
+            if (stage == APFS_SCAN) {
                 scan_donor_dir_rec(p, wa, -1, init_depth, task.dir, -1);
                 if (__atomic_sub_fetch(&task.top->pending_scan_tasks, 1, __ATOMIC_ACQ_REL) == 0) {
                     rollup_apfs_dir_purity(task.top);
                     raw_vec local_clones = {NULL, 0, 0};
                     int lrc = collect_cloneable_subtrees(p->c.dst_root_fd, task.top, &local_clones);
-                    pipeline_finish_vec(p, 1, &local_clones, lrc);
+                    pipeline_finish_vec(p, stage, &local_clones, lrc);
                 }
             } else {
                 int hrc = harvest_cloned_dir_rec(p, wa, -1, init_depth, task.dir);
-                if (hrc != CLEFT_OK) {
+                if (!task.recurse) {
+                    raw_vec children = {NULL, 0, 0};
+                    for (size_t i = 0; hrc == CLEFT_OK && i < task.dir->child_count; i++) {
+                        hrc = collect_split_dir_tasks(task.dir->children[i], NULL, &children);
+                    }
+                    if (hrc == CLEFT_OK && children.count > 1) {
+                        qsort(children.items, children.count, sizeof(darwin_dir_task), dir_task_weight_desc_cmp);
+                    }
+                    pipeline_finish_vec(p, stage, &children, hrc);
+                } else if (hrc != CLEFT_OK) {
                     pthread_mutex_lock(&p->mu);
                     pipeline_notify_locked(p, hrc, 0, false);
                     return NULL;
@@ -1645,7 +1644,7 @@ static CLEFT_COLD_FN int run_apfs_subtree_pipeline(
     pool.donor_root_fd = donor_root_fd;
     pool.scan_tasks = (const darwin_dir_task *)scan_tasks.items;
     pool.scan_count = scan_tasks.count;
-    pool.inflight[1] = root->child_count;
+    pool.producers = root->child_count;
     pthread_mutex_init(&pool.mu, NULL);
     pthread_cond_init(&pool.cv, NULL);
 
