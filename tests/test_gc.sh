@@ -214,6 +214,13 @@ assert_eq "$(cat "$WT1_DIRTY/untracked_note.txt")" "brand new untracked note" "G
 [ -d "$WT1_MERGE" ] || fail "G1: in-progress merge worktree must not be deleted"
 git -C "$REPO1" worktree list --porcelain | grep -q "wt1_dirty" || fail "G1: dirty worktree registration missing"
 
+WT_UNBORN="$TMP_ROOT/first-commit"
+git -C "$REPO1" worktree add -q --detach "$WT_UNBORN" main
+git -C "$WT_UNBORN" checkout -q --orphan draft
+printf "draft\n" > "$WT_UNBORN/notes"
+git -C "$WT_UNBORN" add notes
+printf "edited\n" > "$WT_UNBORN/notes"
+
 G1_DRY_ATTIC="$("$CLEFT_BIN" -C "$REPO1" gc --dry-run --attic --older-than 0 --json)"
 python3 - "$G1_DRY_ATTIC" "$WT1_DIRTY" "$WT1_MERGE" <<'PY'
 import json, os, sys
@@ -226,9 +233,13 @@ by_path = {os.path.realpath(w["path"]): w for w in d["worktrees"]}
 assert by_path[wt_dirty]["action"] == "would_attic", by_path[wt_dirty]
 assert by_path[wt_merge]["action"] == "kept", by_path[wt_merge]
 assert by_path[wt_merge]["reason"] == "in_progress_op", by_path[wt_merge]
+assert next(w for w in d["worktrees"] if w["branch"] == "draft")["action"] == "kept", d
 PY
 [ -d "$WT1_DIRTY" ] || fail "G1: --dry-run --attic must not delete dirty worktree"
 [ ! -d "$REPO1/.git/cleft-attic" ] || [ -z "$(ls -A "$REPO1/.git/cleft-attic" 2>/dev/null)" ] || fail "G1: --dry-run --attic must not create snapshot"
+"$CLEFT_BIN" -C "$REPO1" gc --attic --older-than 0 --json >/dev/null
+assert_eq "$(git -C "$WT_UNBORN" show :notes)" draft "unborn branch lost staged contents"
+assert_eq "$(cat "$WT_UNBORN/notes")" edited "unborn branch lost edits"
 pass "01 safety wall: dirty and in-progress worktrees never deleted without --attic"
 
 # Group 2: Safety wall - clean unmerged worktree never deleted without --attic
@@ -326,6 +337,34 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["snapshots"] == [], d
 PY
+WT_CLOSED="$TMP_ROOT/closed"
+git -C "$REPO3" worktree add -q -d "$WT_CLOSED" HEAD
+printf 'local\n' > "$WT_CLOSED/local"
+"$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 >&-
+CLOSED_ID="$("$CLEFT_BIN" -C "$REPO3" attic list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshots"][0]["id"])')"
+"$CLEFT_BIN" -C "$REPO3" attic restore "$CLOSED_ID" >/dev/null
+assert_eq "$(cat "$WT_CLOSED/local")" local "GC with closed stdout lost an untracked file"
+WT_PARENT="$TMP_ROOT/parent"
+git -C "$REPO3" worktree add -q -d "$WT_PARENT" HEAD
+printf '.cleft-worktrees/\n' >> "$REPO3/.git/info/exclude"
+WT_CHILD="$WT_PARENT/.cleft-worktrees/child"
+git -C "$REPO1" worktree add -q -d --lock "$WT_CHILD" HEAD
+printf 'keep\n' > "$WT_CHILD/notes"
+"$CLEFT_BIN" -C "$REPO3" gc --older-than 0 --json >/dev/null
+assert_eq "$(cat "$WT_CHILD/notes")" keep "GC removed a locked nested checkout"
+printf 'edit\n' > "$WT_PARENT/edit"
+"$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 --json >/dev/null
+assert_eq "$(cat "$WT_CHILD/notes")" keep "attic removed a locked nested checkout"
+WT_HIDDEN="$TMP_ROOT/hidden-edits"
+git -C "$REPO3" worktree add -q -d "$WT_HIDDEN" HEAD
+hidden_file=base.txt
+printf 'local edit\n' > "$WT_HIDDEN/$hidden_file"
+for flag in --assume-unchanged --skip-worktree; do
+    git -C "$WT_HIDDEN" update-index --no-assume-unchanged "$hidden_file"
+    git -C "$WT_HIDDEN" update-index "$flag" "$hidden_file"
+    "$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 --json >/dev/null
+    assert_eq "$(cat "$WT_HIDDEN/$hidden_file")" "local edit" "cleanup lost edits hidden by $flag"
+done
 pass "03 safety wall: locked worktrees never deleted or snapshotted even with --attic --older-than 0"
 
 # Group 4: Safety wall - active worktrees skipped even with --attic --older-than 0, and dead PID does not block GC
@@ -791,6 +830,10 @@ git -C "$REPO7" commit -q -m "base7"
 
 WT7="$TMP_ROOT/wt7_src"
 git -C "$REPO7" worktree add -q -b feat-sec "$WT7" main
+git -C "$WT7" mv a.txt a
+git -C "$WT7" commit -qm short
+mv "$WT7/a" "$WT7/renamed"
+git -C "$WT7" add -N renamed
 printf "beta staged\n" > "$WT7/a.txt"
 git -C "$WT7" add a.txt
 printf "untracked payload\n" > "$WT7/extra.txt"
@@ -832,6 +875,7 @@ assert_json_err_128 "G7a: tampered manifest.sha256" "$CLEFT_BIN" -C "$REPO7" att
 flip_byte "$SNAP7_DIR/manifest.sha256"
 
 "$CLEFT_BIN" -C "$REPO7" attic restore --json -- "$SNAP7_ID" "$TMP_ROOT/wt7_valid" >/dev/null
+assert_eq "$(cat "$TMP_ROOT/wt7_valid/renamed")" alpha "G7a: unstaged rename lost content"
 [ -f "$TMP_ROOT/wt7_valid/extra.txt" ] || fail "G7a: untampered snapshot failed to restore after restoring bytes"
 
 # 7b: path traversal and invalid IDs rejected on both restore and drop
@@ -1015,6 +1059,23 @@ G8D_GC="$("$CLEFT_BIN" -C "$REPO8D" gc --attic --older-than 0 --json)"
 SNAP8D_ID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["attic_removed"]==1; print(d["worktrees"][0]["attic_id"])' "$G8D_GC")"
 SNAP8D_DIR="$REPO8D/.git/cleft-attic/$SNAP8D_ID"
 git -C "$REPO8D" branch -D feat-rollback >/dev/null
+
+printf '#!/bin/sh\nexit 7\n' > "$REPO8D/.git/hooks/post-checkout"
+chmod +x "$REPO8D/.git/hooks/post-checkout"
+assert_json_err_128 "8d: failed checkout hook" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
+[ ! -e "$WT8D" ] || fail "8d: hook failure left a partial restore"
+[ -z "$(git -C "$REPO8D" branch --list feat-rollback)" ] || fail "8d: hook failure left a new branch"
+printf '#!/bin/sh\ngit update-index --assume-unchanged f.txt\necho local > f.txt\nexit 7\n' > "$REPO8D/.git/hooks/post-checkout"
+assert_json_err_128 "8d: hook modified checkout" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
+assert_eq "$(cat "$WT8D/f.txt")" local "8d: hook edits were deleted"
+git -C "$REPO8D" worktree remove -f "$WT8D"
+git -C "$REPO8D" branch -D feat-rollback >/dev/null
+printf '#!/bin/sh\ngit -c core.hooksPath=/dev/null switch -q --detach\necho moved > f.txt\ngit commit -qam moved\n' > "$REPO8D/.git/hooks/post-checkout"
+assert_json_err_128 "8d: hook committed changes" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
+assert_eq "$(git -C "$WT8D" show HEAD:f.txt)" moved "8d: detached hook commit lost"
+git -C "$REPO8D" worktree remove "$WT8D"
+git -C "$REPO8D" branch -D feat-rollback >/dev/null
+rm "$REPO8D/.git/hooks/post-checkout"
 
 cp "$SNAP8D_DIR/staged.patch" "$TMP_ROOT/staged8d.orig"
 cp "$SNAP8D_DIR/manifest.sha256" "$TMP_ROOT/manifest8d.orig"

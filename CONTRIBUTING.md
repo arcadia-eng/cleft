@@ -10,5 +10,4 @@ Report reproducible issues and submit pull requests through [GitHub](https://git
 
 ## Landing changes
 
-- **External contributors:** Open a pull request against `main`. Maintainers squash-merge after CI checks pass.
-- **Arcadia maintainers:** Work in an isolated lane (`arcadia-lane new <name>`) and land with `qa land .` (revert with `qa undo`). Never push directly to `main` or force-push.
+Open a pull request against `main`. Run `make test` and include the operating system, filesystem and commands you used. Maintainers review the change and check the GitHub Actions results before merging.

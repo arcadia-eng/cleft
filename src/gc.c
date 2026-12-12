@@ -65,6 +65,8 @@ typedef struct {
     char attic_id[256];
     char path[CLEFT_PATH_MAX];
     char admin_dir[CLEFT_PATH_MAX];
+    bool nested_checkout;
+    bool incomplete_scan;
 } gc_wt_entry;
 
 typedef struct {
@@ -131,6 +133,9 @@ enum {
     OFF_F_GC = 2003u,
     OFF_F_SEQ = 2007u
 };
+#if defined(__APPLE__) && defined(__aarch64__)
+__attribute__((section("__DATA_CONST,__const")))
+#endif
 static const uint8_t k_zstr[1134] = {
     120u, 218u, 141u, 84u, 91u, 111u, 27u, 69u, 20u, 62u, 110u, 226u, 164u, 164u, 173u, 132u,
     212u, 134u, 210u, 98u, 82u, 199u, 116u, 185u, 41u, 179u, 134u, 160u, 16u, 20u, 136u, 68u,
@@ -229,6 +234,7 @@ typedef struct {
     const char *argv[24];
 } gc_ws;
 
+_Static_assert(offsetof(gc_wt_entry, admin_name) == 453 && offsetof(gc_wt_entry, path) == 965, "worktree JSON offsets");
 _Static_assert(offsetof(gc_zdata, str) == 168u, "zdata hdr");
 _Static_assert(sizeof(gc_zdata) >= 168u + GC_STRTAB_LEN, "zdata sz");
 _Static_assert(offsetof(gc_ws_lo, m) - offsetof(gc_ws_lo, h) == sizeof(gc_ws_head), "hm adj");
@@ -285,6 +291,7 @@ enum {
     S_ATTIC_FAILED = 58,
     S_RECLAIMED = 59,
     S_UNMERGED = 60,
+    S_DIRTY = 63,
     S_IN_PROG = 64,
     S_CONFLICT = 65,
     S_DIRTY_SUB = 66
@@ -303,10 +310,7 @@ enum {
     G_WT_RM = 9,
     G_WT_RMF = 10,
     G_APPLY_I = 11,
-    G_APPLY = 12,
-    G_ADD_B = 13,
-    G_ADD_DET = 14,
-    G_ADD = 15
+    G_APPLY = 12
 };
 
 static CLEFT_GC_COLD const char *nul_nth(const char *s, size_t idx) {
@@ -573,19 +577,33 @@ static CLEFT_GC_COLD void scan_tree_stats(gc_ws *w, gc_wt_entry *e, size_t plen,
     char *path = e->path;
     DIR *d = depth <= 256 ? opendir(path) : NULL;
     if (d == NULL) {
+        e->incomplete_scan = true;
         return;
     }
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (de == NULL) {
+            e->incomplete_scan |= errno != 0;
+            break;
+        }
         const char *name = de->d_name;
+        if (cleft_is_dot_dir(name)) {
+            continue;
+        }
+        if (strcmp(name, ".git") == 0) {
+            e->nested_checkout |= depth > 0;
+            continue;
+        }
         size_t nlen = strlen(name);
-        if (cleft_is_dot_dir(name) || (depth == 0 && strcmp(name, ".git") == 0) ||
-            plen + 1 + nlen >= CLEFT_PATH_MAX) {
+        if (plen + 1 + nlen >= CLEFT_PATH_MAX) {
+            e->incomplete_scan = true;
             continue;
         }
         path[plen] = '/';
         memcpy(path + plen + 1, name, nlen + 1);
         if (lstat(path, &w->lo.rt.st) != 0) {
+            e->incomplete_scan = true;
             continue;
         }
         if ((int64_t)w->lo.rt.st.st_mtime > e->last_mtime) {
@@ -781,12 +799,11 @@ out:
     return ok;
 }
 
-static CLEFT_GC_COLD bool manifest_has(gc_ws *w, const char *rel) {
+static CLEFT_GC_COLD bool manifest_find_next(gc_ws *w, size_t *pos, const char *rel) {
     size_t rlen = strlen(rel);
-    size_t pos = 0;
     const uint8_t *line = NULL;
     size_t llen = 0;
-    while (cleft_next_line(w->lo.rt.mraw, w->lo.rt.mlen, &pos, &line, &llen)) {
+    while (cleft_next_line(w->lo.rt.mraw, w->lo.rt.mlen, pos, &line, &llen)) {
         if (llen == 66 + rlen && memcmp(line + 66, rel, rlen) == 0) {
             return true;
         }
@@ -828,6 +845,7 @@ static CLEFT_GC_COLD bool walk_untracked(gc_ws *w, int mode, const char *snap_di
         data = owned;
     }
     bool ok = false;
+    size_t manifest_pos = 0;
     for (size_t up = 0; up < len;) {
         const char *rel = (const char *)data + up;
         size_t slen = strlen(rel);
@@ -836,7 +854,7 @@ static CLEFT_GC_COLD bool walk_untracked(gc_ws *w, int mode, const char *snap_di
             goto done;
         }
         if (mode == 1) {
-            if (!manifest_has(w, w->p[6])) {
+            if (!manifest_find_next(w, &manifest_pos, w->p[6])) {
                 goto done;
             }
         } else {
@@ -893,8 +911,9 @@ static CLEFT_GC_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
         }
     }
 
+    pos = 0;
     for (size_t i = 0; i < 4; i++) {
-        if (w->lo.m.has[i] && !manifest_has(w, nul_nth(ZS(w, OFF_ARTS), i))) {
+        if (w->lo.m.has[i] && !manifest_find_next(w, &pos, nul_nth(ZS(w, OFF_ARTS), i))) {
             goto done;
         }
     }
@@ -1010,6 +1029,29 @@ fail:
     return false;
 }
 
+static CLEFT_GC_COLD bool index_hides_edits(gc_ws *w, const char *path) {
+    const char *args[] = {"ls-files", "-v", "-z", NULL};
+    cleft_buf *out = &w->lo.rt.b[0];
+    cleft_buf_reset(out);
+    if (cleft_run_git_capture(path, args, true, out) != 0) {
+        return true;
+    }
+    for (size_t pos = 0; pos < out->len;) {
+        const char *entry = out->data + pos;
+        size_t n = strlen(entry);
+        if (n < 3 || pos + n >= out->len || entry[1] != ' ' ||
+            (entry[0] >= 'a' && entry[0] <= 'z')) {
+            return true;
+        }
+        if (entry[0] == 'S' && (!pjoin(w->p[4], path, entry + 2) ||
+            lstat(w->p[4], &w->lo.rt.st) == 0 || errno != ENOENT)) {
+            return true;
+        }
+        pos += n + 1;
+    }
+    return false;
+}
+
 static int cmp_gc_wt(const void *a, const void *b) {
     return strcmp(((const gc_wt_entry *)a)->admin_name, ((const gc_wt_entry *)b)->admin_name);
 }
@@ -1045,7 +1087,7 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
                 goto done;
             }
             gc_wt_entry *e = &wts[wt_count++];
-            memset(e, 0, offsetof(gc_wt_entry, path));
+            memset(e, 0, sizeof(*e));
             cleft_copy_cstr(e->admin_name, sizeof(e->admin_name), name);
             realpath_or_copy(w->p[3], e->admin_dir);
             realpath_or_copy(w->p[4], e->path);
@@ -1122,10 +1164,17 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
         uint8_t unsafe_rsn = 0u;
         if (git_run(w, e->path, G_STATUS, NULL) != 0) {
             unsafe_rsn = S_ATTIC_FAILED;
-        } else {
+        } else if (w->lo.rt.b[0].len != 0) {
             const char *s = w->lo.rt.b[0].data;
             const char *se = s + w->lo.rt.b[0].len;
-            while (s + 3 <= se) {
+            if (se[-1] != '\0') {
+                unsafe_rsn = S_ATTIC_FAILED;
+            }
+            while (s < se && unsafe_rsn != S_ATTIC_FAILED) {
+                if (se - s < 5 || s[2] != ' ' || s[3] == '\0') {
+                    unsafe_rsn = S_ATTIC_FAILED;
+                    break;
+                }
                 char x = s[0];
                 char y = s[1];
                 const char *rel = s + 3;
@@ -1140,7 +1189,9 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
                 }
                 if (x == '?') {
                     e->c.stats[3]++;
-                    (void)cleft_buf_append(&w->lo.rt.b[1], rel, rlen + 1);
+                    if (cleft_buf_append(&w->lo.rt.b[1], rel, rlen + 1) != CLEFT_OK) {
+                        unsafe_rsn = S_ATTIC_FAILED;
+                    }
                 } else {
                     if (x == 'U' || y == 'U' || (x == y && (x == 'A' || x == 'D'))) {
                         unsafe_rsn = S_CONFLICT;
@@ -1148,7 +1199,11 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
                     e->c.stats[0]++;
                     e->c.stats[1] += x != ' ';
                     e->c.stats[2] += y != ' ';
-                    if ((x == 'R' || x == 'C') && s < se) {
+                    if (x == 'R' || x == 'C' || y == 'R' || y == 'C') {
+                        if (s == se || *s == '\0') {
+                            unsafe_rsn = S_ATTIC_FAILED;
+                            break;
+                        }
                         s += strlen(s) + 1;
                     }
                 }
@@ -1157,7 +1212,15 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
         if (unsafe_rsn != S_CONFLICT && any_joined_nul(w, e->admin_dir, ZS(w, OFF_OPS))) {
             unsafe_rsn = S_IN_PROG;
         }
-        bool is_dirty = unsafe_rsn != 0 || e->c.stats[0] > 0 || e->c.stats[3] > 0;
+        if (unsafe_rsn == 0 && e->nested_checkout) {
+            unsafe_rsn = S_DIRTY_SUB;
+        }
+        bool visible_edits = e->c.stats[0] > 0 || e->c.stats[3] > 0;
+        bool check_index = opts->attic || !visible_edits || (!merged && opts->json_output);
+        if (unsafe_rsn == 0 && (e->incomplete_scan || (check_index && index_hides_edits(w, e->path)))) {
+            unsafe_rsn = S_DIRTY;
+        }
+        bool is_dirty = unsafe_rsn != 0 || visible_edits;
 
         e->sar[0] = (uint8_t)(S_UNMERGED + (merged ? 2u : 0u) + (is_dirty ? 1u : 0u));
         uint8_t act = S_KEPT;
@@ -1167,6 +1230,8 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
             rsn = unsafe_rsn;
         } else if (!opts->attic) {
             rsn = e->sar[0];
+        } else if (!merged && e->c.stats[4] == 0) {
+            rsn = S_ATTIC_FAILED;
         } else if (opts->dry_run) {
             act = S_WOULD_ATTIC;
         } else if (!create_attic_snapshot(w, e)) {
@@ -1297,12 +1362,23 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
     bool det = new_branch == NULL && commit_ish == w->lo.m.c.head;
     w->lo.h.detached = det;
 
+    char reason[64];
+    snprintf(reason, sizeof(reason), "cleft restore %d", (int)getpid());
     const char **av = w->argv;
-    size_t oa = unpack_argv(w, new_branch != NULL ? G_ADD_B : (det ? G_ADD_DET : G_ADD), 0);
+    size_t oa = 0;
+    av[oa++] = "cleft";
+    av[oa++] = "add";
+    av[oa++] = "-q";
+    av[oa++] = "--lock";
+    av[oa++] = "--reason";
+    av[oa++] = reason;
     if (new_branch != NULL) {
+        av[oa++] = "-b";
         av[oa++] = new_branch;
-        av[oa++] = ZS(w, OFF_DASHDASH);
+    } else if (det) {
+        av[oa++] = "--detach";
     }
+    av[oa++] = ZS(w, OFF_DASHDASH);
     av[oa++] = dest;
     av[oa++] = commit_ish;
     av[oa] = NULL;
@@ -1313,6 +1389,8 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
     ao->new_branch = new_branch;
     ao->detach = det;
     ao->quiet = true;
+    ao->lock = true;
+    ao->lock_reason = reason;
     ao->include_explicit = true;
     ao->orig_argc = (int)oa;
     ao->orig_argv = (char **)(void *)av;
@@ -1330,8 +1408,21 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
         while (waitpid(pid, &wst, 0) < 0 && errno == EINTR) {
         }
     }
-    if (wst != 0) {
+    char *lock = w->p[8];
+    if (cleft_read_dotgit_gitdir(dest, w->p[0], CLEFT_PATH_MAX) <= 0 ||
+        !pjoin(lock, w->p[0], ZS(w, OFF_LOCKED)) ||
+        !cleft_read_trimmed_file(lock, w->p[4], CLEFT_PATH_MAX) || strcmp(w->p[4], reason) != 0) {
         return false;
+    }
+    if (git_run(w, w->p[0], G_REVPARSE, ZS(w, OFF_HEAD)) != 0 ||
+        strcmp(w->lo.rt.b[0].data, w->lo.m.c.head) != 0 ||
+        index_hides_edits(w, dest) || git_run(w, dest, G_STATUS, NULL) != 0 ||
+        w->lo.rt.b[0].len != 0) {
+        (void)unlink(lock);
+        return false;
+    }
+    if (wst != 0) {
+        goto rollback;
     }
 
     for (unsigned p = 0; p < 2; p++) {
@@ -1347,6 +1438,9 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
         goto rollback;
     }
 
+    if (unlink(lock) != 0) {
+        return false;
+    }
     realpath_or_copy(dest, w->lo.m.original_path);
     if (opts->json_output) {
         w->lo.h.ok_flag = true;
@@ -1360,9 +1454,10 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
     }
     return true;
 rollback:
-    (void)git_run(w, NULL, G_WT_RMF, dest);
-    (void)cleft_rm_rf(dest);
-    if (new_branch != NULL) {
+    if (cleft_read_trimmed_file(lock, w->p[4], CLEFT_PATH_MAX) && strcmp(w->p[4], reason) == 0 &&
+        unlink(lock) == 0 && git_run(w, NULL, wst == 0 ? G_WT_RMF : G_WT_RM, dest) == 0 &&
+        new_branch != NULL && pjoin(w->p[5], ZS(w, OFF_REFS_HEADS), new_branch) &&
+        git_run(w, NULL, G_REVPARSE, w->p[5]) == 0 && strcmp(w->lo.rt.b[0].data, w->lo.m.c.head) == 0) {
         (void)git_run(w, NULL, G_BR_DEL, new_branch);
     }
     return false;

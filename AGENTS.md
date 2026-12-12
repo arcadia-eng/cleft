@@ -5,7 +5,7 @@ C23 copy-on-write replacement for `git worktree` on macOS APFS and Linux XFS/Btr
 ## Guardrails
 
 - Keep each change focused on one behavior, bug fix, or optimization.
-- Arcadia maintainers: work in an isolated lane (`arcadia-lane new <name>`), land with `qa land .` (revert with `qa undo`), and never commit directly to `main` or force-push.
+- Work on an isolated branch. Submit changes through the project review process. Never push directly to `main` or force-push.
 - Never delete a worktree directory by hand; use `cleft remove` or `git worktree remove`, and branch detached commits before removal.
 - On macOS APFS, do not run `cleft dedupe --apply` while editors hold open writes to those worktrees.
 - Review `.cleftinclude` / `.worktreeinclude` in unfamiliar repositories before running `add` or `include`; do not rely on include files when `add` delegates to plain Git.

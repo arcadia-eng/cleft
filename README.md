@@ -16,13 +16,13 @@
   </p>
 </div>
 
-Cleft is a copy-on-write replacement for `git worktree` written in pure C23. On filesystems without reflink support, Cleft delegates to `git worktree add`. Windows is not supported.
+Cleft creates Git worktrees on macOS and Linux. It works with your existing repositories and needs no background service. On filesystems without copy-on-write support, it uses `git worktree add`.
 
 ## Why Cleft
 
-Running five to twenty coding agents on one repository, or juggling parallel branches in a large monorepo, turns worktree creation into a hot path. Plain `git worktree add` inflates and writes every tracked file from scratch, stalling startup and multiplying disk usage by the number of active checkouts.
+If five coding agents work on five branches, each needs its own files. Git already shares the commit history, but a normal checkout writes a separate copy of each tracked file.
 
-On macOS APFS (`clonefileat`) and Linux XFS or Btrfs (`FICLONE`), clean tracked files share physical extents until edited. Cleft reads the Git object database directly, clones verified donor files without spawning extra Git subprocesses, writes a binary Index v4 with a `TREE` cache-tree, and reserves worktree admin directories atomically to avoid Git's concurrent `commondir` race. Existing worktrees created by plain Git can be deduplicated retroactively with `cleft dedupe --apply`.
+On APFS, XFS with reflinks, and Btrfs, Cleft can share the disk blocks of unchanged files. Each checkout still has its own index and working directory. When an agent edits a file, the filesystem gives that checkout its own copy of the changed blocks.
 
 ## Quick start
 
@@ -30,20 +30,26 @@ On macOS APFS (`clonefileat`) and Linux XFS or Btrfs (`FICLONE`), clean tracked 
 | --- | --- |
 | Homebrew (macOS / Linux) | `brew install arcadia-eng/cleft/cleft` |
 | Source (C23 compiler + make) | `make && sudo make install` |
-| Release binaries | [GitHub Releases](https://github.com/arcadia-eng/cleft/releases) |
+| Release binaries | [GitHub Releases](https://github.com/arcadia-eng/cleft/releases/latest) |
 | Nix flake | `nix profile install github:arcadia-eng/cleft` |
 
 ```sh
+cleft doctor --json
 cleft add -b feature/parser ../wt-parser
-cleft dedupe                  # dry run across existing worktrees
-cleft dedupe --apply          # deduplicate clean tracked files in place
-cleft gc --dry-run            # preview stale linked worktree cleanup
-cleft attic list              # list snapshots saved by cleft gc --attic
-cleft doctor --json           # inspect local CoW support
-cleft list && cleft remove ../wt-parser
+cleft list
+cleft dedupe
+cleft gc --dry-run
+cleft attic list
+cleft remove ../wt-parser
 ```
 
-On macOS APFS, avoid running `cleft dedupe --apply` while editors hold open writes to those worktrees. Full CLI flags, `.cleftinclude` rules, and JSON schemas are in [docs/cleft-docs.md](docs/cleft-docs.md) and `man cleft` ([man/cleft.1](man/cleft.1)).
+Run the example in a repository with at least one commit. It creates a worktree beside the repository, previews disk savings and cleanup, then removes the example worktree.
+
+- `cleft dedupe` reports which clean files can share disk blocks. Close editors that can write to those files on APFS before using `--apply`.
+- `cleft gc --dry-run` shows which linked worktrees are eligible for cleanup. The default age is 24 hours.
+- `cleft gc --attic` saves eligible worktrees with local changes or unmerged commits before removal. It does not save ignored files. Restore a snapshot with `cleft attic restore <id>`.
+
+See the [CLI reference](docs/cleft-docs.md) for all flags, include rules and JSON output.
 
 ## Benchmarks
 
@@ -62,16 +68,10 @@ Full HEAD~200 results, p-values (all `p <= 0.00073` vs `cleft`), methodology, an
 
 ## Coding agents
 
-Example downstream `AGENTS.md` snippet:
-
-```markdown
-Create linked worktrees with cleft add -b <branch> <path>.
-Use --no-include when a worktree must start without ignored files.
-List and remove worktrees with cleft list and cleft remove <path>.
-```
-
-For automatic integration, use the [worktree hook scripts](contrib/worktree-hooks/README.md) or the [Git PATH wrapper](contrib/git-wrapper/README.md).
+Give each agent its own branch and worktree. Use `cleft add --no-include` to start without ignored files. For automatic setup, use the [worktree hook scripts](contrib/worktree-hooks/README.md) or the [Git PATH wrapper](contrib/git-wrapper/README.md).
 
 ## Development
 
-Build and verify locally with `make && make size && make test`, `make asan`, and `python3 tests/check_hygiene.py`. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [LICENSE](LICENSE) (MIT).
+Cleft uses C23 and system libraries. Run `make`, `make size` and `make test` from the repository root. See [Contributing](CONTRIBUTING.md) to submit a pull request.
+
+[Changelog](CHANGELOG.md) | [Security](SECURITY.md) | [MIT license](LICENSE)

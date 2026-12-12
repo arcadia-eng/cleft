@@ -797,8 +797,12 @@ static CLEFT_TREE_COLD unsigned system_attr_rules(char *scratch) {
     return mask;
 }
 
+static bool checkout_uses_crlf(const cleft_config *cfg) {
+    return cfg->autocrlf || (!cfg->autocrlf_input && cfg->eol_crlf);
+}
+
 static CLEFT_TREE_COLD unsigned repo_external_attr_rules(const cleft_config *cfg, const char *common_dir, const char *wt_dir, char *scratch) {
-    if (cfg->autocrlf || cfg->eol_crlf) {
+    if (checkout_uses_crlf(cfg)) {
         return CLEFT_ATTR_RULE_CHECKOUT;
     }
     unsigned mask = system_attr_rules(scratch);
@@ -813,9 +817,28 @@ static CLEFT_TREE_COLD unsigned repo_external_attr_rules(const cleft_config *cfg
     return mask;
 }
 
-static CLEFT_TREE_COLD unsigned index_attr_rules(cleft_odb *odb, const cleft_index *index, unsigned mask) {
+static CLEFT_TREE_COLD unsigned donor_attr_rules(cleft_odb *odb, const cleft_donor_wt *donor, unsigned mask, char *scratch) {
+    const cleft_index *index = &donor->index;
+    const char *prev = NULL;
     for (size_t i = 0; i < index->count && (mask & CLEFT_ATTR_RULE_CHECKOUT) == 0u; i++) {
         const cleft_index_entry *e = &index->entries[i];
+        const char *dir = e->path;
+        for (;;) {
+            size_t prefix = (size_t)(dir - e->path);
+            if (prev == NULL || strncmp(prev, e->path, prefix) != 0) {
+                int n = snprintf(scratch, CLEFT_PATH_MAX, "%s/%.*s.gitattributes", donor->root_dir, (int)prefix, e->path);
+                if (n < 0 || n >= CLEFT_PATH_MAX) {
+                    return CLEFT_ATTR_RULE_CHECKOUT;
+                }
+                mask |= attr_file_rules(scratch, true);
+            }
+            dir = strchr(dir, '/');
+            if (dir == NULL) {
+                break;
+            }
+            dir++;
+        }
+        prev = e->path;
         if (path_is_gitattributes(e->path, e->path_len)) {
             mask |= attr_oid_rules(odb, &e->oid);
         }
@@ -861,7 +884,7 @@ static CLEFT_TREE_COLD int apply_gitattributes(
     cleft_plan *plan,
     char *scratch
 ) {
-    bool crlf_checkout = cfg->autocrlf || cfg->eol_crlf;
+    bool crlf_checkout = checkout_uses_crlf(cfg);
     unsigned rules = repo_external_attr_rules(cfg, common_dir, src_wt_dir, scratch);
     if (plan->has_gitattributes) {
         for (size_t i = 0; i < plan->count && (rules & CLEFT_ATTR_RULE_CHECKOUT) == 0u; i++) {
@@ -987,6 +1010,41 @@ static bool entry_is_certifiable_reg(const cleft_index_entry *e, const struct ti
     return (e->mode == 0100644u || e->mode == 0100755u) && cleft_index_entry_is_certifiable(e, mt);
 }
 
+static CLEFT_TREE_COLD int set_donor_verification(
+    const cleft_config *cfg, cleft_odb *odb, const char *common_dir,
+    const cleft_donor_wt *donors, size_t count, cleft_plan *plan, char *scratch
+) {
+    if (count == 0) {
+        return CLEFT_OK;
+    }
+    enum { UNCHECKED, STAT_ONLY, HASH };
+    uint8_t *modes = calloc(count, sizeof(*modes));
+    cleft_config *dc = malloc(sizeof(*dc));
+    if (modes == NULL || dc == NULL) {
+        free(modes);
+        free(dc);
+        return CLEFT_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < plan->count; i++) {
+        cleft_target_entry *te = &plan->entries[i];
+        if (te->action != CLEFT_ACT_CLONE_PATH && te->action != CLEFT_ACT_CLONE_OID) {
+            continue;
+        }
+        size_t d = te->donor_wt_idx;
+        if (modes[d] == UNCHECKED) {
+            load_donor_config(cfg, common_dir, &donors[d], dc, scratch);
+            unsigned ext = repo_external_attr_rules(dc, common_dir, donors[d].root_dir, scratch);
+            modes[d] = dc->has_content_filter ||
+                       (donor_attr_rules(odb, &donors[d], ext, scratch) & CLEFT_ATTR_RULE_CHECKOUT) != 0u
+                           ? HASH : STAT_ONLY;
+        }
+        te->verify_donor = modes[d] == HASH;
+    }
+    free(dc);
+    free(modes);
+    return CLEFT_OK;
+}
+
 int cleft_plan_build(
     const cleft_config *cfg,
     cleft_odb *odb,
@@ -1067,22 +1125,11 @@ int cleft_plan_build(
         if (rc != CLEFT_OK) {
             goto fail;
         }
-        cleft_config *donor_cfg = malloc(sizeof(*donor_cfg));
-        if (donor_cfg == NULL) {
-            free(omap.slots);
-            rc = CLEFT_ERR_NOMEM;
-            goto fail;
-        }
         for (size_t d = 0; d < donor_count; d++) {
             if (!donors[d].loaded) {
                 continue;
             }
             const cleft_index *didx = &donors[d].index;
-            load_donor_config(cfg, common_dir, &donors[d], donor_cfg, scratch);
-            unsigned donor_ext = repo_external_attr_rules(donor_cfg, common_dir, donors[d].root_dir, scratch);
-            if ((index_attr_rules(odb, didx, donor_ext) & CLEFT_ATTR_RULE_CHECKOUT) != 0u) {
-                continue;
-            }
             if (d == 0) {
                 path_donor = didx;
             }
@@ -1097,7 +1144,6 @@ int cleft_plan_build(
                 }
             }
         }
-        free(donor_cfg);
     }
 
     size_t path_cursor = 0;
@@ -1156,6 +1202,9 @@ int cleft_plan_build(
     }
 
     rc = apply_gitattributes(cfg, odb, common_dir, src_wt_dir, target_commit_oid, plan, scratch);
+    if (rc == CLEFT_OK) {
+        rc = set_donor_verification(cfg, odb, common_dir, donors, donor_count, plan, scratch);
+    }
 fail:
     free(scratch);
     if (rc != CLEFT_OK) {

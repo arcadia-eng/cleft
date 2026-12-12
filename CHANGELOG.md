@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0
+
+Cleft 0.2.0 adds tools to reclaim space and recover work from old checkouts.
+
+- Run `cleft dedupe` to find identical tracked files that can share disk blocks. Add `--apply` to deduplicate them.
+- Preview cleanup with `cleft gc --dry-run`. Cleft keeps dirty and unmerged worktrees by default.
+- Use `cleft gc --attic` to save eligible changes before removal. List snapshots with `cleft attic list` and recover one with `cleft attic restore <id>`. Ignored files are not included.
+- Protect nested checkouts, branches without a first commit and active branches on case-insensitive disks.
+- Preserve file contents when a donor has local Git filters. Avoid a second branch reset when checkout fails.
+- Verify large snapshots without rescanning the file list for each entry.
+
+Source builds now use C23. Prebuilt archives cover macOS and Linux on Arm64 and x86-64. Verify downloads against `SHA256SUMS`.
+
 ## 0.1.0
 
 Initial release.

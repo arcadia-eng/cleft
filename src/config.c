@@ -195,6 +195,12 @@ static CLEFT_CFG_COLD void apply_config_kv(
     if (subsection == NULL) {
         subsection = "";
     }
+    if (cleft_str_eq_ci(section, "filter") &&
+        (cleft_str_eq_ci(key, "clean") || cleft_str_eq_ci(key, "smudge") || cleft_str_eq_ci(key, "process")) &&
+        val != NULL && *val != '\0') {
+        cfg->has_content_filter = true;
+        return;
+    }
     static const char *const k_secs[12] = {
         "include", "includeif", "hook", "remote",
         "core", "extensions", "worktree", "index",
@@ -306,7 +312,7 @@ static CLEFT_CFG_COLD void apply_config_kv(
         {"hookspath", NULL, (uint16_t)offsetof(cleft_config, hooks_path), 4, 3},
         {"attributesfile", NULL, (uint16_t)offsetof(cleft_config, attributes_file), 4, 3},
         {"excludesfile", NULL, (uint16_t)offsetof(cleft_config, excludes_file), 4, 3},
-        {"autocrlf", "input", (uint16_t)offsetof(cleft_config, autocrlf), 4, 0},
+        {"autocrlf", "input", (uint16_t)offsetof(cleft_config, autocrlf), 4, 11},
         {"eol", "crlf", (uint16_t)offsetof(cleft_config, eol_crlf), 4, 4},
         {"logallrefupdates", "always", (uint16_t)offsetof(cleft_config_extra, log_all_ref_updates), 4, 0xc1},
         {"sharedrepository", "umask", (uint16_t)offsetof(cleft_config_extra, shared_repository), 4, 0xa1},
@@ -372,6 +378,9 @@ static CLEFT_CFG_COLD void apply_config_kv(
         }
     } else if (kind == 10) {
         *(bool *)dst = val != NULL && val[0] != '\0';
+    } else if (kind == 11) {
+        cfg->autocrlf_input = cfg_val_eq_ci(val, e->lit);
+        cfg->autocrlf = !cfg->autocrlf_input && parse_cfg_bool(val, false, extra);
     }
 }
 

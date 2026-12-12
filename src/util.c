@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -738,8 +739,12 @@ fail_pipes:
                 fd = open("/dev/null", O_RDONLY);
             }
             if (fd >= 0) {
-                dup2(fd, k);
+                if (dup2(fd, k) < 0) {
+                    _exit(127);
+                }
                 close(fd);
+            } else if (k == 0) {
+                _exit(127);
             }
             if (pipes[k][k == 0] >= 0) {
                 close(pipes[k][k == 0]);
@@ -763,20 +768,25 @@ fail_pipes:
         }
     }
     int sfd = pfds[0].fd;
+    struct sigaction old_pipe;
+    struct sigaction ignore_pipe = {.sa_handler = SIG_IGN};
+    bool io_failed = sfd >= 0 && sigaction(SIGPIPE, &ignore_pipe, &old_pipe) != 0;
+    bool restore_pipe = sfd >= 0 && !io_failed;
     if (sfd >= 0) {
         int flags = fcntl(sfd, F_GETFL, 0);
-        if (flags >= 0) {
-            (void)fcntl(sfd, F_SETFL, flags | O_NONBLOCK);
+        if (flags < 0 || fcntl(sfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            io_failed = true;
         }
     }
 
     size_t stdin_off = 0;
     uint8_t tmp[2048];
-    while (open_fds > 0) {
+    while (open_fds > 0 && !io_failed) {
         if (poll(pfds, 3, -1) < 0) {
             if (errno == EINTR) {
                 continue;
             }
+            io_failed = true;
             break;
         }
         for (int k = 0; k < 3; k++) {
@@ -801,9 +811,14 @@ fail_pipes:
             } else {
                 ssize_t r = read(fd, tmp, sizeof(tmp));
                 if (r > 0) {
-                    (void)cleft_buf_append(k == 1 ? stdout_buf : stderr_buf, tmp, (size_t)r);
+                    if (cleft_buf_append(k == 1 ? stdout_buf : stderr_buf, tmp, (size_t)r) != CLEFT_OK) {
+                        io_failed = true;
+                    }
                 } else if (r == 0 || errno != EINTR) {
                     done = true;
+                    if (r < 0) {
+                        io_failed = true;
+                    }
                 }
             }
             if (done) {
@@ -818,11 +833,17 @@ fail_pipes:
             close(pfds[k].fd);
         }
     }
+    if (restore_pipe && sigaction(SIGPIPE, &old_pipe, NULL) != 0) {
+        io_failed = true;
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
             return -1;
         }
+    }
+    if (io_failed || (status == 0 && stdin_off != stdin_len)) {
+        return -1;
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }

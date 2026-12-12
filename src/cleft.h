@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define CLEFT_VERSION "0.1.0"
+#define CLEFT_VERSION "0.2.0"
 #define CLEFT_OID_MAX_RAWSZ 32
 #define CLEFT_OID_MAX_HEXSZ 64
 #define CLEFT_OID_SHA1_RAWSZ 20
@@ -68,6 +68,7 @@ typedef struct {
     bool trust_ctime;
     bool symlinks;
     bool autocrlf;
+    bool autocrlf_input;
     bool eol_crlf;
     bool sparse_checkout;
     bool sparse_checkout_cone;
@@ -79,6 +80,7 @@ typedef struct {
     bool has_include_if;
     bool has_fsmonitor;
     bool has_config_hooks;
+    bool has_content_filter;
     bool has_promisor;
     cleft_hash_alg hash_alg;
     char hooks_path[CLEFT_PATH_MAX];
