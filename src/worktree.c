@@ -1294,6 +1294,12 @@ static CLEFT_WT_COLD void set_cancel_signals(bool install, struct sigaction old_
     }
 }
 
+static CLEFT_WT_COLD int propagate_cancel(void) {
+    int sig = (int)g_cleft_cancel;
+    raise(sig);
+    return 128 + sig;
+}
+
 static CLEFT_WT_NOINLINE bool join_branch_reflog_path(
     const char *common_dir,
     const char *target_full_ref,
@@ -2116,6 +2122,10 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
     }
 
     set_cancel_signals(false, old_sa);
+    if (g_cleft_cancel) {
+        ret = propagate_cancel();
+        goto out;
+    }
     a->stats.ms_total = cleft_now_ms() - t_start;
     emit_add_summary(a, opts, hook_rc);
     ret = hook_rc;
@@ -2128,26 +2138,25 @@ cleanup_fail:
     if (a->admin_created && a->admin_dir[0] != '\0') {
         (void)cleft_rm_rf(a->admin_dir);
     }
+    bool branch_delete_failed = false;
     if (a->branch_created && a->target_full_ref[0] != '\0') {
         const char *argv[] = {"update-ref", "--no-deref", "-d", a->target_full_ref, a->target_hex, NULL};
-        (void)cleft_run_git_capture(a->repo_cwd, argv, true, NULL);
+        branch_delete_failed = cleft_run_git_capture(a->repo_cwd, argv, true, NULL) != 0;
     }
     if (lock_fd >= 0) {
         close(lock_fd);
     }
     set_cancel_signals(false, old_sa);
 
-    int sig_caught = (int)g_cleft_cancel;
-    if (sig_caught != 0) {
-        raise(sig_caught);
-        ret = 128 + sig_caught;
+    if (g_cleft_cancel) {
+        ret = propagate_cancel();
         goto out;
     }
     if (a->fail_exit_code != 0) {
         ret = a->fail_exit_code;
         goto out;
     }
-    if (rc == CLEFT_ERR_NOTFOUND || rc == CLEFT_ERR_FORMAT || a->branch_reset) {
+    if (rc == CLEFT_ERR_NOTFOUND || rc == CLEFT_ERR_FORMAT || a->branch_reset || branch_delete_failed) {
         if (opts->json_output) {
             emit_json_error("cleft", 128, NULL, "failed to materialize worktree");
             ret = 128;

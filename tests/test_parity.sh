@@ -475,6 +475,11 @@ if "$CLEFT_BIN" -C "$RETRY" add -q -B retry "$TMP_ROOT/retried" retry~1 2>/dev/n
 fi
 assert_eq "$(git -C "$RETRY" rev-parse retry)" "$(git -C "$RETRY" rev-parse main~1)" "branch reset twice"
 [ ! -e "$TMP_ROOT/retried" ] || fail "required filter left a partial worktree"
+git -C "$RETRY" config filter.required.smudge 'if mkdir "$ONCE"; then git update-ref refs/heads/raced main; exit 1; fi; cat'
+if ONCE="$TMP_ROOT/advanced" "$CLEFT_BIN" -C "$RETRY" add -q -B raced "$TMP_ROOT/raced" main~1 2>/dev/null; then
+    fail "retried -B after concurrent branch update"
+fi
+assert_eq "$(git -C "$RETRY" rev-parse raced)" "$(git -C "$RETRY" rev-parse main)" "fallback reset a concurrent branch update"
 for branch in moved unchanged; do
     filter='kill -TERM "$ADD_PID" && cat'
     if [ "$branch" = moved ]; then
@@ -1447,6 +1452,10 @@ d = json.loads(sys.argv[1])
 assert d["ok"] is False and d["exit_code"] == 7, d
 PY
 grep -q "HOOK_FAIL_OUT" "$TMP_ROOT/hk_fail.err" || fail "failing hook stdout must go to stderr under --json"
+printf '#!/bin/sh\nkill -TERM "$ADD_PID"\n' > "$REPO_HK/.git/hooks/post-checkout"
+HK_CANCEL_RC=0
+sh -c 'export ADD_PID=$$; exec "$@"' sh "$CLEFT_BIN" -C "$REPO_HK" add -q -d "$TMP_ROOT/wt_hk_cancel" HEAD || HK_CANCEL_RC=$?
+assert_eq "$HK_CANCEL_RC" 143 "SIGTERM during post-checkout"
 rm -f "$REPO_HK/.git/hooks/post-checkout"
 
 HK_C1="$(git -C "$REPO_HK" rev-parse HEAD~1)"
