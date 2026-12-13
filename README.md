@@ -59,18 +59,18 @@ See the [CLI reference](docs/cleft-docs.md) for all flags, include rules and JSO
 
 ## Benchmarks
 
-Measured on `vercel/next.js` (`f9e8eefcd32d`, 35,856 tracked files) on an Apple M5 (macOS 27.3 arm64, APFS, Apple Git 2.54.0, Cleft 0.1.0) via [`bench/bench.py`](bench/bench.py).
+Measured on `facebook/react` (`d1a08db8453d`, 7,312 tracked files) on an Apple M5 (macOS 27.3 arm64, APFS, Apple Git 2.54.0, Cleft 0.2.1) via [`bench/bench.py`](bench/bench.py).
 
 | Tool | Single HEAD (s) | vs Git | Disk (MiB) | 8-worker swarm (s) | Swarm vs Git |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `cleft` | 0.854 | 5.21x | 16.88 | 5.685 | 2.92x |
-| `cleft --verify=hash` | 1.120 | 3.97x | 16.92 | 7.272 | 2.28x |
-| `git-cow` | 2.348 | 1.90x | 18.71 | 10.338 | 1.61x |
-| `git-coworktree` | 2.968 | 1.50x | 18.74 | 17.509 | 0.95x |
-| `git` | 4.452 | 1.00x | 299.50 | 16.611 | 1.00x |
-| `git-twig` | 8.429 | 0.53x | 17.96 | 28.943 | 0.57x |
+| `cleft` | 0.182 | 6.05x | 2.92 | 1.730 | 15.58x |
+| `git-cow` | 0.358 | 3.08x | 3.46 | 3.100 | 8.70x |
+| `cleft --verify=hash` | 0.962 | 1.15x | 2.93 | 7.029 | 3.83x |
+| `git-coworktree` | 1.081 | 1.02x | 3.45 | 7.306 | 3.69x |
+| `git` | 1.104 | 1.00x | 66.00 | 26.954 | 1.00x |
+| `git-twig` | 1.977 | 0.56x | 3.50 | 12.872 | 2.09x |
 
-See [the benchmark guide](bench/README.md) for the earlier checkout, pinned tools and instructions to run a new comparison on React.
+See [the benchmark guide](bench/README.md) for `HEAD~200`, `Add+Status`, p-values, pinned competitors, and historical `vercel/next.js` (Cleft 0.1.0) results.
 
 ## Coding agents
 

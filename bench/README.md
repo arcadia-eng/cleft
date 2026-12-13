@@ -50,7 +50,44 @@ The `--git-cow` flag expects Roasbeef's binary, not [Onni Monni's git-cow](https
 - **First status:** `git-cow` runs status checks during creation. Report creation, first status and their sum. For concurrent batches, the sum uses the median status time, not the time to check every worktree.
 - **No synthetic cache flushes:** Do not report disk numbers from a noisy host volume; keep the machine quiet across all interleaved rounds.
 
-## Recorded results (`vercel/next.js`, `f9e8eefcd32d`)
+## Recorded results (`facebook/react`, `d1a08db8453d`, Cleft 0.2.1)
+
+Measured on Apple M5 (10 CPUs, 16 GiB RAM, macOS 27.3 arm64, APFS), Apple Git 2.54.0, published Cleft 0.2.1 (139,384 bytes stripped), 7,312 tracked files, 1 warmup + 10 interleaved rounds (`seed=0`) for single checkouts and 1 warmup + 3 rounds for 8-worker swarm, on a dedicated Spotlight-disabled APFS sparse volume. All single-checkout creation comparisons against `cleft` have two-sided Mann-Whitney `p = 1.083e-05`.
+
+### Single worktree at HEAD (7,312 files)
+
+| Tool | Wall median (s) | IQR (s) | p95 (s) | vs Git | Status (ms) | Add+Status (s) | Index (MiB) | Disk (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cleft` | 0.182 | 0.032 | 0.209 | 6.05x | 32.2 | 0.215 | 0.58 | 2.92 |
+| `git-cow` | 0.358 | 0.024 | 0.377 | 3.08x | 29.4 | 0.390 | 1.13 | 3.46 |
+| `cleft --verify=hash` | 0.962 | 0.092 | 1.243 | 1.15x | 31.6 | 0.992 | 0.58 | 2.93 |
+| `git-coworktree` | 1.081 | 0.121 | 1.128 | 1.02x | 33.2 | 1.116 | 1.13 | 3.45 |
+| `git` | 1.104 | 0.038 | 1.484 | 1.00x | 168.9 | 1.306 | 1.13 | 66.00 |
+| `git-twig` | 1.977 | 0.273 | 4.314 | 0.56x | 32.4 | 2.009 | 1.13 | 3.50 |
+
+### Single worktree at HEAD~200 (810 changed paths)
+
+| Tool | Wall median (s) | IQR (s) | p95 (s) | vs Git | Status (ms) | Add+Status (s) | Index (MiB) | Disk (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cleft` | 0.346 | 0.029 | 0.357 | 3.12x | 100.0 | 0.436 | 0.57 | 20.63 |
+| `git-cow` | 0.623 | 0.048 | 0.705 | 1.73x | 94.8 | 0.717 | 1.12 | 21.22 |
+| `cleft --verify=hash` | 0.988 | 0.017 | 1.049 | 1.09x | 98.6 | 1.077 | 0.57 | 20.59 |
+| `git` | 1.080 | 0.088 | 1.130 | 1.00x | 152.4 | 1.212 | 1.12 | 64.18 |
+| `git-coworktree` | 1.195 | 0.058 | 1.255 | 0.90x | 97.2 | 1.288 | 1.12 | 21.56 |
+| `git-twig` | 2.047 | 0.056 | 2.134 | 0.53x | 30.1 | 2.077 | 1.12 | 21.69 |
+
+### Concurrent 8-worker swarm at HEAD (3 rounds x 8 workers)
+
+| Tool | Batch median (s) | IQR (s) | p95 (s) | vs Git | Status (ms) | Add+Status (s) | Disk (MiB) | Workers passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cleft` | 1.730 | 0.203 | 1.775 | 15.58x | 29.4 | 1.759 | 23.43 | 24/24 |
+| `git-cow` | 3.100 | 2.177 | 6.093 | 8.70x | 25.5 | 3.125 | 27.81 | 24/24 |
+| `cleft --verify=hash` | 7.029 | 0.383 | 7.511 | 3.83x | 30.6 | 7.059 | 23.40 | 24/24 |
+| `git-coworktree` | 7.306 | 3.481 | 13.059 | 3.69x | 29.3 | 7.335 | 27.71 | 24/24 |
+| `git-twig` | 12.872 | 2.239 | 15.168 | 2.09x | 30.7 | 12.903 | 27.80 | 24/24 |
+| `git` | 26.954 | 10.093 | 32.980 | 1.00x | 48.6 | 27.017 | 531.31 | 24/24 |
+
+## Historical results (`vercel/next.js`, `f9e8eefcd32d`, Cleft 0.1.0)
 
 Measured on Apple M5 (10 CPUs, 16 GiB RAM, macOS 27.3 arm64, APFS), Apple Git 2.54.0, Cleft 0.1.0 (142,792 bytes stripped), 35,856 tracked files, 1 warmup + 10 interleaved rounds (`seed=0`), disk deltas from 3 runs on a dedicated Spotlight-disabled APFS sparse volume.
 
