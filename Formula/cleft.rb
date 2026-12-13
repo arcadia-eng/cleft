@@ -1,8 +1,8 @@
 class Cleft < Formula
   desc "Create Git worktrees with copy-on-write files"
   homepage "https://cleft.arcadia.is"
-  url "https://github.com/arcadia-eng/cleft/releases/download/v0.2.0/cleft-0.2.0.tar.gz"
-  sha256 "d1706710e29025fb8edc9498e3e5ddd1b7f8e0bcf7b47ac013a85bce1617a6ac"
+  url "https://github.com/arcadia-eng/cleft/releases/download/v0.2.1/cleft-0.2.1.tar.gz"
+  sha256 "974afe45e98a022b3a56756a7420fa7412d4c7bb6523214077f2157e76649646"
   license "MIT"
   head "https://github.com/arcadia-eng/cleft.git", branch: "main"
 
