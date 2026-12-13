@@ -6,7 +6,7 @@ Reproducible benchmark protocol and recorded results for [`bench/bench.py`](benc
 
 This run uses [React at `d1a08db8453d`](https://github.com/facebook/react/commit/d1a08db8453db70462bb43f156b2b34203d45ca3). It has 7,312 tracked files. The earlier checkout differs at 810 paths. Do not compare these times with the older results on a different repository.
 
-Use the [Cleft 0.2.0 release](https://github.com/arcadia-eng/cleft/releases/tag/v0.2.0) executable with `bench/bench.py` from this checkout (do not use the benchmark script bundled with 0.2.0). Put all four executables in a directory called `tools` under the Cleft checkout. Keep Git wrappers off `PATH`.
+Use the [Cleft 0.2.1 release](https://github.com/arcadia-eng/cleft/releases/tag/v0.2.1) executable with `bench/bench.py` from this checkout. Put all four executables in a directory called `tools` under the Cleft checkout. Keep Git wrappers off `PATH`.
 
 Use an empty directory on a dedicated copy-on-write volume for `scratch`. The source repository and all worktrees must share this volume. Use a disposable clone. The runner removes only the worktrees it creates.
 

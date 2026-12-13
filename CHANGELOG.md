@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.1
+
+Cleft 0.2.1 improves worktree creation on APFS and protects concurrent changes.
+
+- Limit concurrent APFS clones and read file names and metadata in one pass.
+- Check source files again before use and remove clones that fail verification.
+- Protect branch updates and worktree registration when other processes change the repository.
+- Preserve concurrent changes if checkout fails, report the first worker error, and honor cancellation during checkout.
+- Use hardware SHA-1 instructions on supported Arm processors while keeping collision detection enabled.
+- Leave unrelated worktrees intact when benchmarks run in an existing checkout.
+
 ## 0.2.0
 
 Cleft 0.2.0 adds tools to reclaim space and recover work from old checkouts.

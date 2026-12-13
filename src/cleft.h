@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define CLEFT_VERSION "0.2.0"
+#define CLEFT_VERSION "0.2.1"
 #define CLEFT_OID_MAX_RAWSZ 32
 #define CLEFT_OID_MAX_HEXSZ 64
 #define CLEFT_OID_SHA1_RAWSZ 20
