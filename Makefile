@@ -25,6 +25,9 @@ else ifeq ($(UNAME_S),Darwin)
   STRIP_FLAGS := -x
   REL_GC_CFLAGS := -flto -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -flto -Wl,-dead_strip
+  ifneq ($(filter arm64-%,$(shell $(CC) $(ARCH_FLAGS) -dumpmachine)),)
+    REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__cstring,__DATA_CONST,__cstring
+  endif
   COLD_OPT_FLAGS := -Oz
 endif
 
