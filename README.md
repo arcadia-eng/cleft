@@ -70,7 +70,7 @@ Measured on `vercel/next.js` (`f9e8eefcd32d`, 35,856 tracked files) on an Apple 
 | `git` | 4.452 | 1.00x | 299.50 | 16.611 | 1.00x |
 | `git-twig` | 8.429 | 0.53x | 17.96 | 28.943 | 0.57x |
 
-Full HEAD~200 results, p-values (all `p <= 0.00073` vs `cleft`), methodology, and pinned competitor commits are in [bench/README.md](bench/README.md).
+See [the benchmark guide](bench/README.md) for the earlier checkout, pinned tools and instructions to run a new comparison on React.
 
 ## Coding agents
 

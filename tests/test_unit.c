@@ -139,6 +139,10 @@ static void test_index_v4_roundtrip(void) {
         assert(cleft_hash_git_object(CLEFT_HASH_SHA1, "blob", paths[i], strlen(paths[i]), false, &entries[i].oid) == CLEFT_OK);
     }
 
+    assert(cleft_index_write(idx_path, 4, CLEFT_HASH_SHA1, entries, 4, false) == CLEFT_OK);
+    struct stat plain;
+    assert(stat(idx_path, &plain) == 0 && plain.st_size >= CLEFT_OID_SHA1_RAWSZ);
+    size_t tree_pos = (size_t)plain.st_size - CLEFT_OID_SHA1_RAWSZ;
     assert(cleft_index_write(idx_path, 4, CLEFT_HASH_SHA1, entries, 4, true) == CLEFT_OK);
 
     cleft_index read_back;
@@ -146,6 +150,13 @@ static void test_index_v4_roundtrip(void) {
     assert(read_back.version == 4);
     assert(read_back.count == 4);
     assert(read_back.has_root_tree);
+    size_t end = read_back.mmap_len - CLEFT_OID_SHA1_RAWSZ;
+    assert(tree_pos + 8 < end);
+    const uint8_t *tree = read_back.mmap_base + tree_pos;
+    assert(memcmp(tree, "TREE", 4) == 0 && cleft_get_be32(tree + 4) == end - tree_pos - 8);
+    cleft_oid sum;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, read_back.mmap_base, end, &sum) == CLEFT_OK);
+    assert(memcmp(read_back.mmap_base + end, sum.bytes, CLEFT_OID_SHA1_RAWSZ) == 0);
     for (int i = 0; i < 4; i++) {
         assert(read_back.entries[i].path_len == strlen(paths[i]));
         assert(strcmp(read_back.entries[i].path, paths[i]) == 0);
@@ -286,7 +297,157 @@ static void test_symlink_containment(void) {
 }
 
 
+bool cleft_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]);
+
+uint64_t cleft_sha1_dc_mask(const uint32_t w[80]);
+const uint32_t *cleft_sha1_dc_schedule(int candidate, int *step);
+
+static uint32_t rotl32(uint32_t x, unsigned n) {
+    return (x << n) | (x >> (32u - n));
+}
+
+static uint32_t rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void reference_sha1_dm(int type, int k, unsigned b, uint32_t dm[80]) {
+    uint32_t dw[85];
+    memset(dw, 0, sizeof(dw));
+    uint32_t bit = 1u << b;
+    dw[k + 20] = bit;
+    if (type == 2) {
+        dw[k + 6] = rotr32(bit, 1);
+        dw[k + 8] = rotr32(bit, 1);
+    }
+    for (int i = k + 16; i < 80; i++) {
+        dw[i + 5] = rotl32(dw[i + 2] ^ dw[i - 3] ^ dw[i - 9] ^ dw[i - 11], 1);
+    }
+    for (int i = k - 1; i >= -5; i--) {
+        dw[i + 5] = rotr32(dw[i + 21], 1) ^ dw[i + 18] ^ dw[i + 13] ^ dw[i + 7];
+    }
+    for (int i = 0; i < 80; i++) {
+        dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^
+                rotl32(dw[i + 2] ^ dw[i + 1] ^ dw[i], 30);
+    }
+}
+
+static bool reference_sha1_filter(int type, int k, unsigned b, const uint32_t w[80]) {
+    static const uint8_t k_ubc[6] = {15, 50, 147, 85, 182, 55};
+    for (size_t i = 0; i < 6; i++) {
+        uint8_t e = k_ubc[i];
+        int t = k + (int)(e & 31u);
+        if ((e & 0x80u) != 0u && type != 2) {
+            continue;
+        }
+        if (t + 1 < 78) {
+            unsigned sh = b + ((unsigned)(e >> 5) & 3u);
+            if ((((w[t] >> sh) ^ (w[t + 1] >> (sh + 5))) & 1u) == 0u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void check_sha1_candidates(const uint32_t w[80], bool check_schedules) {
+    static const uint8_t ranges[5][3] = {
+        {0, 42, 52}, {1, 46, 50}, {2, 45, 58}, {3, 46, 46}, {3, 49, 51}
+    };
+    uint64_t expected = 0;
+    int count = 0;
+    for (size_t i = 0; i < 5; i++) {
+        int family = ranges[i][0];
+        int type = family / 2 + 1;
+        unsigned b = (unsigned)(family % 2) * 2u;
+        for (int k = ranges[i][1]; k <= ranges[i][2]; k++) {
+            int candidate = family * 17 + (k - 42);
+            if (reference_sha1_filter(type, k, b, w)) {
+                expected |= UINT64_C(1) << candidate;
+            }
+            if (check_schedules) {
+                uint32_t dm[80];
+                reference_sha1_dm(type, k, b, dm);
+                int step;
+                const uint32_t *actual = cleft_sha1_dc_schedule(candidate, &step);
+                assert(step == k + (type == 1 ? 10 : 12));
+                assert(memcmp(dm, actual, sizeof(dm)) == 0);
+            }
+            count++;
+        }
+    }
+    assert(count == 34);
+    assert(cleft_sha1_dc_mask(w) == expected);
+}
+
+static void test_sha1_candidates(void) {
+    uint32_t w[80] = {0};
+    check_sha1_candidates(w, true);
+    for (int i = 0; i < 80; i++) {
+        w[i] = 31u;
+    }
+    check_sha1_candidates(w, false);
+    for (int t = 57; t < 80; t++) {
+        for (unsigned bit = 0; bit < 10; bit++) {
+            w[t] ^= 1u << bit;
+            check_sha1_candidates(w, false);
+            w[t] ^= 1u << bit;
+        }
+    }
+
+    uint32_t seed = 0x9e3779b9u;
+    for (int trial = 0; trial < 1024; trial++) {
+        for (int i = 0; i < 80; i++) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            w[i] = seed;
+        }
+        check_sha1_candidates(w, false);
+    }
+    g_passed++;
+}
+
+static void check_sha1_dc(const void *data, size_t len, int expected) {
+    cleft_hash_ctx scalar;
+    cleft_hash_init(&scalar, CLEFT_HASH_SHA1, true);
+    uint8_t padded[384] = {0};
+    assert(len <= sizeof(padded) - 9);
+    size_t total = (len + 9 + 63) & ~(size_t)63;
+    memcpy(padded, data, len);
+    padded[len] = 0x80u;
+    cleft_put_be64(padded + total - 8, (uint64_t)len * 8u);
+    for (size_t i = 0; i < total; i += 64) {
+        if (cleft_sha1_dc_scalar(scalar.state, padded + i)) {
+            scalar.collision_found = true;
+        }
+    }
+
+    cleft_hash_ctx ctx;
+    cleft_oid oid;
+    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
+    cleft_hash_update(&ctx, data, len);
+    assert(cleft_hash_final(&ctx, &oid) == expected);
+    assert(ctx.collision_found == scalar.collision_found);
+    cleft_oid plain;
+    assert(cleft_hash_buffer(CLEFT_HASH_SHA1, data, len, &plain) == CLEFT_OK);
+    assert(oid.len == 20 && cleft_oid_eq(&oid, &plain));
+    for (size_t i = 0; i < 5; i++) {
+        assert(cleft_get_be32(oid.bytes + i * 4) == scalar.state[i]);
+    }
+    g_passed++;
+}
+
 static void test_sha1_dc_collision(void) {
+    static const size_t lengths[] = {0, 55, 56, 63, 64, 65, 128};
+    uint8_t input[128];
+    for (size_t i = 0; i < sizeof(input); i++) {
+        input[i] = (uint8_t)(i * 197u + 31u);
+    }
+    check_sha1_dc("abc", 3, CLEFT_OK);
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        check_sha1_dc(input, lengths[i], CLEFT_OK);
+    }
+
     static const uint8_t shattered1[320] = {
         0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x33, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a, 0x0a,
         0x0a, 0x31, 0x20, 0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x2f, 0x57, 0x69, 0x64, 0x74,
@@ -338,22 +499,13 @@ static void test_sha1_dc_collision(void) {
     check_hex(&oid1, "f92d74e3874587aaf443d1db961d4e26dde13e9c", "shattered1_sha1");
     check_hex(&oid2, "f92d74e3874587aaf443d1db961d4e26dde13e9c", "shattered2_sha1");
 
-    cleft_hash_ctx ctx;
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
-    cleft_hash_update(&ctx, shattered1, sizeof(shattered1));
-    assert(cleft_hash_final(&ctx, &oid1) == CLEFT_ERR_FORMAT);
-
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
-    cleft_hash_update(&ctx, shattered2, sizeof(shattered2));
-    assert(cleft_hash_final(&ctx, &oid2) == CLEFT_ERR_FORMAT);
+    check_sha1_dc(shattered1, sizeof(shattered1), CLEFT_ERR_FORMAT);
+    check_sha1_dc(shattered2, sizeof(shattered2), CLEFT_ERR_FORMAT);
 
     uint8_t clean[320];
     memcpy(clean, shattered1, sizeof(clean));
     clean[319] ^= 0x01u;
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA1, true);
-    cleft_hash_update(&ctx, clean, sizeof(clean));
-    assert(cleft_hash_final(&ctx, &oid1) == CLEFT_OK);
-    g_passed += 3;
+    check_sha1_dc(clean, sizeof(clean), CLEFT_OK);
 }
 
 static void test_index_certifiable_and_nsec(void) {
@@ -1238,6 +1390,7 @@ static void test_gc_attic_id_is_valid(void) {
 
 int main(void) {
     test_hashes();
+    test_sha1_candidates();
     test_sha1_dc_collision();
     test_inflate();
     test_inflate_zero_byte();
