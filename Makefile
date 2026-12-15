@@ -17,8 +17,8 @@ STRIP_BINARY ?= yes
 ifeq ($(UNAME_S),Linux)
   LDLIBS := -lpthread
   STRIP_FLAGS := --strip-all -R .comment
-  REL_GC_CFLAGS := -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
-  REL_GC_LDFLAGS := -Wl,--gc-sections -Wl,-z,max-page-size=4096
+  REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
+  REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096
   COLD_OPT_FLAGS := -Os
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
