@@ -1,3 +1,0 @@
-lands-by: qa
-sensitive: qa.tasks .lane .github/workflows/ci.yml .github/workflows/release.yml
-check-files: qa.tasks .lane
