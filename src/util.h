@@ -44,6 +44,7 @@ int cleft_path_join(char *out, size_t out_sz, const char *a, const char *b);
 char *cleft_path_join_alloc(const char *a, const char *b);
 int cleft_path_dirname(const char *path, char *out, size_t out_sz);
 int cleft_path_realpath(const char *path, char *out, size_t out_sz);
+void cleft_canonicalize_path_best(const char *path, char *out, size_t out_sz);
 int cleft_path_make_abs(const char *path, char *out, size_t out_sz);
 int cleft_path_relpath(const char *from_dir, const char *to_path, char *out, size_t out_sz);
 bool cleft_path_is_within(const char *root_abs, const char *candidate_abs);
@@ -52,6 +53,8 @@ bool cleft_gitignore_match_path(const char *pattern, const char *rel_path, bool 
 bool cleft_gitignore_prefix_could_match(const char *pattern, const char *dir_rel, bool anchored);
 
 int cleft_mkdir_p(const char *path, mode_t mode);
+DIR *cleft_opendir_at(int parent_fd, const char *name);
+int cleft_empty_dir(DIR *d);
 int cleft_rm_rf(const char *path);
 int cleft_write_file_locked(const char *path, const char *lock_path, const void *data, size_t len, mode_t mode);
 int cleft_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode);

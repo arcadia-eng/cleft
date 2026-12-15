@@ -13,7 +13,7 @@
         in {
           default = pkgs.stdenv.mkDerivation {
             pname = "cleft";
-            version = "0.2.1";
+            version = "0.2.2";
             src = self;
             installPhase = ''
               runHook preInstall

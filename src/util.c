@@ -386,6 +386,40 @@ CLEFT_UTIL_COLD int cleft_path_realpath(const char *path, char *out, size_t out_
     return rc;
 }
 
+CLEFT_UTIL_COLD void cleft_canonicalize_path_best(const char *path, char *out, size_t out_sz) {
+    char (*b)[CLEFT_PATH_MAX] = malloc(2 * sizeof(*b));
+    if (b == NULL) {
+        cleft_copy_cstr(out, out_sz, path);
+        return;
+    }
+    char *cur = b[0];
+    char *prefix = b[1];
+    cleft_copy_cstr(cur, CLEFT_PATH_MAX, path);
+    cur[cleft_path_trim_len(cur)] = '\0';
+    if (cleft_path_realpath(cur, out, out_sz) == CLEFT_OK) {
+        free(b);
+        return;
+    }
+    cleft_copy_cstr(prefix, CLEFT_PATH_MAX, cur);
+    for (;;) {
+        if (!cleft_path_step_parent(prefix, CLEFT_PATH_MAX)) {
+            cleft_copy_cstr(out, out_sz, cur);
+            break;
+        }
+        if (cleft_path_realpath(prefix, out, out_sz) == CLEFT_OK) {
+            const char *rest = cur + strlen(prefix);
+            while (*rest == '/') {
+                rest++;
+            }
+            if (*rest != '\0' && cleft_path_join(out, out_sz, out, rest) != CLEFT_OK) {
+                cleft_copy_cstr(out, out_sz, cur);
+            }
+            break;
+        }
+    }
+    free(b);
+}
+
 int cleft_path_make_abs(const char *path, char *out, size_t out_sz) {
     if (path[0] == '/') {
         size_t len = cleft_path_trim_len(path);
@@ -503,6 +537,18 @@ CLEFT_UTIL_COLD int cleft_mkdir_p(const char *path, mode_t mode) {
     return rc;
 }
 
+CLEFT_UTIL_COLD DIR *cleft_opendir_at(int parent_fd, const char *name) {
+    int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return NULL;
+    }
+    DIR *d = fdopendir(fd);
+    if (d == NULL) {
+        close(fd);
+    }
+    return d;
+}
+
 static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
     struct stat st;
     if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -515,27 +561,30 @@ static CLEFT_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
             fchmodat(parent_fd, name, (mode_t)((st.st_mode & 0777u) | 0700u), 0) != 0) {
             return CLEFT_ERR_IO;
         }
-        int dirfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        DIR *d = dirfd >= 0 ? fdopendir(dirfd) : NULL;
+        DIR *d = cleft_opendir_at(parent_fd, name);
         if (d == NULL) {
-            if (dirfd >= 0) {
-                close(dirfd);
-            }
             return CLEFT_ERR_IO;
         }
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (!cleft_is_dot_dir(ent->d_name)) {
-                int r = rm_rf_at(dirfd, ent->d_name);
-                if (r != CLEFT_OK && child_rc == CLEFT_OK) {
-                    child_rc = r;
-                }
-            }
-        }
+        child_rc = cleft_empty_dir(d);
         closedir(d);
         uflags = AT_REMOVEDIR;
     }
     return (unlinkat(parent_fd, name, uflags) != 0 && errno != ENOENT) ? CLEFT_ERR_IO : child_rc;
+}
+
+CLEFT_UTIL_COLD int cleft_empty_dir(DIR *d) {
+    int fd = dirfd(d);
+    int rc = CLEFT_OK;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (!cleft_is_dot_dir(ent->d_name)) {
+            int r = rm_rf_at(fd, ent->d_name);
+            if (rc == CLEFT_OK) {
+                rc = r;
+            }
+        }
+    }
+    return rc;
 }
 
 CLEFT_UTIL_COLD int cleft_rm_rf(const char *path) {

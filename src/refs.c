@@ -432,35 +432,18 @@ static CLEFT_REF_COLD bool same_ref(const char *dir, const char *held, const cha
     return false;
 }
 
-static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *wt_gitdir, const char *name, const char *full_ref, int mode) {
-    int *ep = &errno;
-    *ep = 0;
-    if (mode == 1) {
-        char *cur = malloc(CLEFT_PATH_MAX);
-        if (cur == NULL) {
-            return true;
-        }
-        bool hit = false;
-        if (cleft_read_symref_joined(wt_gitdir, name, cur, CLEFT_PATH_MAX)) {
-            for (int depth = 0; depth < 16; depth++) {
-                *ep = 0;
-                if (!cleft_read_symref_joined(common_dir, cur, cur, CLEFT_PATH_MAX)) {
-                    break;
-                }
-            }
-            hit = same_ref(common_dir, cur, full_ref);
-        }
-        hit = hit || *ep == ENOMEM;
-        free(cur);
-        return hit;
-    }
+static CLEFT_REF_COLD int admin_read_status(void) {
+    return errno == 0 || errno == ENOENT || errno == ENOTDIR ? CLEFT_OK : CLEFT_ERR_IO;
+}
+
+static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *wt_gitdir, const char *name, const char *full_ref, bool bisect) {
     char *buf = cleft_read_joined_trimmed_alloc(wt_gitdir, name);
     if (buf == NULL) {
-        return *ep == ENOMEM;
+        return errno == ENOMEM;
     }
     bool ok = false;
-    if (mode != 2 || buf[0] != '\0') {
-        if (mode == 2 && strncmp(buf, "refs/heads/", 11) != 0) {
+    if (!bisect || buf[0] != '\0') {
+        if (bisect && strncmp(buf, "refs/heads/", 11) != 0) {
             cleft_buf branch = {0};
             ok = cleft_buf_appendf(&branch, "refs/heads/%s", buf) != CLEFT_OK ||
                  same_ref(common_dir, branch.data, full_ref);
@@ -473,23 +456,32 @@ static CLEFT_REF_COLD bool ref_file_matches(const char *common_dir, const char *
     return ok;
 }
 
-static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref) {
-    static const char *const files[4] = {
-        "HEAD",
-        "rebase-merge/head-name",
-        "rebase-apply/head-name",
-        "BISECT_START"
-    };
-    for (size_t i = 0; i < 4; i++) {
-        if (ref_file_matches(common_dir, wt_gitdir, files[i], full_ref, i == 0 ? 1 : (i == 3 ? 2 : 0))) {
-            return true;
+static CLEFT_REF_COLD int check_gitdir_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref, char *cur) {
+    if (cleft_read_symref_joined(wt_gitdir, "HEAD", cur, CLEFT_PATH_MAX)) {
+        for (int depth = 0; depth < 16; depth++) {
+            if (!cleft_read_symref_joined(common_dir, cur, cur, CLEFT_PATH_MAX)) {
+                if (admin_read_status() != CLEFT_OK) {
+                    return CLEFT_ERR_IO;
+                }
+                break;
+            }
         }
+        if (same_ref(common_dir, cur, full_ref)) {
+            return CLEFT_ERR_EXISTS;
+        }
+    } else if (admin_read_status() != CLEFT_OK) {
+        return CLEFT_ERR_IO;
+    }
+    if (ref_file_matches(common_dir, wt_gitdir, "rebase-merge/head-name", full_ref, false) ||
+        ref_file_matches(common_dir, wt_gitdir, "rebase-apply/head-name", full_ref, false) ||
+        ref_file_matches(common_dir, wt_gitdir, "BISECT_START", full_ref, true)) {
+        return CLEFT_ERR_EXISTS;
     }
     uint8_t *raw = NULL;
     size_t len = 0;
     int urc = cleft_read_joined_file(wt_gitdir, "rebase-merge/update-refs", &raw, &len);
     if (urc != CLEFT_OK) {
-        return urc == CLEFT_ERR_NOMEM;
+        return urc == CLEFT_ERR_NOMEM ? urc : CLEFT_OK;
     }
     bool matched = false;
     size_t pos = 0;
@@ -511,51 +503,89 @@ static CLEFT_REF_COLD bool gitdir_uses_ref(const char *common_dir, const char *w
         }
     }
     free(raw);
-    return matched;
+    return matched ? CLEFT_ERR_EXISTS : CLEFT_OK;
 }
 
-CLEFT_REF_COLD int cleft_refs_check_branch_checked_out_ex(
+static CLEFT_REF_COLD int check_destination(const char *admin, const char *dest, char *root) {
+    errno = 0;
+    if (!cleft_resolve_admin_wt_root(admin, 0u, root, CLEFT_PATH_MAX)) {
+        return admin_read_status();
+    }
+    if (strcmp(root, dest) == 0) {
+        return CLEFT_ERR_EXISTS;
+    }
+    struct stat st;
+    if (stat(root, &st) == 0) {
+        return CLEFT_OK;
+    }
+    cleft_canonicalize_path_best(root, root, CLEFT_PATH_MAX);
+    if (strcmp(root, dest) == 0) {
+        return CLEFT_ERR_EXISTS;
+    }
+#ifdef __APPLE__
+    if (cleft_str_eq_ci(root, dest) && cleft_path_step_parent(root, CLEFT_PATH_MAX)) {
+        return pathconf(root, _PC_CASE_SENSITIVE) == 0 ? CLEFT_ERR_EXISTS : CLEFT_OK;
+    }
+#endif
+    return CLEFT_OK;
+}
+
+CLEFT_REF_COLD int cleft_refs_check_worktrees(
     const char *common_dir,
     const char *full_ref,
     bool check_main_head,
-    char *holder_out,
-    size_t holder_sz
+    const char *dest,
+    bool *locked,
+    char *holder
 ) {
-    if (check_main_head && gitdir_uses_ref(common_dir, common_dir, full_ref)) {
-        if (holder_out != NULL) {
-            (void)cleft_path_dirname(common_dir, holder_out, holder_sz);
-        }
-        return CLEFT_ERR_EXISTS;
+    if (holder != NULL) {
+        holder[0] = '\0';
     }
-    char *mem = malloc(CLEFT_PATH_MAX * 2u);
-    if (mem == NULL) {
-        if (holder_out != NULL && holder_sz > 0) {
-            holder_out[0] = '\0';
-        }
+    char (*b)[CLEFT_PATH_MAX] = malloc(3 * sizeof(*b));
+    if (b == NULL) {
         return CLEFT_ERR_NOMEM;
     }
-    DIR *d = cleft_opendir_joined(common_dir, "worktrees", mem, CLEFT_PATH_MAX);
+    if (full_ref != NULL && check_main_head) {
+        int rc = check_gitdir_ref(common_dir, common_dir, full_ref, b[2]);
+        if (rc != CLEFT_OK) {
+            if (rc == CLEFT_ERR_EXISTS && holder != NULL) {
+                (void)cleft_path_dirname(common_dir, holder, CLEFT_PATH_MAX);
+            }
+            free(b);
+            return rc;
+        }
+    }
+    errno = 0;
+    DIR *d = cleft_opendir_joined(common_dir, "worktrees", b[0], CLEFT_PATH_MAX);
     int rc = CLEFT_OK;
-    if (d != NULL) {
-        char *sub = mem + CLEFT_PATH_MAX;
+    if (d == NULL) {
+        rc = errno == ENOENT ? CLEFT_OK : CLEFT_ERR_IO;
+    } else {
         const char *name;
-        while ((name = cleft_readdir_joined(d, mem, sub, CLEFT_PATH_MAX)) != NULL) {
-            if (gitdir_uses_ref(common_dir, sub, full_ref)) {
-                if (holder_out != NULL) {
-                    cleft_copy_cstr(holder_out, holder_sz, name);
+        while ((name = cleft_readdir_joined(d, b[0], b[1], CLEFT_PATH_MAX)) != NULL) {
+            if (dest != NULL) {
+                rc = check_destination(b[1], dest, b[2]);
+                if (rc == CLEFT_ERR_EXISTS && locked != NULL) {
+                    *locked = cleft_joined_stat(b[1], "locked", NULL, false);
                 }
-                rc = CLEFT_ERR_EXISTS;
-                break;
+                if (rc != CLEFT_OK) {
+                    break;
+                }
+            }
+            if (full_ref != NULL) {
+                rc = check_gitdir_ref(common_dir, b[1], full_ref, b[2]);
+                if (rc == CLEFT_ERR_EXISTS && holder != NULL) {
+                    cleft_copy_cstr(holder, CLEFT_PATH_MAX, name);
+                }
+                if (rc != CLEFT_OK) {
+                    break;
+                }
             }
         }
         closedir(d);
     }
-    free(mem);
+    free(b);
     return rc;
-}
-
-CLEFT_REF_COLD int cleft_refs_check_branch_checked_out(const char *common_dir, const char *full_ref, char *holder_out, size_t holder_sz) {
-    return cleft_refs_check_branch_checked_out_ex(common_dir, full_ref, true, holder_out, holder_sz);
 }
 
 CLEFT_REF_COLD int cleft_refs_write_branch(const char *common_dir, const char *full_ref, const cleft_oid *oid, bool allow_overwrite) {

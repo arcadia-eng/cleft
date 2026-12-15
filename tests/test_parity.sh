@@ -534,7 +534,64 @@ pass "21 SHA-256 object format repository parity"
 [ -d "$TMP_ROOT/wt_moved" ] || fail "cleft move failed"
 (cd "$REPO" && "$CLEFT_BIN" remove --force "$TMP_ROOT/wt_moved")
 (cd "$REPO" && "$CLEFT_BIN" prune)
-pass "22 passthrough subcommands (list, lock, unlock, move, remove, prune)"
+pass "22 worktree subcommands (list, lock, unlock, move, remove, prune)"
+
+python3 - "$CLEFT_BIN" "$TMP_ROOT" <<'PY'
+import fcntl, os, pathlib, subprocess, sys
+
+binary, root = sys.argv[1:]
+repo = pathlib.Path(root) / "prune"
+subprocess.run(["git", "init", "-q", repo], check=True)
+common = repo / ".git"
+admins = common / "worktrees"
+
+def prune(*args):
+    return subprocess.run([binary, "-C", repo, "prune", *args], check=True, capture_output=True).stderr
+
+for name, reason in {"empty": b"", "user": b"on removable drive", "prefix": b"initializing build",
+                     "nul": b"initializing\0extra", "existing": b"initializing",
+                     "spaces": b" initializing ", "incomplete": b"initializing\n",
+                     "fresh": b"initializing", "old": b"initializing\n"}.items():
+    admin = admins / name
+    admin.mkdir(parents=True)
+    if name != "incomplete":
+        (admin / "gitdir").write_text(str(repo / name / ".git") + "\n")
+    lock = admin / "locked"
+    lock.write_bytes(reason)
+    if name not in {"fresh", "incomplete"}:
+        os.utime(lock, (1, 1))
+(repo / "existing").mkdir()
+for name in ("linked", "damaged"):
+    admin = admins / name
+    admin.mkdir()
+    (admin / "locked").write_bytes(b"initializing\n")
+(admins / "linked" / "gitdir").symlink_to("missing")
+(admins / "damaged" / "index").write_bytes(b"staged")
+(admins / "linklock").mkdir()
+(admins / "linklock" / "locked").symlink_to("../damaged/locked")
+with (common / "cleft-worktree.lock").open("w") as guard:
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    prune("--expire=now")
+    assert (admins / "old").exists()
+prune("-n", "-v")
+for expiry in ("never", "false"):
+    prune("--expire=" + expiry)
+    assert (admins / "old" / "locked").exists(), expiry
+incomplete = admins / "incomplete"
+prune()
+assert (incomplete / "locked").read_bytes() == b"initializing\n"
+assert not (admins / "old").exists()
+os.utime(incomplete / "locked", (1, 1))
+assert b"worktrees/incomplete" in prune("-n", "-v")
+assert incomplete.exists()
+assert b"worktrees/incomplete" in prune("-v")
+assert not incomplete.exists()
+assert (admins / "fresh" / "locked").exists()
+prune("--expire=now")
+assert {p.name for p in admins.iterdir()} == {"empty", "user", "prefix", "nul", "spaces", "existing", "linked", "damaged", "linklock"}
+assert all((p / "locked").exists() for p in admins.iterdir())
+PY
+pass "22a prune preserves user locks, live registrations and existing directories"
 
 if [ "$COW_SUPPORTED" = "0" ]; then
     JSON_FALLBACK="$(cd "$REPO" && env -u CLEFT_ALLOW_COPY_FALLBACK "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_ext4_fb" HEAD)"
@@ -1402,6 +1459,21 @@ if (git rebase -h 2>&1 || true) | grep -q -- "--update-refs"; then
     assert_eq "$BIU_RC" "128" "branch-in-use during git rebase --update-refs must refuse -B sub"
     git -C "$REPO_BIU" rebase --abort >/dev/null 2>&1
 fi
+if [ "$EUID" -ne 0 ]; then
+    git -C "$REPO_BIU" worktree add -q "$TMP_ROOT/wt_biu_sub" sub
+    for target in wt_biu_sub wt_biu_sub/HEAD; do
+        (
+            admin="$REPO_BIU/.git/worktrees/$target"
+            trap 'chmod u+rwX "$admin"' EXIT
+            chmod 000 "$admin"
+            BIU_RC=0
+            "$CLEFT_BIN" -C "$REPO_BIU" add -B sub "$TMP_ROOT/wt_biu_duplicate" HEAD 2>/dev/null || BIU_RC=$?
+            assert_eq "$BIU_RC" "128" "add -B with unreadable $target"
+            assert_eq "$(git -C "$REPO_BIU" rev-parse sub)" "$(git -C "$REPO_BIU" rev-parse HEAD~1)" "sub must not move"
+            [ ! -e "$TMP_ROOT/wt_biu_duplicate" ] && [ ! -e "$REPO_BIU/.git/worktrees/wt_biu_duplicate" ] || fail "duplicate worktree for sub"
+        )
+    done
+fi
 pass "46 branch-in-use guard from .git/ cwd, git bisect, and git rebase --update-refs"
 
 # 47. Mutually exclusive --detach and -b/-B rejected with exit 128
@@ -1526,11 +1598,19 @@ printf "three\n" > "$REPO_R50/marker.txt"
 git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "three"
 
 python3 - "$CLEFT_BIN" "$REPO_R50" "$TMP_ROOT/wt_r50_race" <<'PY'
-import fcntl, os, subprocess, sys
+import fcntl, json, os, subprocess, sys, time
 cleft, repo, dest = sys.argv[1:]
-path = repo + "/.git/cleft-worktree.lock"
+path = os.path.realpath(repo) + "/.git/cleft-worktree.lock"
 with open(path, "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    print(f"pid={os.getpid()} started={int(time.time())}", file=lock, flush=True)
+    blocked = subprocess.run([cleft, "-C", repo, "add", "--json", dest, "topic"],
+                             capture_output=True, text=True, timeout=15)
+    assert blocked.returncode == 128 and not os.path.exists(dest), blocked
+    error = json.loads(blocked.stdout)["error"]
+    assert path in error and f"pid={os.getpid()}" in error and "alive" in error, error
+    lock.seek(0)
+    lock.truncate()
     stale = subprocess.Popen(["true"])
     stale.wait()
     print(stale.pid, file=lock, flush=True)

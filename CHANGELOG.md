@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+- Reduce registration scans and `realpath` calls in repositories with hundreds of worktrees.
+- Record lock holder details in `cleft-worktree.lock`. On timeout, report the holder PID, status, and lock path.
+- Prune expired `initializing` locks only when the worktree directory is missing. Keep user locks.
+
 ## 0.2.1
 
 Cleft 0.2.1 improves worktree creation on APFS and protects concurrent changes.

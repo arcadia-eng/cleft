@@ -53,7 +53,18 @@ Remove the worktree and its registration.
 Restore worktree administrative links.
 .TP
 .BI "prune " "[options]"
-Remove stale worktree administrative records.
+Run Git's prune and also remove registrations when the directory is missing
+and the lock says exactly
+.B initializing
+after trimming whitespace.
+The lock must be older than one hour unless you set
+.BR \-\-expire=\fItime\fR .
+Other locks stay in place.
+Use
+.B \-\-dry\-run
+to preview removals or
+.B \-\-verbose
+to report them.
 .TP
 .BI "include " "[\-\-json] [\-h|\-\-help] [\-\-] path"
 Apply the current worktree's include file to an existing destination.
@@ -79,7 +90,7 @@ List, restore, or drop worktree snapshots created by
 Probe the worktree filesystem, or the current directory outside a worktree.
 An unsupported filesystem is a probe result, not a command failure.
 .PP
-List, lock, unlock, move, remove, repair and prune pass their arguments
+List, lock, unlock, move, remove, and repair pass their arguments
 to Git. See
 .BR git-worktree (1)
 for their options and version requirements.
