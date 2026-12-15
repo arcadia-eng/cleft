@@ -245,6 +245,28 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
     };
     int ci = cleft_str_index(argv[1], k_cmds, 12, false);
     if (ci < 0) {
+        if (strcmp(argv[1], "prune") == 0) {
+            bool dry = false;
+            bool verbose = false;
+            const char *expire = "1.hour.ago";
+            int i = 2;
+            for (; i < argc; i++) {
+                const char *a = argv[i];
+                if (strcmp(a, "--dry-run") == 0) {
+                    dry = true;
+                } else if (strcmp(a, "--verbose") == 0) {
+                    verbose = true;
+                } else if (a[0] == '-' && a[1] && !a[1 + strspn(a + 1, "nv")]) {
+                    dry |= strchr(a, 'n') != NULL;
+                    verbose |= strchr(a, 'v') != NULL;
+                } else if (!opt_val(a, "--expire", argc, argv, &i, &expire) || !expire) {
+                    break;
+                }
+            }
+            if (i == argc && expire != NULL) {
+                return cleft_cmd_prune(argv, dry, verbose, expire);
+            }
+        }
         cleft_exec_git_worktree(argc, argv);
         return 127;
     }

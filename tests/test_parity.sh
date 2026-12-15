@@ -534,7 +534,63 @@ pass "21 SHA-256 object format repository parity"
 [ -d "$TMP_ROOT/wt_moved" ] || fail "cleft move failed"
 (cd "$REPO" && "$CLEFT_BIN" remove --force "$TMP_ROOT/wt_moved")
 (cd "$REPO" && "$CLEFT_BIN" prune)
-pass "22 passthrough subcommands (list, lock, unlock, move, remove, prune)"
+pass "22 worktree subcommands (list, lock, unlock, move, remove, prune)"
+
+python3 - "$CLEFT_BIN" "$TMP_ROOT" <<'PY'
+import fcntl, os, pathlib, subprocess, sys
+
+binary, root = sys.argv[1:]
+repo = pathlib.Path(root) / "prune"
+subprocess.run(["git", "init", "-q", repo], check=True)
+common = repo / ".git"
+admins = common / "worktrees"
+
+def prune(*args):
+    return subprocess.run([binary, "-C", repo, "prune", *args], check=True, capture_output=True).stderr
+
+for name, reason in {"empty": b"", "user": b"on removable drive", "prefix": b"initializing build",
+                     "nul": b"initializing\0extra", "existing": b"initializing",
+                     "spaces": b" initializing ", "incomplete": b"initializing\n",
+                     "fresh": b"initializing", "old": b"initializing\n"}.items():
+    admin = admins / name
+    admin.mkdir(parents=True)
+    if name != "incomplete":
+        (admin / "gitdir").write_text(str(repo / name / ".git") + "\n")
+    lock = admin / "locked"
+    lock.write_bytes(reason)
+    if name not in {"fresh", "incomplete"}:
+        os.utime(lock, (1, 1))
+(repo / "existing").mkdir()
+for name in ("linked", "damaged"):
+    admin = admins / name
+    admin.mkdir()
+    (admin / "locked").write_bytes(b"initializing\n")
+(admins / "linked" / "gitdir").symlink_to("missing")
+(admins / "damaged" / "index").write_bytes(b"staged")
+(admins / "linklock").mkdir()
+(admins / "linklock" / "locked").symlink_to("../damaged/locked")
+with (common / "cleft-worktree.lock").open("w") as guard:
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    prune("--expire=now")
+    assert (admins / "old").exists()
+prune("-n", "-v")
+prune("--expire=never")
+assert (admins / "old").exists()
+incomplete = admins / "incomplete"
+prune()
+assert (incomplete / "locked").read_bytes() == b"initializing\n"
+assert not (admins / "old").exists()
+os.utime(incomplete / "locked", (1, 1))
+assert b"worktrees/incomplete" in prune("-n", "-v")
+assert incomplete.exists()
+assert b"worktrees/incomplete" in prune("-v")
+assert not incomplete.exists()
+assert (admins / "fresh" / "locked").exists()
+prune("--expire=now")
+assert {p.name for p in admins.iterdir()} == {"empty", "user", "prefix", "nul", "spaces", "existing", "linked", "damaged", "linklock"}
+assert all((p / "locked").exists() for p in admins.iterdir())
+PY
+pass "22a prune preserves user locks, live registrations and existing directories"
 
 if [ "$COW_SUPPORTED" = "0" ]; then
     JSON_FALLBACK="$(cd "$REPO" && env -u CLEFT_ALLOW_COPY_FALLBACK "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_ext4_fb" HEAD)"
@@ -1526,11 +1582,19 @@ printf "three\n" > "$REPO_R50/marker.txt"
 git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "three"
 
 python3 - "$CLEFT_BIN" "$REPO_R50" "$TMP_ROOT/wt_r50_race" <<'PY'
-import fcntl, os, subprocess, sys
+import fcntl, json, os, subprocess, sys, time
 cleft, repo, dest = sys.argv[1:]
-path = repo + "/.git/cleft-worktree.lock"
+path = os.path.realpath(repo) + "/.git/cleft-worktree.lock"
 with open(path, "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    print(f"pid={os.getpid()} started={int(time.time())}", file=lock, flush=True)
+    blocked = subprocess.run([cleft, "-C", repo, "add", "--json", dest, "topic"],
+                             capture_output=True, text=True, timeout=15)
+    assert blocked.returncode == 128 and not os.path.exists(dest), blocked
+    error = json.loads(blocked.stdout)["error"]
+    assert path in error and f"pid={os.getpid()}" in error and "alive" in error, error
+    lock.seek(0)
+    lock.truncate()
     stale = subprocess.Popen(["true"])
     stale.wait()
     print(stale.pid, file=lock, flush=True)

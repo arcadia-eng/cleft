@@ -1056,6 +1056,11 @@ static int cmp_gc_wt(const void *a, const void *b) {
     return strcmp(((const gc_wt_entry *)a)->admin_name, ((const gc_wt_entry *)b)->admin_name);
 }
 
+static CLEFT_GC_AI bool too_recent(const gc_wt_entry *e, int64_t now, const cleft_gc_opts *opts) {
+    return opts->older_than_seconds > 0 &&
+           (e->last_mtime >= now || (uint64_t)(now - e->last_mtime) < opts->older_than_seconds);
+}
+
 CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
     double t_start = cleft_now_ms();
     int rc = 0;
@@ -1072,6 +1077,7 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
     }
     realpath_or_copy(w->repo.git_dir, w->p[8]);
     resolve_main_ref(w);
+    int64_t now = (int64_t)time(NULL);
 
     DIR *d = cleft_opendir_joined(w->repo.common_dir, "worktrees", w->p[2], CLEFT_PATH_MAX);
     if (d != NULL) {
@@ -1091,15 +1097,13 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
             cleft_copy_cstr(e->admin_name, sizeof(e->admin_name), name);
             realpath_or_copy(w->p[3], e->admin_dir);
             realpath_or_copy(w->p[4], e->path);
+            e->locked = cleft_joined_stat(e->admin_dir, ZS(w, OFF_LOCKED), &w->lo.rt.st, false);
             if (is_dir_st(w, w->p[4], false)) {
                 e->dir_exists = true;
                 e->last_mtime = (int64_t)w->lo.rt.st.st_mtime;
-                scan_tree_stats(w, e, strlen(e->path), 0);
-            }
-            e->locked = cleft_joined_stat(e->admin_dir, ZS(w, OFF_LOCKED), &w->lo.rt.st, false);
-            (void)cleft_read_head_symref(e->admin_dir, e->c.branch, sizeof(e->c.branch), NULL, 0);
-            if (git_run(w, e->admin_dir, G_REVPARSE, ZS(w, OFF_HEAD)) == 0) {
-                cleft_copy_cstr(e->c.head, sizeof(e->c.head), w->lo.rt.b[0].data);
+                if (opts->json_output || (!e->locked && !too_recent(e, now, opts))) {
+                    scan_tree_stats(w, e, strlen(e->path), 0);
+                }
             }
         }
         closedir(d);
@@ -1109,7 +1113,6 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
         qsort(wts, wt_count, sizeof(*wts), cmp_gc_wt);
     }
 
-    int64_t now = (int64_t)time(NULL);
     w->lo.h.cnt[0] = wt_count;
 
     for (size_t i = 0; i < wt_count; i++) {
@@ -1130,9 +1133,14 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
         } else if (!e->dir_exists) {
             e->sar[0] = S_PRUNABLE;
             rsn = S_MISSING_DIR;
-        } else if (opts->older_than_seconds > 0 &&
-                   (e->last_mtime >= now || (uint64_t)(now - e->last_mtime) < opts->older_than_seconds)) {
+        } else if (too_recent(e, now, opts)) {
             rsn = S_NEWER;
+        }
+        if (!rsn || opts->json_output) {
+            (void)cleft_read_head_symref(e->admin_dir, e->c.branch, sizeof(e->c.branch), NULL, 0);
+            if (git_run(w, e->admin_dir, G_REVPARSE, ZS(w, OFF_HEAD)) == 0) {
+                cleft_copy_cstr(e->c.head, sizeof(e->c.head), w->lo.rt.b[0].data);
+            }
         }
         if (rsn != 0) {
             e->sar[2] = rsn;
@@ -1355,7 +1363,7 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
         if (git_run(w, NULL, G_REVPARSE, w->p[5]) != 0) {
             new_branch = br;
         } else if (strcmp(w->lo.rt.b[0].data, w->lo.m.c.head) == 0 &&
-                   cleft_refs_check_branch_checked_out(w->repo.common_dir, w->p[5], NULL, 0) == CLEFT_OK) {
+                   cleft_refs_check_worktrees(w->repo.common_dir, w->p[5], true, NULL, NULL, NULL) == CLEFT_OK) {
             commit_ish = br;
         }
     }

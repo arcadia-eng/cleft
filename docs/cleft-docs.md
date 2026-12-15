@@ -68,7 +68,8 @@ Locked worktrees, the current worktree containing `cwd`, missing directories, ac
 
 - `cleft include [--json] <worktree-path>` applies the source worktree's include manifest to an existing worktree. Pass `--` before paths starting with `-`.
 - `cleft doctor [--json]` probes the source volume's CoW capability and repository settings.
-- `list`, `lock`, `unlock`, `move`, `remove`, `repair`, and `prune` pass through to `git worktree`.
+- `list`, `lock`, `unlock`, `move`, `remove`, and `repair` pass through to `git worktree`.
+- `prune` runs Git's prune and also removes registrations with a missing directory and an `initializing` lock older than one hour. All other locks stay in place. Use `--expire=<time>` for a different cutoff, `--dry-run` to preview or `--verbose` to report removals.
 
 ## Filesystem requirements
 
