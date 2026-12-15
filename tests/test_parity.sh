@@ -574,8 +574,9 @@ with (common / "cleft-worktree.lock").open("w") as guard:
     prune("--expire=now")
     assert (admins / "old").exists()
 prune("-n", "-v")
-prune("--expire=never")
-assert (admins / "old").exists()
+for expiry in ("never", "false"):
+    prune("--expire=" + expiry)
+    assert (admins / "old" / "locked").exists(), expiry
 incomplete = admins / "incomplete"
 prune()
 assert (incomplete / "locked").read_bytes() == b"initializing\n"
@@ -1457,6 +1458,21 @@ if (git rebase -h 2>&1 || true) | grep -q -- "--update-refs"; then
     "$CLEFT_BIN" -C "$REPO_BIU" add -B sub "$TMP_ROOT/wt_biu_ur" HEAD 2>/dev/null || BIU_RC=$?
     assert_eq "$BIU_RC" "128" "branch-in-use during git rebase --update-refs must refuse -B sub"
     git -C "$REPO_BIU" rebase --abort >/dev/null 2>&1
+fi
+if [ "$EUID" -ne 0 ]; then
+    git -C "$REPO_BIU" worktree add -q "$TMP_ROOT/wt_biu_sub" sub
+    for target in wt_biu_sub wt_biu_sub/HEAD; do
+        (
+            admin="$REPO_BIU/.git/worktrees/$target"
+            trap 'chmod u+rwX "$admin"' EXIT
+            chmod 000 "$admin"
+            BIU_RC=0
+            "$CLEFT_BIN" -C "$REPO_BIU" add -B sub "$TMP_ROOT/wt_biu_duplicate" HEAD 2>/dev/null || BIU_RC=$?
+            assert_eq "$BIU_RC" "128" "add -B with unreadable $target"
+            assert_eq "$(git -C "$REPO_BIU" rev-parse sub)" "$(git -C "$REPO_BIU" rev-parse HEAD~1)" "sub must not move"
+            [ ! -e "$TMP_ROOT/wt_biu_duplicate" ] && [ ! -e "$REPO_BIU/.git/worktrees/wt_biu_duplicate" ] || fail "duplicate worktree for sub"
+        )
+    done
 fi
 pass "46 branch-in-use guard from .git/ cwd, git bisect, and git rebase --update-refs"
 

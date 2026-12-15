@@ -1106,8 +1106,9 @@ CLEFT_WT_COLD int cleft_cmd_prune(char **argv, bool dry, bool verbose, const cha
     int rc = 0;
     int guard = -1;
     argv[0] = "worktree";
-    const char *args[] = {"rev-parse", path, "--git-common-dir", NULL};
-    if (snprintf(path, sizeof(path), "--since=%s", expire) >= CLEFT_PATH_MAX ||
+    bool disabled = cleft_str_eq_ci(expire, "never") || cleft_str_eq_ci(expire, "false");
+    const char *args[] = {"rev-parse", disabled ? "--max-age=0" : path, "--git-common-dir", NULL};
+    if ((!disabled && snprintf(path, sizeof(path), "--since=%s", expire) >= CLEFT_PATH_MAX) ||
         cleft_run_git_capture(NULL, args, true, &info) != 0 || !info.len ||
         info.data[info.len - 1] != '\n' || strncmp(info.data, "--max-age=", 10) != 0) {
         cleft_buf_free(&info);
