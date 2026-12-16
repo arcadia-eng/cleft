@@ -640,7 +640,3 @@ done:
     free(ref_path);
     return rc;
 }
-
-CLEFT_REF_COLD int cleft_refs_delete_branch(const char *common_dir, const char *full_ref) {
-    return cleft_joined_unlink(common_dir, full_ref);
-}

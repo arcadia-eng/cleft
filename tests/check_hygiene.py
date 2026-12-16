@@ -10,6 +10,7 @@ C_TOKENS = re.compile(
     r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?P<comment>//[^\n]*|/\*)''',
     re.DOTALL,
 )
+IGNORED_DIAGNOSTIC = re.compile(r"^[ \t]*#[ \t]*pragma\s+(?:GCC|clang)\s+diagnostic\s+ignored\b", re.MULTILINE)
 PRIVATE_MARKERS = re.compile(
     r"/(?:home|Users)/" + "work|"
     + r"/(?:home|Users)/" + "arca" + "dia|"
@@ -144,6 +145,10 @@ def main():
         is_source = path.parts[0] == "src" and path.suffix in {".c", ".h"}
         if is_source or path == Path("tests/test_unit.c"):
             spliced = re.sub(r"\\\n", "", source)
+            for match in IGNORED_DIAGNOSTIC.finditer(spliced):
+                line = spliced.count("\n", 0, match.start()) + 1
+                print(f"{path}:{line}: compiler warning suppression", file=sys.stderr)
+                failed = True
             for match in C_TOKENS.finditer(spliced):
                 if match.group("comment"):
                     print(f"{path}:{spliced.count(chr(10), 0, match.start()) + 1}: C comment", file=sys.stderr)

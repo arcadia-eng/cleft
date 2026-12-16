@@ -566,8 +566,11 @@ static CLEFT_CFG_COLD void apply_config_parameters(const char *params, cfg_parse
             (void)cleft_buf_append_ch(&tok, ch);
         }
         if (tok.len > 0) {
-            const char *eq = eq_pos != SIZE_MAX ? tok.data + eq_pos : memchr(tok.data, '=', tok.len);
-            apply_dotted_kv(ctx, tok.data, eq != NULL ? (size_t)(eq - tok.data) : tok.len, eq != NULL ? eq + 1 : NULL);
+            if (eq_pos == SIZE_MAX) {
+                apply_dotted_kv(ctx, tok.data, tok.len, NULL);
+            } else {
+                apply_dotted_kv(ctx, tok.data, eq_pos, tok.data + eq_pos + 1);
+            }
         }
     }
     cleft_buf_free(&tok);

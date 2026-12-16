@@ -91,7 +91,7 @@ typedef struct {
     char hex[CLEFT_OID_MAX_HEXSZ + 1];
 } gc_ws_rt;
 
-#define GC_STRTAB_LEN 2011u
+#define GC_STRTAB_LEN 1860u
 enum {
     OFF_KSTR = 0u,
     OFF_UNTRACKED = 203u,
@@ -117,97 +117,74 @@ enum {
     OFF_JSON_DROPPED = 1809u,
     OFF_JSON_END = 1827u,
     OFF_JSON_ESC = 1831u,
-    OFF_ERR_ATTIC = 1847u,
-    OFF_F_ELAPSED = 1860u,
-    OFF_F_RESTORED = 1882u,
-    OFF_F_ISO = 1901u,
-    OFF_F_ALIST = 1920u,
-    OFF_F_WT = 1935u,
-    OFF_F_DROPPED = 1947u,
-    OFF_F_TMP = 1959u,
-    OFF_F_LLU = 1974u,
-    OFF_F_KV = 1970u,
-    OFF_F_MAN = 1979u,
-    OFF_F_JKEY = 1988u,
-    OFF_F_DOTS = 1996u,
-    OFF_F_GC = 2003u,
-    OFF_F_SEQ = 2007u
+    OFF_ERR_ATTIC = 1847u
 };
 #if defined(__APPLE__) && defined(__aarch64__)
 __attribute__((section("__DATA_CONST,__const")))
 #endif
-static const uint8_t k_zstr[1134] = {
-    120u, 218u, 141u, 84u, 91u, 111u, 27u, 69u, 20u, 62u, 110u, 226u, 164u, 164u, 173u, 132u,
-    212u, 134u, 210u, 98u, 82u, 199u, 116u, 185u, 41u, 179u, 134u, 160u, 16u, 20u, 136u, 68u,
-    46u, 86u, 83u, 65u, 69u, 229u, 4u, 80u, 129u, 106u, 53u, 222u, 157u, 181u, 7u, 239u,
-    206u, 110u, 103u, 102u, 115u, 1u, 241u, 0u, 15u, 126u, 231u, 47u, 240u, 147u, 224u, 15u,
-    113u, 230u, 178u, 27u, 55u, 229u, 1u, 41u, 206u, 158u, 251u, 153u, 243u, 157u, 203u, 176u,
-    247u, 101u, 103u, 25u, 142u, 247u, 255u, 186u, 241u, 251u, 194u, 159u, 203u, 195u, 205u, 25u,
-    44u, 181u, 102u, 173u, 165u, 107u, 179u, 107u, 75u, 11u, 237u, 206u, 106u, 39u, 232u, 108u,
-    117u, 246u, 214u, 142u, 191u, 24u, 118u, 140u, 197u, 98u, 231u, 78u, 231u, 33u, 74u, 208u,
-    202u, 90u, 44u, 195u, 112u, 163u, 221u, 106u, 195u, 42u, 204u, 224u, 143u, 118u, 237u, 55u,
-    91u, 88u, 90u, 156u, 45u, 182u, 91u, 127u, 111u, 255u, 243u, 125u, 111u, 189u, 117u, 111u,
-    181u, 21u, 180u, 182u, 90u, 131u, 214u, 82u, 187u, 11u, 123u, 0u, 45u, 120u, 29u, 32u,
-    184u, 189u, 216u, 190u, 179u, 250u, 198u, 221u, 235u, 55u, 110u, 222u, 122u, 243u, 222u, 253u,
-    183u, 58u, 111u, 47u, 175u, 61u, 232u, 174u, 247u, 222u, 121u, 120u, 31u, 130u, 197u, 246u,
-    187u, 239u, 189u, 255u, 193u, 135u, 112u, 123u, 157u, 108u, 175u, 61u, 232u, 220u, 221u, 216u,
-    254u, 156u, 39u, 16u, 75u, 70u, 53u, 75u, 34u, 170u, 27u, 146u, 149u, 69u, 60u, 129u,
-    66u, 242u, 49u, 23u, 52u, 139u, 74u, 170u, 39u, 48u, 146u, 84u, 160u, 112u, 194u, 104u,
-    2u, 35u, 170u, 24u, 228u, 148u, 139u, 72u, 178u, 20u, 18u, 46u, 245u, 69u, 148u, 242u,
-    140u, 41u, 80u, 154u, 142u, 49u, 128u, 99u, 42u, 113u, 133u, 213u, 146u, 198u, 211u, 57u,
-    62u, 103u, 210u, 168u, 227u, 34u, 207u, 185u, 86u, 24u, 72u, 77u, 163u, 209u, 133u, 70u,
-    221u, 132u, 170u, 200u, 59u, 99u, 118u, 147u, 23u, 5u, 77u, 188u, 75u, 209u, 168u, 18u,
-    73u, 198u, 188u, 214u, 135u, 199u, 151u, 9u, 158u, 50u, 165u, 35u, 53u, 161u, 155u, 91u,
-    159u, 2u, 77u, 114u, 124u, 170u, 160u, 57u, 51u, 239u, 211u, 149u, 2u, 26u, 107u, 94u,
-    8u, 192u, 114u, 21u, 126u, 178u, 194u, 186u, 101u, 20u, 93u, 114u, 205u, 209u, 140u, 106u,
-    205u, 227u, 8u, 193u, 41u, 166u, 144u, 200u, 139u, 72u, 86u, 194u, 201u, 160u, 200u, 18u,
-    38u, 35u, 61u, 161u, 34u, 82u, 44u, 46u, 68u, 130u, 53u, 199u, 84u, 8u, 244u, 151u,
-    44u, 47u, 78u, 241u, 235u, 156u, 107u, 78u, 77u, 121u, 89u, 226u, 155u, 125u, 146u, 154u,
-    53u, 47u, 56u, 101u, 48u, 101u, 165u, 142u, 44u, 128u, 232u, 30u, 103u, 20u, 147u, 39u,
-    30u, 2u, 139u, 122u, 194u, 52u, 141u, 39u, 198u, 207u, 85u, 78u, 203u, 50u, 227u, 200u,
-    54u, 80u, 212u, 2u, 7u, 196u, 156u, 190u, 198u, 90u, 34u, 16u, 133u, 68u, 17u, 248u,
-    148u, 230u, 5u, 48u, 230u, 186u, 126u, 81u, 92u, 73u, 201u, 132u, 142u, 206u, 10u, 57u,
-    213u, 146u, 177u, 70u, 103u, 219u, 4u, 25u, 250u, 88u, 214u, 81u, 37u, 130u, 82u, 34u,
-    28u, 116u, 132u, 186u, 156u, 43u, 197u, 197u, 216u, 20u, 0u, 130u, 157u, 213u, 192u, 232u,
-    9u, 38u, 157u, 32u, 82u, 112u, 86u, 84u, 89u, 226u, 161u, 176u, 181u, 122u, 144u, 162u,
-    148u, 98u, 236u, 90u, 239u, 144u, 117u, 176u, 121u, 69u, 3u, 70u, 51u, 37u, 126u, 204u,
-    26u, 54u, 206u, 24u, 166u, 154u, 215u, 1u, 54u, 185u, 148u, 197u, 24u, 147u, 171u, 168u,
-    40u, 231u, 231u, 75u, 164u, 25u, 143u, 237u, 132u, 153u, 24u, 170u, 26u, 229u, 69u, 82u,
-    101u, 204u, 163u, 26u, 186u, 121u, 170u, 49u, 245u, 172u, 159u, 202u, 208u, 143u, 88u, 131u,
-    104u, 152u, 113u, 165u, 155u, 25u, 11u, 253u, 140u, 229u, 216u, 168u, 240u, 103u, 51u, 77u,
-    79u, 6u, 195u, 71u, 131u, 232u, 104u, 176u, 119u, 8u, 195u, 193u, 254u, 222u, 177u, 167u,
-    15u, 142u, 6u, 195u, 225u, 179u, 232u, 233u, 227u, 131u, 175u, 106u, 229u, 119u, 131u, 225u,
-    137u, 163u, 37u, 51u, 43u, 69u, 236u, 123u, 107u, 198u, 180u, 242u, 2u, 246u, 31u, 31u,
-    15u, 14u, 78u, 162u, 175u, 191u, 121u, 4u, 88u, 95u, 194u, 206u, 67u, 219u, 11u, 227u,
-    229u, 168u, 16u, 219u, 229u, 40u, 68u, 36u, 213u, 161u, 105u, 80u, 232u, 72u, 167u, 199u,
-    182u, 95u, 82u, 253u, 75u, 202u, 26u, 98u, 189u, 194u, 171u, 241u, 128u, 224u, 54u, 171u,
-    190u, 217u, 112u, 213u, 55u, 219u, 253u, 50u, 175u, 52u, 147u, 78u, 98u, 122u, 136u, 19u,
-    218u, 119u, 7u, 98u, 206u, 244u, 21u, 133u, 245u, 177u, 21u, 162u, 193u, 41u, 41u, 169u,
-    196u, 195u, 65u, 200u, 41u, 147u, 60u, 189u, 0u, 242u, 2u, 192u, 150u, 76u, 236u, 65u,
-    177u, 38u, 22u, 92u, 66u, 226u, 2u, 241u, 6u, 63u, 213u, 224u, 237u, 161u, 105u, 133u,
-    39u, 234u, 163u, 68u, 14u, 209u, 5u, 234u, 229u, 38u, 164u, 44u, 100u, 204u, 50u, 243u,
-    44u, 242u, 11u, 144u, 138u, 102u, 25u, 10u, 249u, 88u, 224u, 30u, 144u, 166u, 249u, 106u,
-    87u, 20u, 2u, 99u, 144u, 24u, 91u, 157u, 21u, 50u, 172u, 248u, 238u, 71u, 134u, 75u,
-    120u, 154u, 134u, 162u, 40u, 177u, 36u, 126u, 62u, 39u, 202u, 5u, 150u, 39u, 120u, 252u,
-    116u, 78u, 17u, 99u, 200u, 240u, 69u, 133u, 85u, 155u, 117u, 221u, 253u, 184u, 49u, 150u,
-    152u, 223u, 172u, 27u, 154u, 25u, 30u, 243u, 139u, 130u, 216u, 60u, 142u, 212u, 236u, 92u,
-    227u, 92u, 158u, 58u, 14u, 25u, 226u, 205u, 148u, 140u, 137u, 79u, 77u, 251u, 200u, 39u,
-    74u, 215u, 252u, 8u, 249u, 111u, 63u, 65u, 217u, 8u, 207u, 178u, 68u, 252u, 72u, 90u,
-    101u, 25u, 177u, 99u, 209u, 128u, 227u, 110u, 56u, 64u, 179u, 206u, 126u, 251u, 12u, 64u,
-    175u, 200u, 82u, 43u, 118u, 147u, 54u, 23u, 246u, 108u, 194u, 177u, 141u, 37u, 141u, 25u,
-    98u, 116u, 70u, 165u, 48u, 240u, 185u, 44u, 255u, 195u, 214u, 13u, 34u, 94u, 221u, 196u,
-    116u, 152u, 140u, 174u, 10u, 136u, 59u, 106u, 54u, 245u, 21u, 13u, 152u, 214u, 187u, 131u,
-    247u, 95u, 3u, 101u, 39u, 201u, 186u, 16u, 119u, 51u, 46u, 7u, 20u, 126u, 237u, 21u,
-    211u, 222u, 142u, 150u, 21u, 219u, 232u, 185u, 83u, 130u, 203u, 222u, 219u, 121u, 73u, 206u,
-    19u, 20u, 108u, 244u, 106u, 24u, 84u, 111u, 231u, 71u, 100u, 149u, 160u, 37u, 158u, 43u,
-    237u, 217u, 68u, 22u, 230u, 66u, 59u, 159u, 223u, 86u, 224u, 57u, 254u, 122u, 63u, 245u,
-    71u, 169u, 144u, 26u, 191u, 215u, 111u, 174u, 220u, 122u, 205u, 38u, 232u, 250u, 91u, 245u,
-    124u, 163u, 135u, 205u, 46u, 21u, 94u, 154u, 28u, 99u, 4u, 225u, 102u, 138u, 46u, 67u,
-    127u, 119u, 187u, 129u, 234u, 234u, 2u, 255u, 175u, 64u, 240u, 140u, 4u, 57u, 9u, 146u,
-    147u, 224u, 104u, 39u, 120u, 178u, 19u, 28u, 255u, 0u, 168u, 52u, 127u, 225u, 103u, 202u,
-    90u, 116u, 187u, 94u, 128u, 244u, 161u, 123u, 135u, 243u, 84u, 253u, 80u, 231u, 37u, 250u,
-    2u, 242u, 187u, 65u, 150u, 85u, 214u, 53u, 182u, 202u, 184u, 23u, 96u, 94u, 20u, 132u,
-    97u, 160u, 96u, 28u, 239u, 0u, 9u, 42u, 248u, 23u, 107u, 159u, 192u, 82u
+static const uint8_t k_zstr[1043] = {
+    120u, 218u, 141u, 84u, 91u, 111u, 27u, 69u, 20u, 62u, 110u, 108u, 167u, 244u, 34u, 33u, 181u,
+    161u, 180u, 152u, 52u, 49u, 13u, 5u, 148u, 89u, 67u, 81u, 136u, 20u, 136u, 68u, 146u, 90u,
+    109u, 85u, 16u, 149u, 83u, 138u, 16u, 160u, 213u, 120u, 119u, 214u, 30u, 188u, 59u, 179u, 157u,
+    153u, 117u, 18u, 16u, 15u, 240u, 224u, 119u, 254u, 2u, 63u, 9u, 254u, 16u, 103u, 46u, 187u,
+    113u, 83u, 30u, 120u, 88u, 237u, 185u, 159u, 57u, 223u, 185u, 140u, 250u, 95u, 246u, 86u, 225u,
+    248u, 240u, 175u, 171u, 191u, 175u, 252u, 185u, 58u, 122u, 176u, 128u, 110u, 107u, 209u, 234u, 94u,
+    90u, 92u, 234u, 174u, 116u, 122u, 107u, 189u, 173u, 222u, 78u, 239u, 96u, 253u, 248u, 139u, 81u,
+    207u, 90u, 180u, 123u, 55u, 123u, 247u, 80u, 130u, 86u, 206u, 98u, 21u, 70u, 219u, 157u, 86u,
+    7u, 214u, 96u, 1u, 127u, 116u, 106u, 191u, 197u, 74u, 183u, 189u, 104u, 119u, 90u, 127u, 239u,
+    254u, 243u, 93u, 127u, 179u, 117u, 123u, 173u, 181u, 213u, 218u, 105u, 13u, 91u, 221u, 206u, 6u,
+    28u, 0u, 180u, 224u, 77u, 128u, 173u, 27u, 237u, 206u, 205u, 181u, 183u, 110u, 93u, 190u, 122u,
+    237u, 250u, 219u, 183u, 239u, 188u, 211u, 123u, 119u, 117u, 253u, 238u, 198u, 102u, 255u, 189u, 123u,
+    119u, 96u, 171u, 221u, 121u, 255u, 254u, 7u, 31u, 126u, 4u, 55u, 54u, 201u, 238u, 250u, 221u,
+    222u, 173u, 237u, 221u, 207u, 121u, 10u, 137u, 98u, 212u, 176u, 52u, 166u, 166u, 33u, 89u, 41u,
+    147u, 41u, 72u, 197u, 39u, 92u, 208u, 60u, 46u, 169u, 153u, 194u, 88u, 81u, 129u, 194u, 41u,
+    163u, 41u, 140u, 169u, 102u, 80u, 80u, 46u, 98u, 197u, 50u, 72u, 185u, 50u, 103u, 113u, 198u,
+    115u, 166u, 65u, 27u, 58u, 193u, 0u, 158u, 169u, 196u, 5u, 214u, 40u, 154u, 204u, 150u, 248u,
+    130u, 41u, 171u, 78u, 100u, 81u, 112u, 163u, 49u, 144u, 158u, 197u, 227u, 51u, 131u, 186u, 41u,
+    213u, 113u, 112u, 198u, 236u, 54u, 47u, 10u, 154u, 120u, 231u, 162u, 113u, 37u, 210u, 156u, 5u,
+    109u, 8u, 143u, 47u, 19u, 60u, 99u, 218u, 196u, 122u, 74u, 31u, 236u, 124u, 6u, 52u, 45u,
+    240u, 169u, 130u, 22u, 204u, 190u, 207u, 84u, 26u, 104u, 98u, 184u, 20u, 128u, 229u, 106u, 252u,
+    229u, 210u, 185u, 229u, 20u, 93u, 10u, 195u, 209u, 140u, 26u, 195u, 147u, 24u, 193u, 145u, 51u,
+    72u, 213u, 89u, 172u, 42u, 225u, 101u, 32u, 243u, 148u, 169u, 216u, 76u, 169u, 136u, 53u, 75u,
+    164u, 72u, 177u, 230u, 132u, 10u, 129u, 254u, 138u, 21u, 114u, 142u, 127u, 239u, 92u, 115u, 122u,
+    198u, 203u, 18u, 223u, 28u, 146u, 212u, 172u, 125u, 193u, 156u, 193u, 140u, 149u, 38u, 118u, 0u,
+    162u, 123u, 146u, 83u, 76u, 158u, 6u, 8u, 28u, 234u, 41u, 51u, 52u, 153u, 90u, 63u, 95u,
+    57u, 45u, 203u, 156u, 35u, 219u, 64u, 81u, 11u, 60u, 16u, 75u, 250u, 26u, 107u, 133u, 64u,
+    72u, 133u, 34u, 8u, 41u, 237u, 11u, 96u, 194u, 77u, 253u, 162u, 164u, 82u, 138u, 9u, 19u,
+    159u, 72u, 53u, 51u, 138u, 177u, 70u, 231u, 218u, 4u, 57u, 250u, 56u, 214u, 83u, 37u, 130u,
+    82u, 34u, 28u, 116u, 140u, 186u, 130u, 107u, 205u, 197u, 196u, 22u, 0u, 130u, 157u, 212u, 192u,
+    152u, 41u, 38u, 157u, 34u, 82u, 112u, 34u, 171u, 60u, 13u, 80u, 184u, 90u, 3u, 72u, 113u,
+    70u, 49u, 118u, 173u, 247u, 200u, 122u, 216u, 130u, 162u, 1u, 163u, 153u, 146u, 48u, 102u, 13u,
+    155u, 228u, 12u, 83u, 45u, 235u, 0u, 155u, 92u, 42u, 57u, 193u, 228u, 58u, 150u, 229u, 242u,
+    124u, 137u, 44u, 231u, 137u, 155u, 48u, 27u, 67u, 87u, 227u, 66u, 166u, 85u, 206u, 2u, 170u,
+    145u, 159u, 167u, 26u, 211u, 192u, 134u, 169u, 140u, 194u, 136u, 53u, 136u, 70u, 57u, 215u, 166u,
+    153u, 177u, 40u, 204u, 88u, 129u, 141u, 138u, 126u, 182u, 211u, 244u, 245u, 112u, 244u, 104u, 24u,
+    63u, 30u, 30u, 60u, 132u, 209u, 240u, 240u, 224u, 56u, 208u, 71u, 143u, 135u, 163u, 209u, 247u,
+    241u, 179u, 39u, 71u, 79u, 107u, 229u, 139u, 225u, 232u, 185u, 167u, 21u, 179u, 43u, 69u, 220u,
+    123u, 107u, 198u, 182u, 242u, 12u, 14u, 159u, 28u, 15u, 143u, 158u, 199u, 95u, 125u, 243u, 8u,
+    176u, 190u, 148u, 157u, 70u, 174u, 23u, 214u, 203u, 83u, 17u, 182u, 203u, 83u, 136u, 72u, 102u,
+    34u, 219u, 160u, 200u, 147u, 94u, 143u, 109u, 63u, 167u, 6u, 231u, 148u, 51u, 196u, 122u, 69u,
+    80u, 227u, 1u, 193u, 109u, 214u, 3u, 187u, 225u, 122u, 96u, 183u, 251u, 85u, 94u, 27u, 166u,
+    188u, 196u, 246u, 16u, 39u, 116u, 224u, 15u, 196u, 146u, 233u, 107u, 10u, 231u, 227u, 42u, 68u,
+    131u, 57u, 41u, 169u, 194u, 195u, 65u, 200u, 156u, 41u, 158u, 157u, 1u, 121u, 9u, 224u, 74u,
+    38u, 238u, 160u, 56u, 19u, 7u, 46u, 33u, 137u, 68u, 188u, 33u, 76u, 53u, 4u, 123u, 104u,
+    90u, 17u, 136u, 250u, 40u, 145u, 135u, 232u, 2u, 245u, 114u, 19u, 82u, 74u, 149u, 176u, 220u,
+    62u, 139u, 252u, 2u, 164u, 162u, 121u, 142u, 66u, 62u, 17u, 184u, 7u, 164u, 105u, 190u, 222u,
+    23u, 82u, 96u, 12u, 146u, 96u, 171u, 115u, 169u, 162u, 138u, 239u, 127u, 108u, 185u, 148u, 103u,
+    89u, 36u, 100u, 137u, 37u, 241u, 211u, 37u, 81u, 33u, 176u, 60u, 193u, 147u, 103u, 75u, 138u,
+    4u, 67u, 70u, 47u, 43u, 172u, 218u, 174u, 235u, 254u, 39u, 141u, 177u, 194u, 252u, 118u, 221u,
+    208u, 204u, 242u, 152u, 95u, 72u, 226u, 242u, 120u, 210u, 176u, 83u, 131u, 115u, 57u, 247u, 28u,
+    50u, 36u, 152u, 105u, 149u, 144u, 144u, 154u, 14u, 144u, 79u, 181u, 169u, 249u, 49u, 242u, 223u,
+    126u, 138u, 178u, 49u, 158u, 101u, 133u, 248u, 145u, 172u, 202u, 115u, 226u, 198u, 162u, 1u, 199u,
+    223u, 112u, 128u, 102u, 157u, 195u, 246u, 89u, 128u, 94u, 147u, 101u, 78u, 236u, 39u, 109u, 41u,
+    236u, 201u, 148u, 99u, 27u, 75u, 154u, 48u, 196u, 232u, 132u, 42u, 97u, 225u, 243u, 89u, 254u,
+    135u, 173u, 31u, 68u, 188u, 186u, 169u, 237u, 48u, 25u, 95u, 20u, 16u, 127u, 212u, 92u, 234u,
+    11u, 26u, 176u, 173u, 247u, 7u, 239u, 191u, 6u, 202u, 77u, 146u, 115u, 33u, 254u, 102u, 156u,
+    15u, 40u, 252u, 218u, 151u, 179u, 254u, 158u, 81u, 21u, 219u, 238u, 251u, 83u, 130u, 203u, 222u,
+    223u, 123u, 69u, 206u, 83u, 20u, 108u, 247u, 107u, 24u, 116u, 127u, 239u, 7u, 100u, 181u, 160u,
+    37u, 158u, 43u, 19u, 216u, 84u, 73u, 123u, 161u, 189u, 207u, 111u, 87u, 224u, 39u, 252u, 250u,
+    63u, 14u, 198u, 153u, 80u, 6u, 255u, 151u, 175u, 93u, 185u, 254u, 134u, 75u, 176u, 17u, 110u,
+    213u, 191u, 105u, 129u, 154u, 63u
 };
 
 typedef struct {
@@ -261,13 +238,6 @@ enum {
 };
 
 #define ZS(w, off) ((w)->lo.z.str + (off))
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-#define GC_PF(w, off, ...) printf(ZS((w), (off)), __VA_ARGS__)
-#define GC_SPF(dst, sz, w, off, ...) snprintf((dst), (sz), ZS((w), (off)), __VA_ARGS__)
-#define GC_BF(b, w, off, ...) cleft_buf_appendf((b), ZS((w), (off)), __VA_ARGS__)
 
 enum {
     S_LOCKED = 23,
@@ -457,7 +427,7 @@ static CLEFT_GC_COLD void append_fields_json(gc_ws *w, const void *obj, unsigned
         unsigned desc = w->lo.z.fd[i];
         unsigned kind = desc & 0xfu;
         const char *p = (const char *)obj + (desc >> 4);
-        (void)GC_BF(j, w, OFF_F_JKEY, i > st ? ',' : '{', nul_nth(w->lo.z.str, i < 19u ? i : w->lo.z.ki[i - 19u]));
+        (void)cleft_buf_appendf(j, "%c\"%s\":", i > st ? ',' : '{', nul_nth(w->lo.z.str, i < 19u ? i : w->lo.z.ki[i - 19u]));
         if (kind <= MF_KSTR) {
             cleft_json_append_escaped(j, kind < MF_KSTR ? p : nul_nth(w->lo.z.str, *(const uint8_t *)p));
         } else if (kind == MF_BOOL) {
@@ -468,7 +438,7 @@ static CLEFT_GC_COLD void append_fields_json(gc_ws *w, const void *obj, unsigned
                 (void)cleft_buf_append_ch(j, '-');
                 v = 0u - v;
             }
-            (void)GC_BF(j, w, OFF_F_LLU, (unsigned long long)v);
+            (void)cleft_buf_appendf(j, "%llu", (unsigned long long)v);
         }
     }
     if (tbl != TBL_GC) {
@@ -827,7 +797,7 @@ static CLEFT_GC_COLD bool add_manifest(gc_ws *w, int art_idx) {
     }
     bool is_link = art_idx < -1;
     bool ok = entry_op(w, w->p[4], NULL, is_link) == CLEFT_OK &&
-              GC_BF(&w->lo.rt.b[2], w, OFF_F_MAN, w->lo.rt.hex, is_link ? '@' : ' ', rel) == CLEFT_OK;
+              cleft_buf_appendf(&w->lo.rt.b[2], "%s %c%s\n", w->lo.rt.hex, is_link ? '@' : ' ', rel) == CLEFT_OK;
     if (art_idx >= 0) {
         w->lo.m.has[art_idx] = ok;
     }
@@ -939,7 +909,7 @@ static CLEFT_GC_COLD bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
     struct tm tm_utc;
 
     if (gmtime_r(&now, &tm_utc) == NULL ||
-        strftime(w->lo.m.created_at, sizeof(w->lo.m.created_at), ZS(w, OFF_F_ISO), &tm_utc) == 0) {
+        strftime(w->lo.m.created_at, sizeof(w->lo.m.created_at), "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0) {
         goto fail;
     }
 
@@ -958,7 +928,7 @@ static CLEFT_GC_COLD bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
 
     for (unsigned seq = 0; seq < 1000; seq++) {
         if (seq > 0) {
-            GC_SPF(dst, 16, w, OFF_F_SEQ, seq + 1);
+            snprintf(dst, 16, "-%u", seq + 1);
         }
         if (pjoin(w->p[2], w->p[1], w->lo.m.id) && lstat(w->p[2], &w->lo.rt.st) != 0) {
             goto got_id;
@@ -966,7 +936,7 @@ static CLEFT_GC_COLD bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
     }
     goto fail;
 got_id:
-    if (GC_SPF(w->p[3], CLEFT_PATH_MAX, w, OFF_F_TMP, w->p[1], (int)getpid()) >= CLEFT_PATH_MAX) {
+    if (snprintf(w->p[3], CLEFT_PATH_MAX, "%s/.tmp-%d", w->p[1], (int)getpid()) >= CLEFT_PATH_MAX) {
         goto fail;
     }
     (void)cleft_rm_rf(w->p[3]);
@@ -990,7 +960,7 @@ got_id:
     if (wt->c.stats[4] > 0 && wt->c.head[0] != '\0') {
         const char *spec = ZS(w, OFF_HEAD);
         if (wt->c.base[0] != '\0') {
-            GC_SPF(w->p[6], CLEFT_PATH_MAX, w, OFF_F_DOTS, wt->c.base, spec);
+            snprintf(w->p[6], CLEFT_PATH_MAX, "%s..%s", wt->c.base, spec);
             spec = w->p[6];
         }
         if (art_path(w, w->p[3], 2) == NULL ||
@@ -1159,7 +1129,7 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
                     merged = true;
                 } else {
                     cleft_copy_cstr(e->c.base, sizeof(e->c.base), w->lo.rt.b[0].data);
-                    GC_SPF(w->p[4], CLEFT_PATH_MAX, w, OFF_F_DOTS, w->lo.rt.main_oid, e->c.head);
+                    snprintf(w->p[4], CLEFT_PATH_MAX, "%s..%s", w->lo.rt.main_oid, e->c.head);
                     range = w->p[4];
                 }
             }
@@ -1269,16 +1239,16 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
         w->lo.h.ok_flag = true;
         append_fields_json(w, &w->lo.h, TBL_GC);
         append_json_arr(w, wts, wt_count, TBL_WT);
-        (void)GC_BF(&w->lo.rt.b[0], w, OFF_F_ELAPSED, cleft_now_ms() - t_start);
+        (void)cleft_buf_appendf(&w->lo.rt.b[0], "],\"elapsed_ms\":%.2f}\n", cleft_now_ms() - t_start);
         cleft_flush_buf_stdout(&w->lo.rt.b[0]);
     } else {
-        printf("%s", ZS(w, OFF_F_GC));
+        printf("gc:");
         for (size_t i = 0; i < 7; i++) {
-            GC_PF(w, OFF_F_KV, nul_nth(w->lo.z.str, w->lo.z.pl[i]), (unsigned long long)w->lo.h.cnt[i]);
+            printf(" %s=%llu", nul_nth(w->lo.z.str, w->lo.z.pl[i]), (unsigned long long)w->lo.h.cnt[i]);
         }
         puts("B");
         for (size_t i = 0; i < wt_count; i++) {
-            GC_PF(w, OFF_F_WT, nul_nth(w->lo.z.str, wts[i].sar[0]), nul_nth(w->lo.z.str, wts[i].sar[1]), wts[i].path);
+            printf("  %s %s %s\n", nul_nth(w->lo.z.str, wts[i].sar[0]), nul_nth(w->lo.z.str, wts[i].sar[1]), wts[i].path);
         }
     }
 
@@ -1327,7 +1297,7 @@ static CLEFT_GC_COLD int attic_list(gc_ws *w, bool json_out) {
         (void)cleft_buf_append_str(&w->lo.rt.b[0], ZS(w, OFF_JSON_END));
     } else {
         for (size_t i = 0; i < count; i++) {
-            GC_PF(w, OFF_F_ALIST, items[i].id, items[i].c.branch[0] ? items[i].c.branch : ZS(w, OFF_DASHDASH + 1), items[i].c.head, items[i].original_path);
+            printf("%s %s %.8s %s\n", items[i].id, items[i].c.branch[0] ? items[i].c.branch : ZS(w, OFF_DASHDASH + 1), items[i].c.head, items[i].original_path);
         }
     }
     free(items);
@@ -1458,7 +1428,7 @@ static CLEFT_GC_COLD bool attic_restore(gc_ws *w, const cleft_attic_opts *opts) 
         append_fields_json(w, &w->lo.h, TBL_RES);
         (void)cleft_buf_append_ch(&w->lo.rt.b[0], '\n');
     } else {
-        GC_PF(w, OFF_F_RESTORED, w->lo.m.id, w->lo.m.original_path);
+        printf("Restored %s to %s\n", w->lo.m.id, w->lo.m.original_path);
     }
     return true;
 rollback:
@@ -1488,7 +1458,7 @@ CLEFT_GC_COLD int cleft_cmd_attic(const cleft_attic_opts *opts) {
                 cleft_json_append_kv(&w->lo.rt.b[0], ZS(w, OFF_JSON_ID), opts->id);
                 (void)cleft_buf_append_str(&w->lo.rt.b[0], ZS(w, OFF_JSON_DROPPED));
             } else {
-                GC_PF(w, OFF_F_DROPPED, opts->id);
+                printf("Dropped %s\n", opts->id);
             }
             rc = 0;
             ok = true;
@@ -1505,7 +1475,3 @@ CLEFT_GC_COLD int cleft_cmd_attic(const cleft_attic_opts *opts) {
     free_ws(w);
     return rc;
 }
-
-#if defined(__clang__) || defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
