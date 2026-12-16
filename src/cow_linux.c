@@ -24,24 +24,8 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
-#ifndef FICLONE
-#define FICLONE _IOW(0x94, 9, int)
-#endif
-
-#ifndef XFS_SUPER_MAGIC
-#define XFS_SUPER_MAGIC 0x58465342L
-#endif
-
-#ifndef BTRFS_SUPER_MAGIC
-#define BTRFS_SUPER_MAGIC 0x9123683EL
-#endif
-
 #ifndef BCACHEFS_SUPER_MAGIC
 #define BCACHEFS_SUPER_MAGIC 0xCA451A4EL
-#endif
-
-#ifndef OVERLAYFS_SUPER_MAGIC
-#define OVERLAYFS_SUPER_MAGIC 0x794C7630L
 #endif
 
 static const char *linux_fs_name(unsigned long magic) {

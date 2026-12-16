@@ -429,7 +429,7 @@ int cleft_index_write(
     bool emit_cache_tree
 ) {
     if (version < 2 || version > 4) {
-        version = 4;
+        return CLEFT_ERR_UNSUPPORTED;
     }
     if (version < 3) {
         for (size_t i = 0; i < count; i++) {

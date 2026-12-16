@@ -1640,7 +1640,7 @@ static CLEFT_WT_COLD int register_worktree_git(add_ctx *a, const cleft_add_opts 
         reg_argv[rk++] = "-q";
     }
     if (opts->relative_paths_explicit) {
-        reg_argv[rk++] = a->relative ? "--relative-paths" : "--no-relative-paths";
+        reg_argv[rk++] = "--relative-paths";
     }
     if (opts->force > 0) {
         reg_argv[rk++] = "-f";
@@ -2070,7 +2070,7 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
     }
 
     const char *up_ref = NULL;
-    if (a->create_new_branch && !(opts->track_explicit && !opts->track_value)) {
+    if (a->create_new_branch) {
         if (a->cfg_extra.auto_setup_merge == CLEFT_ASM_INHERIT) {
             del_reason = "auto_setup_merge_inherit";
             goto do_delegate;

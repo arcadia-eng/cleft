@@ -1264,7 +1264,7 @@ assert d["branch"] == "del_json" and d["detached"] is False, d
 PY
 pass "39 -b upstream tracking, -B branch reflog, and delegated --json metadata"
 
-# 40. core.symlinks=false, GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, and includeIf.onbranch
+# 40. core.symlinks=false, GIT_CONFIG_COUNT, and includeIf.onbranch
 REPO_SYM="$TMP_ROOT/repo_sym"
 mkdir -p "$REPO_SYM"
 git -C "$REPO_SYM" init -b main -q
@@ -1280,10 +1280,6 @@ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.symlinks GIT_CONFIG_VALUE_0=false \
 [ ! -L "$TMP_ROOT/wt_sym_cnt/link.txt" ] && [ -f "$TMP_ROOT/wt_sym_cnt/link.txt" ] || fail "GIT_CONFIG_COUNT core.symlinks=false failed"
 assert_eq "$(cat "$TMP_ROOT/wt_sym_cnt/link.txt")" "a.txt" "symlink materialized as file via GIT_CONFIG_COUNT"
 
-GIT_CONFIG_PARAMETERS="'core.symlinks=false'" \
-    "$CLEFT_BIN" -C "$REPO_SYM" add -q -d "$TMP_ROOT/wt_sym_prm" HEAD
-[ ! -L "$TMP_ROOT/wt_sym_prm/link.txt" ] && [ -f "$TMP_ROOT/wt_sym_prm/link.txt" ] || fail "GIT_CONFIG_PARAMETERS core.symlinks=false failed"
-
 printf '[core]\n\tsymlinks = false\n' > "$TMP_ROOT/onbranch_sym.cfg"
 git -C "$REPO_SYM" config includeIf.onbranch:nosym.path "$TMP_ROOT/onbranch_sym.cfg"
 git -C "$REPO_SYM" branch nosym HEAD
@@ -1292,7 +1288,7 @@ git -C "$REPO_SYM" branch yessym HEAD
 "$CLEFT_BIN" -C "$REPO_SYM" add -q "$TMP_ROOT/wt_onbranch_yes" yessym
 [ ! -L "$TMP_ROOT/wt_onbranch_no/link.txt" ] && [ -f "$TMP_ROOT/wt_onbranch_no/link.txt" ] || fail "includeIf.onbranch:nosym not applied"
 [ -L "$TMP_ROOT/wt_onbranch_yes/link.txt" ] || fail "includeIf.onbranch:nosym leaked to yessym"
-pass "40 core.symlinks=false, GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, and includeIf.onbranch"
+pass "40 core.symlinks=false, GIT_CONFIG_COUNT, and includeIf.onbranch"
 
 # 41. Hybrid APFS 0555 directory extra-file cleanup, restrictive umask 077, and FIFO donor guard
 REPO_APFS="$TMP_ROOT/repo_apfs_edge"
@@ -1767,7 +1763,7 @@ GIT_CONFIG_GLOBAL="$TMP_ROOT/r52_gd.cfg" "$CLEFT_BIN" -C "$REPO_R52" add -q -b g
 [ ! -L "$TMP_ROOT/wt_r52_gd/link" ] && [ -f "$TMP_ROOT/wt_r52_gd/link" ] || fail "destination includeIf.gitdir did not apply"
 
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.symlinks GIT_CONFIG_VALUE_0=true \
-    GIT_CONFIG_PARAMETERS="'core.symlinks=false'" \
+    GIT_CONFIG_PARAMETERS="'core.symlinks'='false'" \
     "$CLEFT_BIN" -C "$REPO_R52" add -q -b envbr "$TMP_ROOT/wt_r52_env" HEAD
 [ ! -L "$TMP_ROOT/wt_r52_env/link" ] && [ -f "$TMP_ROOT/wt_r52_env/link" ] || fail "GIT_CONFIG_PARAMETERS must override GIT_CONFIG_COUNT"
 

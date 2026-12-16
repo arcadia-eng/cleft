@@ -4,6 +4,7 @@ C23 copy-on-write replacement for `git worktree` on macOS APFS and Linux XFS/Btr
 
 ## Guardrails
 
+- NEVER introduce backwards compatibility, legacy layers, legacy shims, or legacy compatibility tests unless specifically authorized by the user. Otherwise it is considered bloat and model misalignment and MUST be deleted. This applies to every repository and every application, critical or not, with no exceptions.
 - Keep each change focused on one behavior, bug fix, or optimization.
 - Work on an isolated branch. Submit changes through the project review process. Never push directly to `main` or force-push.
 - Never delete a worktree directory by hand; use `cleft remove` or `git worktree remove`, and branch detached commits before removal.

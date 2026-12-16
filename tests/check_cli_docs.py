@@ -6,12 +6,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def extract_c_string_array(source: str, name: str, required: bool = True) -> list[str]:
+def extract_c_string_array(source: str, name: str) -> list[str]:
     m = re.search(rf"\b{re.escape(name)}\s*\[\d*\]\s*=\s*\{{(.*?)\}};", source, re.DOTALL)
     if not m:
-        if required:
-            raise RuntimeError(f"Could not find C array '{name}' in src/main.c")
-        return []
+        raise RuntimeError(f"Could not find C array '{name}' in src/main.c")
     return re.findall(r'"([^"]*)"', m.group(1))
 
 
@@ -45,19 +43,13 @@ def has_token(text: str, token: str) -> bool:
 
 def main() -> int:
     main_c = (ROOT / "src/main.c").read_text(encoding="utf-8")
-    gc_c_path = ROOT / "src/gc.c"
-    gc_c = gc_c_path.read_text(encoding="utf-8") if gc_c_path.exists() else ""
 
     k_cmds = extract_c_string_array(main_c, "k_cmds")
     k_bool_names = extract_c_string_array(main_c, "k_bool_names")
     k_val_opts = extract_c_string_array(main_c, "k_val_opts")
     k_df = extract_c_string_array(main_c, "k_df")
-    k_gc_opts = extract_c_string_array(main_c, "k_gc_opts", required=False)
-    if not k_gc_opts and gc_c:
-        k_gc_opts = extract_c_string_array(gc_c, "k_gc_opts", required=False)
 
     subcommands = [c for c in k_cmds if not c.startswith("-") and c not in {"help", "version"}]
-    subcommands = unique_extend(subcommands, ["gc", "attic"])
 
     add_all_flags = [f"--{n}" for n in k_bool_names]
     add_all_flags += [f"--no-{n}" for n in k_bool_names[7:]]
@@ -65,10 +57,6 @@ def main() -> int:
 
     shared_df_flags = [f for f in k_df if f not in {"-h", "--help"}]
     gc_flags = ["--dry-run", "-n", "--older-than", "--attic", "--json"]
-    gc_flags = unique_extend(
-        gc_flags,
-        [f.rstrip("=") for f in k_gc_opts if f not in {"-h", "--help"}],
-    )
     attic_actions = ["list", "restore", "drop"]
 
     cleft_doc_flags = unique_extend(

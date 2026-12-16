@@ -32,6 +32,5 @@ int cleft_refs_check_worktrees(
     char *holder
 );
 int cleft_refs_write_branch(const char *common_dir, const char *full_ref, const cleft_oid *oid, bool allow_overwrite);
-int cleft_refs_delete_branch(const char *common_dir, const char *full_ref);
 
 #endif
