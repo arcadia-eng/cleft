@@ -87,6 +87,7 @@ typedef struct {
     cleft_arena paths;
 } cleft_diff;
 
+size_t cleft_index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen);
 int cleft_tree_diff(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to, const cleft_index *idx, cleft_diff *diff);
 void cleft_diff_free(cleft_diff *diff);
 

@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -eu
+if [ "$(uname -s)" = Linux ]; then
+    export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1"
+    export LSAN_OPTIONS="${LSAN_OPTIONS:+$LSAN_OPTIONS:}exitcode=23"
+fi
 bin="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -12,6 +16,7 @@ mkdir old
 echo old >old/delete
 echo base >edit
 echo keep >keep
+echo changed >donor
 echo stage >stage
 echo file >type
 echo mode >mode
@@ -71,3 +76,4 @@ test "$(cat new/add)" = mine
 rm new/add
 git worktree add -q ../holder topic
 refused 128
+echo "Switch walls passed"

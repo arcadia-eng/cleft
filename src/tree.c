@@ -182,7 +182,7 @@ static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
     return ca - cb;
 }
 
-static size_t index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen) {
+size_t cleft_index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen) {
     size_t lo = 0;
     size_t hi = idx->count;
     while (lo < hi) {
@@ -207,7 +207,7 @@ static int copy_subtree_from_index(cleft_plan *plan, const cleft_index *src_idx,
         }
         path_buf[plen] = '/';
         blen = plen + 1;
-        start = index_lower_bound(src_idx, path_buf, blen);
+        start = cleft_index_lower_bound(src_idx, path_buf, blen);
     }
     int rc = CLEFT_OK;
     for (size_t i = start; i < src_idx->count; i++) {

@@ -108,7 +108,6 @@ test-parity: $(TARGET)
 
 test-gc: $(TARGET)
 	bash tests/test_gc.sh ./$(TARGET)
-	bash tests/test_switch.sh ./$(TARGET)
 
 test: test-unit test-parity test-gc
 

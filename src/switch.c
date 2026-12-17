@@ -45,11 +45,6 @@ static bool supported(const cleft_index_entry *e) {
            !(e->ext_flags & CLEFT_CE_EXT_SKIP_WORKTREE);
 }
 
-static int compare_path(const void *key, const void *value) {
-    const cleft_index_entry *entry = value;
-    return strcmp(key, entry->path);
-}
-
 static bool parents_safe(const char *path, const cleft_index *idx, bool create) {
     char buf[CLEFT_PATH_MAX];
     if (!cleft_path_is_safe(path, strlen(path))) return false;
@@ -61,7 +56,10 @@ static bool parents_safe(const char *path, const cleft_index *idx, bool create) 
         if (*p != '/') continue;
         *p = 0;
         struct stat st;
-        if (idx && idx->count && bsearch(buf, idx->entries, idx->count, sizeof(*idx->entries), compare_path)) return false;
+        if (idx) {
+            size_t pos = cleft_index_lower_bound(idx, buf, (size_t)(p - buf));
+            if (pos < idx->count && !strcmp(buf, idx->entries[pos].path)) return false;
+        }
         if (lstat(buf, &st)) {
             if (errno != ENOENT || (create && mkdir(buf, 0777))) return false;
         } else if (!S_ISDIR(st.st_mode) || (idx && cleft_joined_stat(buf, ".gitattributes", NULL, false))) return false;
@@ -107,12 +105,8 @@ static bool prepare(const cleft_index *idx, cleft_hash_alg alg, const cleft_diff
         memcpy(prefix, c->after.path, c->after.path_len);
         prefix[c->after.path_len] = '/';
         size_t len = c->after.path_len + 1;
-        size_t lo = files[i].slot + 1, hi = *count;
-        while (lo < hi) {
-            size_t mid = lo + (hi - lo) / 2;
-            if (strncmp(next[mid].path, prefix, len) < 0) lo = mid + 1;
-            else hi = mid;
-        }
+        cleft_index result = {.entries = next, .count = *count};
+        size_t lo = cleft_index_lower_bound(&result, prefix, len);
         if (lo < *count && !strncmp(next[lo].path, prefix, len)) return false;
     }
     return true;
@@ -141,7 +135,7 @@ static bool stage_file(cleft_odb *odb, const cleft_change *c, replacement *file,
         return false;
     }
     file->temp = temp;
-    if (!target.has_stat || (S_ISLNK(entry->mode) && !matches(temp, entry, odb->hash_alg, &st))) return false;
+    if (!target.has_stat || !matches(temp, entry, odb->hash_alg, &st)) return false;
     cleft_index_entry_set_stat(entry, &target.out_stat);
     return true;
 }
@@ -279,8 +273,7 @@ static int native_switch(const char *branch) {
     cleft_config cfg;
     char ref[CLEFT_PATH_MAX], index[CLEFT_PATH_MAX], lock[CLEFT_PATH_MAX];
     if (getenv("GIT_DIR") || getenv("GIT_WORK_TREE") || getenv("GIT_COMMON_DIR") || getenv("GIT_INDEX_FILE") ||
-        getenv("GIT_OBJECT_DIRECTORY") ||
-        getenv("GIT_ATTR_SOURCE") || !cleft_refs_is_valid_branch_name(branch) ||
+        getenv("GIT_OBJECT_DIRECTORY") || getenv("GIT_ATTR_SOURCE") || !cleft_refs_is_valid_branch_name(branch) ||
         cleft_path_join(ref, sizeof(ref), "refs/heads", branch) ||
         cleft_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg) ||
         cleft_path_join(index, sizeof(index), repo.git_dir, "index") ||
@@ -320,7 +313,7 @@ int cleft_cmd_switch(int argc, char **argv) {
         int cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (cwd >= 0) {
             int rc = native_switch(branch);
-            if (rc == CLEFT_ERR_FALLBACK && fchdir(cwd)) return 1;
+            if (rc == CLEFT_ERR_FALLBACK && fchdir(cwd)) rc = 1;
             close(cwd);
             if (rc != CLEFT_ERR_FALLBACK) {
                 if (!rc && json) {
