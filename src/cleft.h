@@ -100,10 +100,7 @@ typedef struct {
     bool lock;
     bool orphan;
     bool quiet;
-    bool track_explicit;
-    bool track_value;
-    bool guess_remote_explicit;
-    bool guess_remote_value;
+    bool tracking_explicit;
     bool relative_paths_explicit;
     bool relative_paths_value;
     bool include_explicit;

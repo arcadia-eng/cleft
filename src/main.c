@@ -78,7 +78,6 @@ static CLEFT_MAIN_AI int delegate_cli_add(const cleft_add_opts *o, int scan_star
         return cleft_refuse_require_cow(json_out, reason);
     }
     cleft_exec_git_worktree(o->orig_argc, o->orig_argv);
-    return 127;
 }
 
 static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
@@ -135,13 +134,11 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 (uint8_t)offsetof(cleft_add_opts, require_cow),
                 (uint8_t)offsetof(cleft_add_opts, json_output),
                 (uint8_t)offsetof(cleft_add_opts, no_checkout),
-                (uint8_t)offsetof(cleft_add_opts, track_value),
-                (uint8_t)offsetof(cleft_add_opts, guess_remote_value),
+                (uint8_t)offsetof(cleft_add_opts, tracking_explicit),
+                (uint8_t)offsetof(cleft_add_opts, tracking_explicit),
                 (uint8_t)offsetof(cleft_add_opts, relative_paths_value),
                 (uint8_t)offsetof(cleft_add_opts, include_ignored)
             };
-            _Static_assert(offsetof(cleft_add_opts, track_explicit) + 1 == offsetof(cleft_add_opts, track_value), "layout");
-            _Static_assert(offsetof(cleft_add_opts, guess_remote_explicit) + 1 == offsetof(cleft_add_opts, guess_remote_value), "layout");
             _Static_assert(offsetof(cleft_add_opts, relative_paths_explicit) + 1 == offsetof(cleft_add_opts, relative_paths_value), "layout");
             _Static_assert(offsetof(cleft_add_opts, include_explicit) + 1 == offsetof(cleft_add_opts, include_ignored), "layout");
             bool neg = strncmp(a + 2, "no-", 3) == 0;
@@ -151,8 +148,8 @@ static CLEFT_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     opts.force++;
                 } else {
                     bool *slot = (bool *)((char *)&opts + k_val_off[bi - 1]);
-                    *slot = bi == 7 ? neg : !neg;
-                    if (bi >= 8) {
+                    *slot = bi == 7 ? neg : bi == 8 || bi == 9 || !neg;
+                    if (bi >= 10) {
                         slot[-1] = true;
                     }
                 }
@@ -268,7 +265,6 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
             }
         }
         cleft_exec_git_worktree(argc, argv);
-        return 127;
     }
     if (ci < 6) {
         if (ci < 3) {
