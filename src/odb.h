@@ -71,6 +71,7 @@ typedef struct {
 int cleft_odb_open(cleft_odb *odb, const char *common_dir, cleft_hash_alg alg);
 void cleft_odb_close(cleft_odb *odb);
 int cleft_odb_read(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out);
+int cleft_odb_read_header(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out);
 int cleft_odb_blob_size(cleft_odb *odb, const cleft_oid *oid, uint64_t *size_out);
 
 #endif

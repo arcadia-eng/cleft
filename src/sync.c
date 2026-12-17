@@ -4,6 +4,8 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "hash.h"
+#include "refs.h"
+#include "worktree.h"
 #include "util.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +33,8 @@ typedef struct {
     bool short_name;
 } Query;
 static Query query;
+static cleft_repo repo;
+static cleft_hash_alg alg;
 static char *remote, *url, *format, *tracking, *head, *result_path;
 static char **fetch_args;
 static bool no_write, no_tags, json;
@@ -53,15 +57,6 @@ static char *str(const char *fmt, ...) {
     va_end(ap);
     return s;
 }
-static char *capture(const char *const *args) {
-    cleft_buf b = {0};
-    if (!cleft_run_git_trimmed(NULL, args, true, &b)) {
-        cleft_buf_free(&b);
-        return NULL;
-    }
-    return b.data;
-}
-#define git(...) capture((const char *const[]){__VA_ARGS__, NULL})
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a, b); }
 static void digest(char *out, const char *s) {
     cleft_oid oid;
@@ -382,22 +377,14 @@ static int broker(const char *key, char *oid) {
     return UNCHANGED;
 }
 
-static bool ssh_allowed(void) {
-    const char *allowed = getenv("GIT_ALLOW_PROTOCOL");
-    if (allowed && !strstr(str(":%s:", allowed), ":ssh:"))
-        return false;
-    char *policy = git("config", "--get", "protocol.ssh.allow");
-    if (!policy)
-        policy = git("config", "--get", "protocol.allow");
-    return !policy || eq(policy, "always");
-}
-static bool transport(void) {
+static bool transport(const char *policy, bool custom_ssh) {
     if (strpbrk(url, "\r\n?#"))
         return false;
     if (!strncmp(url, "https://", 8) || !strncmp(url, "http://", 7))
         return !strchr(url, '@');
-    if (!ssh_allowed() || getenv("GIT_SSH") || getenv("GIT_SSH_COMMAND") || getenv("GIT_SSH_VARIANT") ||
-        git("config", "--get", "core.sshCommand") || git("config", "--get", "ssh.variant"))
+    const char *allowed = getenv("GIT_ALLOW_PROTOCOL");
+    if ((allowed && !strstr(str(":%s:", allowed), ":ssh:")) || (policy && !eq(policy, "always")) ||
+        custom_ssh || getenv("GIT_SSH") || getenv("GIT_SSH_COMMAND") || getenv("GIT_SSH_VARIANT"))
         return false;
     bool uri = !strncmp(url, "ssh://", 6);
     if (!uri && strncmp(url, "git@", 4))
@@ -440,29 +427,23 @@ static int delegate(void) {
 }
 enum tracking_mode { IGNORE_TRACKING, CHECK_TRACKING, READ_TRACKING };
 static bool present(char *oid, enum tracking_mode mode) {
-    cleft_buf err = {0};
-    char *saved = getenv("GIT_NO_LAZY_FETCH");
-    if (saved)
-        saved = strdup(saved);
-    if (setenv("GIT_NO_LAZY_FETCH", "1", 1)) {
-        free(saved);
-        return false;
-    }
-    bool found = true;
+    cleft_oid id;
     if (mode != IGNORE_TRACKING) {
-        char *tip = git("show-ref", "--verify", "--hash", tracking);
-        found = valid_oid(tip) && (mode == READ_TRACKING || eq(tip, oid));
-        if (found)
-            strcpy(oid, tip);
-    }
-    const char *args[] = {"cat-file", "-e", str("%s^{commit}", oid), NULL};
-    found = found && !cleft_run_git(NULL, args, NULL, &err, NULL, 0);
-    cleft_buf_free(&err);
-    if (saved) {
-        setenv("GIT_NO_LAZY_FETCH", saved, 1);
-        free(saved);
-    } else
-        unsetenv("GIT_NO_LAZY_FETCH");
+        char tip[65];
+        if (cleft_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, tracking, &id))
+            return false;
+        cleft_oid_to_hex(&id, tip);
+        if (!valid_oid(tip) || (mode == CHECK_TRACKING && !eq(tip, oid)))
+            return false;
+        strcpy(oid, tip);
+    } else if (cleft_oid_from_hex(oid, strlen(oid), alg, &id))
+        return false;
+    cleft_odb odb;
+    if (cleft_odb_open(&odb, repo.common_dir, alg))
+        return false;
+    cleft_obj_type type;
+    bool found = !cleft_odb_read_header(&odb, &id, &type) && type == CLEFT_OBJ_COMMIT;
+    cleft_odb_close(&odb);
     return found;
 }
 static bool fetched_oid(char *oid) {
@@ -541,6 +522,59 @@ static int finish(Result r, bool shared) {
                shared ? "true" : "false", rc, (unsigned long long)(now() - start), rc ? "" : r.oid);
     return rc;
 }
+static bool configure(cleft_buf *config) {
+    char *prefix = str("remote.%s.", remote);
+    size_t len = strlen(prefix);
+    char *expected = str("refs/heads/*:refs/remotes/%s/*", remote);
+    const char *policy = NULL, *ssh_policy = NULL, *tagopt = NULL;
+    bool custom_ssh = false, mapped = false, recurse = false, submodules = false;
+    format = "sha1";
+    if (!config->len || config->data[config->len - 1])
+        return false;
+    for (char *key = config->data, *next; key < config->data + config->len; key = next) {
+        next = key + strlen(key) + 1;
+        char *value = strchr(key, '\n');
+        if (value)
+            *value++ = 0;
+        else
+            value = "true";
+        if (!strncmp(key, prefix, len)) {
+            const char *name = key + len;
+            if (eq(name, "url"))
+                url = value;
+            else if (eq(name, "fetch")) {
+                if (!eq(value + (*value == '+'), expected))
+                    return false;
+                mapped = true;
+            } else if (eq(name, "tagopt"))
+                tagopt = value;
+            else if (eq(name, "insteadof"))
+                return false;
+        } else if (!strncmp(key, "url.", 4) && eq(strrchr(key, '.'), ".insteadof"))
+            return false;
+        else if (eq(key, "fetch.recursesubmodules"))
+            recurse = cleft_parse_git_bool(value, false) != 0;
+        else if (eq(key, "submodule.recurse"))
+            submodules = cleft_parse_git_bool(value, false) != 0;
+        else if (eq(key, "protocol.ssh.allow"))
+            ssh_policy = value;
+        else if (eq(key, "protocol.allow"))
+            policy = value;
+        else if (eq(key, "core.sshcommand") || eq(key, "ssh.variant"))
+            custom_ssh = true;
+        else if (eq(key, "extensions.objectformat"))
+            format = value;
+        else if (eq(key, "extensions.refstorage") && !eq(value, "files"))
+            return false;
+    }
+    if (!url || !mapped || recurse || submodules || (!no_tags && eq(tagopt, "--tags")) ||
+        (!eq(format, "sha1") && !eq(format, "sha256")))
+        return false;
+    alg = eq(format, "sha256") ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
+    format = alg == CLEFT_HASH_SHA256 ? "sha256" : "sha1";
+    url = strdup(url);
+    return url && transport(ssh_policy ? ssh_policy : policy, custom_ssh);
+}
 static bool auth_context(char *out) {
     const char *args[] = {"config", "--null", "--list", NULL};
     cleft_buf config = {0};
@@ -549,7 +583,10 @@ static bool auth_context(char *out) {
     cleft_hash_ctx ctx;
     cleft_hash_init(&ctx, CLEFT_HASH_SHA256, false);
     cleft_hash_update(&ctx, config.data, config.len);
+    bool supported = configure(&config);
     cleft_buf_free(&config);
+    if (!supported)
+        return false;
     static const char *const names[] = {
         "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS",
         "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
@@ -601,10 +638,6 @@ static int coordinate(const char *common) {
     if (cleft_write_file_atomic(result_path, &r, sizeof(r), 0600))
         return finish((Result){.status = 1}, false);
     return finish(r, false);
-}
-static bool recursive(const char *key) {
-    char *value = git("config", "--type=bool-or-str", "--get", key);
-    return value && !eq(value, "false");
 }
 int main(int argc, char **argv) {
     start = now();
@@ -660,32 +693,16 @@ int main(int argc, char **argv) {
              ((strlen(ref) == 40 || strlen(ref) == 64) &&
               !ref[strspn(ref, "0123456789abcdefABCDEF")]))
         return delegate();
-    if (!*ref || *ref == '+' || strlen(ref) >= sizeof(query.branch) ||
-        !git("check-ref-format", "--normalize", str("refs/heads/%s", ref)) || strstr(ref, "//") ||
-        *ref == '/')
+    if (*ref == '+' || strlen(ref) >= sizeof(query.branch) || strstr(ref, "./") ||
+        !cleft_refs_is_valid_branch_name(ref) || !cleft_refs_is_valid_branch_name(remote) ||
+        getenv("GIT_DIR") || getenv("GIT_COMMON_DIR") || getenv("GIT_WORK_TREE") ||
+        getenv("GIT_OBJECT_DIRECTORY") || cleft_repo_discover(NULL, &repo))
         return delegate();
     strcpy(query.branch, ref);
-    url = git("remote", "get-url", remote);
-    if (!url || !transport() || recursive("fetch.recurseSubmodules") ||
-        recursive("submodule.recurse") ||
-        (!no_tags && eq(git("config", "--get", str("remote.%s.tagOpt", remote)), "--tags")) ||
-        eq(git("config", "--bool", "--get", "fetch.prune"), "true") ||
-        eq(git("config", "--bool", "--get", str("remote.%s.prune", remote)), "true"))
-        return delegate();
-    char *mapping = git("config", "--get-all", str("remote.%s.fetch", remote));
     tracking = str("refs/remotes/%s/%s", remote, ref);
-    if (mapping && *mapping == '+')
-        mapping++;
-    if (!mapping ||
-        (!eq(mapping, str("refs/heads/*:refs/remotes/%s/*", remote)) &&
-         !eq(mapping, str("refs/heads/%s:%s", ref, tracking))) ||
-        git("symbolic-ref", "-q", tracking))
+    if (cleft_refs_is_symref(repo.common_dir, tracking))
         return delegate();
-    char *common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
-    head = git("rev-parse", "--git-path", "FETCH_HEAD");
-    format = git("rev-parse", "--show-object-format");
-    if (!common || !head || (!eq(format, "sha1") && !eq(format, "sha256")))
-        return 128;
+    head = str("%s/FETCH_HEAD", repo.git_dir);
     signal(SIGPIPE, SIG_IGN);
-    return coordinate(common);
+    return coordinate(repo.common_dir);
 }

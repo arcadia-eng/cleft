@@ -74,7 +74,7 @@ CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAG
 
 all: $(TARGET)
 
-cleft-sync: src/sync.o src/util.o src/hash.o
+cleft-sync: src/sync.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
