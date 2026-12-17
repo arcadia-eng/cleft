@@ -55,7 +55,6 @@ HDRS := $(wildcard src/*.h)
 SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
-COLD_OBJS := $(OBJS)
 
 TARGET := cleft
 UNIT_BIN := tests/test_unit
@@ -64,7 +63,7 @@ OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(COLD_OBJS) $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
+  $(OBJS) $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif

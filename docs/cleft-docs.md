@@ -1,75 +1,30 @@
 # Cleft documentation
 
-Reference for Cleft CLI commands, filesystem behavior, include manifests, and Git configuration. For installation and benchmarks, see [README.md](../README.md) and [bench/README.md](../bench/README.md).
+See the [installation instructions](../README.md), [benchmarks](../bench/README.md) and [manual](../man/cleft.1) for command options and JSON fields.
 
-## CLI reference
+## Create a worktree
 
-```text
-cleft [-C <path>] add [<options>] <path> [<commit-ish>]
-cleft [-C <path>] dedupe [--apply] [--json] [-q|--quiet]
-cleft [-C <path>] gc [--dry-run|-n] [--older-than <dur>] [--attic] [--json]
-cleft [-C <path>] attic <list|restore|drop> [<args>] [--json]
-cleft [-C <path>] include [--json] <worktree-path>
-cleft [-C <path>] doctor [--json]
-cleft [-C <path>] <list|lock|unlock|move|remove|repair|prune> [<args>]
-```
+Run `cleft add -b topic ../topic HEAD` to start a branch or `cleft add -d ../review HEAD` for a detached checkout. Use `cleft -C <repo> add` from another directory.
 
-`-C <path>` or `-C<path>` changes the starting directory before running the subcommand and may be repeated. Pass `-h` or `--help` to print usage and exit `0`.
+Use `--require-cow` to refuse a fallback to Git. Use `--verify=hash` to check donor contents against Git object IDs instead of relying on index metadata and timestamps.
 
-### add
+## Reclaim space
 
-Use `cleft add` with standard `git worktree add` options plus these Cleft options:
+Run `cleft dedupe --json` to see how many bytes identical, clean tracked files can share. Use `cleft dedupe --apply` to share them. On APFS, close editors that can write to the files first.
 
-| Option | Effect |
-| --- | --- |
-| `--require-cow` | Fail instead of falling back to plain `git worktree add` when CoW cannot be used. |
-| `--verify=stat` | Default. Verify donor files with index stat metadata and a timestamp guard. |
-| `--verify=hash` | Hash donor file contents against Git object IDs before reuse. |
-| `--include` / `--no-include` | Override whether `.cleftinclude` / `.worktreeinclude` applies. |
-| `--index-version=2\|3\|4` | Override the Git index version written on the native path. |
-| `--json` | Emit JSON with `backend` and `fallback_reason` fields. |
+Preview cleanup with `cleft gc --dry-run --older-than 7d`. Omit `--dry-run` to remove eligible linked worktrees. The default age is 24 hours since the latest change outside `.git`.
 
-### dedupe
+Cleft skips the main and current worktrees, missing directories, locked or active checkouts, and worktrees that contain another registered checkout or lack a recoverable commit. Even `--older-than 0 --attic` respects these checks.
 
-`cleft dedupe` scans all linked and main worktrees in the current repository for clean, tracked, byte-identical regular files on the same filesystem that do not yet share copy-on-write extents.
+Cleft keeps dirty or unmerged worktrees unless you pass `--attic`. That option creates and verifies a snapshot before removal. **Snapshots exclude Git-ignored files.** Save any ignored files you need before cleanup.
 
-| Option | Effect |
-| --- | --- |
-| `--apply` | Deduplicate candidate files in place (`FIDEDUPERANGE` on Linux XFS/Btrfs; atomic `clonefileat`, rename, and index stat update on macOS APFS). Without `--apply`, runs in dry-run mode. |
-| `--json` | Emit machine-readable counts, `reclaimable_bytes`, `reclaimed_bytes`, `filesystem`, and `cow_supported`. |
-| `-q` / `--quiet` | Suppress text output. |
+## Recover a worktree
 
-On macOS APFS, avoid running `cleft dedupe --apply` while editors hold open writes to those worktrees. See `man/cleft.1` for the complete JSON schema and skip rules.
+1. Run `cleft attic list` to find the snapshot ID.
+2. Run `cleft attic restore <id> ../recovered`. Cleft verifies the snapshot and restores commits, staged and unstaged changes, untracked files and symlinks.
+3. Check the restored worktree. Restore keeps the snapshot. Use `cleft attic drop <id>` to delete it permanently.
 
-### gc
-
-`cleft gc` scans linked worktrees in the current repository and removes stale checkouts. It never modifies the main worktree.
-
-| Option | Effect |
-| --- | --- |
-| `--dry-run`, `-n` | Classify linked worktrees and report planned actions without removing checkouts or writing snapshots. |
-| `--older-than <dur>` | Minimum age since the latest modification across non-`.git` worktree entries. Supports `0`, `<N>s`, `<N>m`, `<N>h`, `<N>d`, and `<N>w`, and accepts `--older-than=<dur>`. Default is `24h` (`86400s`). |
-| `--attic` | Snapshot dirty or unmerged stale worktrees into `<common_dir>/cleft-attic/<id>/` and verify SHA-256 digests and bundles before removing them. Without `--attic`, dirty or unmerged worktrees are kept untouched. |
-| `--json` | Emit JSON with `scanned`, `removed`, `attic_removed`, `skipped_locked`, `skipped_active`, `kept_dirty`, `reclaimed_bytes`, `worktrees`, and `elapsed_ms`. |
-
-Locked worktrees, the current worktree containing `cwd`, missing directories, active Git lock files, live PID or session lock files, and worktrees newer than `--older-than` are always skipped, even with `--attic` and `--older-than 0`. Cleft keeps worktrees that contain another registered checkout or have no commit to restore. Attic snapshots do not include Git-ignored files. Invalid durations or unknown flags exit `128`. See `man/cleft.1` for the full skip rules, `main_ref` resolution order, snapshot layout, and JSON schema.
-
-### attic
-
-`cleft attic` manages verified snapshots created by `cleft gc --attic` under `<common_dir>/cleft-attic/`.
-
-| Subcommand | Effect |
-| --- | --- |
-| `cleft attic list [--json]` | List snapshots sorted newest-first. |
-| `cleft attic restore [--json] [--] <id> [path]` | Verify snapshot integrity, recreate a CoW worktree at `path`, unbundle unmerged commits, apply staged and unstaged patches, and restore untracked files and symlinks. Restoring keeps the snapshot. |
-| `cleft attic drop [--json] <id>` | Permanently delete snapshot `<id>`. |
-
-### include, doctor, and passthrough commands
-
-- `cleft include [--json] <worktree-path>` applies the source worktree's include manifest to an existing worktree. Pass `--` before paths starting with `-`.
-- `cleft doctor [--json]` probes the source volume's CoW capability and repository settings.
-- `list`, `lock`, `unlock`, `move`, `remove`, and `repair` pass through to `git worktree`.
-- `prune` runs Git's prune and also removes registrations with a missing directory and an `initializing` lock older than one hour. All other locks stay in place. Use `--expire=<time>` for a different cutoff, `--dry-run` to preview or `--verbose` to report removals.
+Use `cleft prune --dry-run` to preview stale registrations. In addition to Git's prune rules, Cleft removes registrations for missing directories with an `initializing` lock older than one hour by default.
 
 ## Filesystem requirements
 
@@ -79,6 +34,7 @@ Source and destination must be on the same writable reflink-capable volume: APFS
 
 - Place `.cleftinclude` (takes precedence) or `.worktreeinclude` at the source worktree root to copy matching Git-ignored paths into new worktrees.
 - Manifest application is enabled by default. Review manifests from unfamiliar repositories, never list credentials, and do not rely on include files when `add` delegates to plain Git.
+- Run `cleft include -- <path>` to apply the source manifest to an existing worktree.
 - `git config cleft.autoInclude false` disables automatic includes; `--include` / `--no-include` overrides it for one command.
 - `git config index.version 2` selects Index v2 when another tool requires it.
 

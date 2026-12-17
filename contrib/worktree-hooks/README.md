@@ -1,6 +1,6 @@
 # Worktree hooks
 
-Hook scripts that wire `cleft add` and `cleft remove` into coding agents supporting `WorktreeCreate` and `WorktreeRemove` lifecycle hooks.
+The `WorktreeCreate` hook runs `cleft add`. The `WorktreeRemove` hook runs `git worktree remove`. Both hooks require `jq`.
 
 ## Setup
 
