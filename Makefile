@@ -63,7 +63,7 @@ OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) src/sync.o cleft-sync $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
+  $(OBJS) src/sync.o src/switch.o cleft-sync $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
@@ -74,7 +74,7 @@ CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAG
 
 all: $(TARGET)
 
-cleft-sync: src/sync.o $(CORE_OBJS)
+cleft-sync: src/sync.o src/switch.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
@@ -108,6 +108,7 @@ test-parity: $(TARGET)
 
 test-gc: $(TARGET)
 	bash tests/test_gc.sh ./$(TARGET)
+	bash tests/test_switch.sh ./$(TARGET)
 
 test: test-unit test-parity test-gc
 
@@ -161,5 +162,5 @@ dist:
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f src/sync.o cleft-sync $(OBJS) $(TARGET) $(UNIT_BIN)
+	rm -f src/sync.o src/switch.o cleft-sync $(OBJS) $(TARGET) $(UNIT_BIN)
 	rm -rf *.dSYM src/*.dSYM tests/test_unit.dSYM dist/
