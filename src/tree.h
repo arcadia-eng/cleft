@@ -71,4 +71,24 @@ int cleft_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t 
 bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path);
 unsigned cleft_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checkout);
 
+typedef enum {
+    CLEFT_ADD, CLEFT_DELETE, CLEFT_MODIFY, CLEFT_MODE_CHANGE, CLEFT_TYPE_CHANGE
+} cleft_change_kind;
+
+typedef struct {
+    cleft_change_kind kind;
+    cleft_index_entry before, after;
+    const cleft_index_entry *donor;
+} cleft_change;
+
+typedef struct {
+    cleft_change *items;
+    size_t count, cap;
+    cleft_arena paths;
+} cleft_diff;
+
+size_t cleft_index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen);
+int cleft_tree_diff(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to, const cleft_index *idx, cleft_diff *diff);
+void cleft_diff_free(cleft_diff *diff);
+
 #endif

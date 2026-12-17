@@ -20,6 +20,8 @@ typedef struct {
     bool guess_remote;
     bool shared_repository;
     bool has_attr_tree;
+    bool has_worktree;
+    bool common_bare;
     bool has_worktree_rel_include;
     bool has_custom_fetch;
     bool ignore_stat;

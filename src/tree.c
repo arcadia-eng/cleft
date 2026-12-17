@@ -182,7 +182,7 @@ static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
     return ca - cb;
 }
 
-static size_t index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen) {
+size_t cleft_index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen) {
     size_t lo = 0;
     size_t hi = idx->count;
     while (lo < hi) {
@@ -207,7 +207,7 @@ static int copy_subtree_from_index(cleft_plan *plan, const cleft_index *src_idx,
         }
         path_buf[plen] = '/';
         blen = plen + 1;
-        start = index_lower_bound(src_idx, path_buf, blen);
+        start = cleft_index_lower_bound(src_idx, path_buf, blen);
     }
     int rc = CLEFT_OK;
     for (size_t i = start; i < src_idx->count; i++) {
@@ -1212,4 +1212,82 @@ void cleft_plan_free(cleft_plan *plan) {
     free(plan->entries);
     cleft_arena_free(&plan->arena);
     memset(plan, 0, sizeof(*plan));
+}
+
+static int diff_walk(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to,
+                     char *path, size_t prefix, cleft_diff *diff) {
+    if (from && to && cleft_oid_eq(from, to)) return CLEFT_OK;
+    raw_tree_item *left = NULL, *right = NULL;
+    uint8_t *lb = NULL, *rb = NULL;
+    size_t nl = 0, nr = 0;
+    int rc = from ? load_tree_items(odb, from, &lb, &left, &nl) : CLEFT_OK;
+    if (!rc && to) rc = load_tree_items(odb, to, &rb, &right, &nr);
+    for (size_t i = 0, j = 0; !rc && (i < nl || j < nr);) {
+        int cmp = i == nl ? 1 : j == nr ? -1 : raw_tree_item_cmp(left + i, right + j);
+        raw_tree_item *a = cmp <= 0 ? &left[i++] : NULL;
+        raw_tree_item *b = cmp >= 0 ? &right[j++] : NULL;
+        if (a && b && a->mode == b->mode && cleft_oid_eq(&a->oid, &b->oid)) continue;
+        raw_tree_item *item = b ? b : a;
+        size_t len = prefix + item->name_len;
+        if (len + 1 >= CLEFT_PATH_MAX || strchr(item->name, '/') ||
+            !cleft_path_is_safe(item->name, item->name_len)) {
+            rc = CLEFT_ERR_FORMAT;
+            break;
+        }
+        memcpy(path + prefix, item->name, item->name_len + 1);
+        if (item->mode == 040000) {
+            path[len] = '/';
+            rc = diff_walk(odb, a ? &a->oid : NULL, b ? &b->oid : NULL, path, len + 1, diff);
+            continue;
+        }
+        char *name = cleft_arena_strndup(&diff->paths, path, len);
+        if (!name || !cleft_vec_grow((void **)&diff->items, &diff->cap, diff->count + 1, sizeof(cleft_change), 32)) {
+            rc = CLEFT_ERR_NOMEM;
+            break;
+        }
+        cleft_change *change = &diff->items[diff->count++];
+        *change = (cleft_change){
+            .kind = !a ? CLEFT_ADD : !b ? CLEFT_DELETE :
+                    ((a->mode ^ b->mode) & 0170000) ? CLEFT_TYPE_CHANGE :
+                    cleft_oid_eq(&a->oid, &b->oid) ? CLEFT_MODE_CHANGE : CLEFT_MODIFY,
+            .before = {.path = name, .path_len = (uint32_t)len},
+            .after = {.path = name, .path_len = (uint32_t)len}
+        };
+        if (a) {
+            change->before.mode = a->mode;
+            change->before.oid = a->oid;
+        }
+        if (b) {
+            change->after.mode = b->mode;
+            change->after.oid = b->oid;
+        }
+    }
+    free(left);
+    free(right);
+    free(lb);
+    free(rb);
+    return rc;
+}
+
+int cleft_tree_diff(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to, const cleft_index *idx, cleft_diff *diff) {
+    char path[CLEFT_PATH_MAX];
+    cleft_arena_init(&diff->paths, 4096);
+    int rc = diff_walk(odb, from, to, path, 0, diff);
+    if (rc || !diff->count) return rc;
+    oid_map map = {0};
+    cleft_donor_wt donor = {.loaded = true, .index = *idx};
+    rc = build_donor_map(&map, &donor, 1);
+    if (!rc && map.slots) {
+        for (size_t i = 0; i < diff->count; i++) {
+            cleft_change *c = &diff->items[i];
+            if (S_ISREG(c->after.mode)) c->donor = oid_map_slot_for(&map, &c->after.oid)->entry;
+        }
+    }
+    free(map.slots);
+    return rc;
+}
+
+void cleft_diff_free(cleft_diff *diff) {
+    free(diff->items);
+    cleft_arena_free(&diff->paths);
 }

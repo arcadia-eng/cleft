@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "hash.h"
+#include "switch.h"
 #include "refs.h"
 #include "worktree.h"
 #include "util.h"
@@ -688,6 +689,8 @@ static int run(int argc, char **argv) {
             return 128;
         i++;
     }
+    if (i < argc && eq(argv[i], "switch"))
+        return cleft_cmd_switch(argc - i, argv + i);
     if (i == argc || !eq(argv[i], "fetch"))
         return 129;
     fetch_args = argv + i - 1;

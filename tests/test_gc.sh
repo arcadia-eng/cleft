@@ -1072,3 +1072,4 @@ pass "08 adversarial regression walls: config-proof patches, conflict/in-progres
 printf "\nAll %d gc/attic wall test groups passed.\n" "$PASSED"
 
 python3 -B "$(dirname "$0")/test_fetch.py" "$CLEFT_BIN"
+bash "$(dirname "$0")/test_switch.sh" "$CLEFT_BIN"

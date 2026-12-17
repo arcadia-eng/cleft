@@ -28,7 +28,7 @@
 static CLEFT_MAIN_COLD void print_usage(void) {
     puts(
         "usage: cleft [-C <dir>] <cmd> [args]\n"
-        "add|list|lock|unlock|move|remove|repair|prune|fetch|include|doctor|dedupe|gc|attic\n"
+        "add|list|lock|unlock|move|remove|repair|prune|fetch|switch|include|doctor|dedupe|gc|attic\n"
         "add: --verify=stat|hash --[no-]include --require-cow --index-version=2|3|4 --json\n"
         "dedupe: --apply --json -q\n"
         "gc: -n --dry-run --older-than <dur> --attic --json | attic: list|restore|drop"
@@ -227,7 +227,7 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
         cmd += argv[cmd][2] ? 1 : 2;
     }
-    if (cmd < argc && !strcmp(argv[cmd], "fetch")) {
+    if (cmd < argc && (!strcmp(argv[cmd], "fetch") || !strcmp(argv[cmd], "switch"))) {
         char path[CLEFT_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);
