@@ -1,5 +1,7 @@
 # cleft agent instructions
 
+Read `~/projects/arcadia/CULTURE.md` (in `arcadia-eng/arcadia`) first and follow it whenever these instructions are silent.
+
 C23 copy-on-write replacement for `git worktree` on macOS APFS and Linux XFS/Btrfs; delegates unsupported filesystems to `git worktree add`. Windows is not supported.
 
 ## Guardrails
