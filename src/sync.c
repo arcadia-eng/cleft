@@ -35,7 +35,7 @@ static char *remote, *url, *format, *tracking, *head, *result_path;
 static char **fetch_args;
 static bool no_write, no_tags, json;
 static char *host, *port, *command, *control;
-static int lock_fd;
+static int lock_fd = -1;
 static uint64_t start;
 
 static uint64_t now(void) {
@@ -93,7 +93,7 @@ static bool packet(int fd, const char *s) {
     return send_text(fd, header) && send_text(fd, s);
 }
 static char line[65521];
-static int read_packet(int fd) {
+static int read_packet(int fd, bool advertisement) {
     char h[5] = {0};
     if (!receive(fd, h, 4))
         return -1;
@@ -107,7 +107,7 @@ static int read_packet(int fd) {
     n -= 4;
     if (!receive(fd, line, (size_t)n))
         return -1;
-    if (memchr(line, 0, (size_t)n))
+    if (!advertisement && memchr(line, 0, (size_t)n))
         return -2;
     if (line[n - 1] == '\n')
         n--;
@@ -168,13 +168,13 @@ static int connect_helper(void) {
         if (*line)
             return DELEGATE;
     }
-    int n = read_packet(stream);
+    int n = read_packet(stream, true);
     if (n < 0)
         return n;
-    if (n <= 4 || !eq(line, "version 2"))
+    if (n != 4 + (int)strlen("version 2") || !eq(line, "version 2"))
         return DELEGATE;
     bool refs = false, match = eq(format, "sha1");
-    while ((n = read_packet(stream)) > 4) {
+    while ((n = read_packet(stream, false)) > 4) {
         if (eq(line, "ls-refs") || !strncmp(line, "ls-refs=", 8))
             refs = true;
         if (!strncmp(line, "object-format=", 14))
@@ -216,7 +216,7 @@ static int lookup(const Query *q, char *oid) {
     bool ambiguous = false;
     *oid = 0;
     int n;
-    while ((n = read_packet(stream)) > 4) {
+    while ((n = read_packet(stream, false)) > 4) {
         char *ref = strchr(line, ' ');
         if (!ref)
             return -2;
@@ -241,7 +241,7 @@ static int lookup(const Query *q, char *oid) {
     }
     if (n)
         return n < 0 ? n : -2;
-    if (!host && (n = read_packet(stream)) != 2)
+    if (!host && (n = read_packet(stream, false)) != 2)
         return n < 0 ? n : -2;
     return ambiguous || !*oid ? DELEGATE : UNCHANGED;
 }
@@ -269,7 +269,6 @@ static bool same_user(int fd) {
 }
 static void serve(int listener, const char *dir, const char *path) {
     setsid();
-    close(lock_fd);
     int nullfd = open("/dev/null", O_RDWR);
     for (int i = 0; i < 3; i++)
         dup2(nullfd, i);
@@ -351,9 +350,19 @@ static int broker(const char *key, char *oid) {
             return ERROR;
         pid_t pid = fork();
         if (!pid) {
-            close(guard);
-            close(fd);
-            serve(listener, dir, addr.sun_path);
+            if (dup2(listener, 3) < 0)
+                _exit(1);
+#ifdef __linux__
+            if (close_range(4, ~0U, 0))
+                _exit(1);
+#else
+            long limit = sysconf(_SC_OPEN_MAX);
+            if (limit < 0)
+                _exit(1);
+            for (int i = 4; i < limit; i++)
+                close(i);
+#endif
+            serve(3, dir, addr.sun_path);
         }
         close(listener);
         if (pid < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)))
@@ -429,16 +438,25 @@ static int delegate(void) {
     printf("{\"outcome\":\"delegated\",\"exit_code\":%d}\n", rc);
     return rc;
 }
-static char *local_oid(void) { return git("show-ref", "--verify", "--hash", tracking); }
-static bool present(const char *oid, bool check_tracking) {
-    const char *args[] = {"cat-file", "-e", str("%s^{commit}", oid), NULL};
+enum tracking_mode { IGNORE_TRACKING, CHECK_TRACKING, READ_TRACKING };
+static bool present(char *oid, enum tracking_mode mode) {
     cleft_buf err = {0};
     char *saved = getenv("GIT_NO_LAZY_FETCH");
     if (saved)
         saved = strdup(saved);
-    setenv("GIT_NO_LAZY_FETCH", "1", 1);
-    bool found = (!check_tracking || eq(local_oid(), oid)) &&
-                 !cleft_run_git(NULL, args, NULL, &err, NULL, 0);
+    if (setenv("GIT_NO_LAZY_FETCH", "1", 1)) {
+        free(saved);
+        return false;
+    }
+    bool found = true;
+    if (mode != IGNORE_TRACKING) {
+        char *tip = git("show-ref", "--verify", "--hash", tracking);
+        found = valid_oid(tip) && (mode == READ_TRACKING || eq(tip, oid));
+        if (found)
+            strcpy(oid, tip);
+    }
+    const char *args[] = {"cat-file", "-e", str("%s^{commit}", oid), NULL};
+    found = found && !cleft_run_git(NULL, args, NULL, &err, NULL, 0);
     cleft_buf_free(&err);
     if (saved) {
         setenv("GIT_NO_LAZY_FETCH", saved, 1);
@@ -448,20 +466,18 @@ static bool present(const char *oid, bool check_tracking) {
     return found;
 }
 static bool fetched_oid(char *oid) {
-    if (no_write) {
-        char *tip = local_oid();
-        if (!valid_oid(tip))
-            return false;
-        strcpy(oid, tip);
-    } else {
-        uint8_t prefix[65];
-        size_t len = eq(format, "sha256") ? 64 : 40;
-        if (cleft_read_prefix(head, prefix, len + 1) != (ssize_t)(len + 1) || prefix[len] != '\t')
-            return false;
-        memcpy(oid, prefix, len);
-        oid[len] = 0;
-    }
-    return valid_oid(oid) && present(oid, false);
+    if (no_write)
+        return present(oid, READ_TRACKING);
+    uint8_t prefix[sizeof(query.branch) + 96];
+    size_t len = eq(format, "sha256") ? 64 : 40;
+    char *marker = str("\t\tbranch '%s' of ", query.branch);
+    size_t size = len + strlen(marker);
+    if (cleft_read_prefix(head, prefix, size) != (ssize_t)size ||
+        memcmp(prefix + len, marker, size - len))
+        return false;
+    memcpy(oid, prefix, len);
+    oid[len] = 0;
+    return valid_oid(oid) && present(oid, IGNORE_TRACKING);
 }
 static int update(Result *r, const char *key) {
     r->outcome = broker(key, r->oid);
@@ -469,7 +485,7 @@ static int update(Result *r, const char *key) {
         return 1;
     if (r->outcome == DELEGATE)
         return 0;
-    if (present(r->oid, true))
+    if (present(r->oid, CHECK_TRACKING))
         return 0;
     r->outcome = FETCHED;
     int rc = cleft_run_git(NULL, (const char *const *)(fetch_args + 1), NULL, NULL, NULL, 0);
@@ -492,7 +508,8 @@ static int finish(Result r, bool shared) {
     if (r.outcome == DELEGATE)
         return delegate();
     int rc = r.status;
-    if (!rc && (!valid_oid(r.oid) || (shared && !present(r.oid, r.outcome == UNCHANGED))))
+    enum tracking_mode mode = r.outcome == UNCHANGED ? CHECK_TRACKING : IGNORE_TRACKING;
+    if (!rc && (!valid_oid(r.oid) || (shared && !present(r.oid, mode))))
         rc = 1;
     if (!rc && !no_write && (shared || r.outcome == UNCHANGED)) {
         if (host) {
@@ -512,7 +529,8 @@ static int finish(Result r, bool shared) {
     }
     if (rc && !no_write && cleft_write_file_atomic(head, "", 0, 0666))
         perror(head);
-    close(lock_fd);
+    if (lock_fd >= 0)
+        close(lock_fd);
     if (rc && !json)
         fputs("cleft fetch failed\n", stderr);
     if (json)
@@ -536,6 +554,8 @@ static bool auth_context(char *out) {
         "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS",
         "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_SYSTEM", "HOME", "XDG_CONFIG_HOME", "GIT_TERMINAL_PROMPT", "GIT_SSL_CERT",
+        "GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH", "GIT_HTTP_EXTRAHEADER", "GH_TOKEN", "GITHUB_TOKEN",
         "GIT_SSL_KEY", "GIT_PROXY_COMMAND", "HTTPS_PROXY", "https_proxy", "http_proxy", NULL};
     for (size_t i = 0; names[i]; i++) {
         const char *value = getenv(names[i]);
@@ -557,20 +577,20 @@ static int coordinate(const char *common) {
     digest(request, str("%s:%d:%d:%d:%s", key, query.short_name, no_tags, no_write, query.branch));
     char *dir = str("%s/cleft/fetch", common);
     if (cleft_mkdir_p(dir, 0700))
-        return 1;
+        return finish((Result){.status = 1}, false);
     result_path = str("%s/%s.result", dir, request);
     lock_fd = open(str("%s/%s.lock", dir, request), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock_fd < 0)
-        return 1;
+        return finish((Result){.status = 1}, false);
     Result before = previous();
     if (flock(lock_fd, LOCK_EX | LOCK_NB)) {
         if (errno != EWOULDBLOCK || flock(lock_fd, LOCK_SH))
-            return 1;
+            return finish((Result){.status = 1}, false);
         Result shared = previous();
         if (shared.generation > before.generation && shared.finished >= start)
             return finish(shared, true);
         if (flock(lock_fd, LOCK_UN) || flock(lock_fd, LOCK_EX))
-            return 1;
+            return finish((Result){.status = 1}, false);
     }
     Result current = previous();
     if (current.generation > before.generation && current.finished >= start)
@@ -579,8 +599,12 @@ static int coordinate(const char *common) {
     r.status = update(&r, key);
     r.finished = now();
     if (cleft_write_file_atomic(result_path, &r, sizeof(r), 0600))
-        return 1;
+        return finish((Result){.status = 1}, false);
     return finish(r, false);
+}
+static bool recursive(const char *key) {
+    char *value = git("config", "--type=bool-or-str", "--get", key);
+    return value && !eq(value, "false");
 }
 int main(int argc, char **argv) {
     start = now();
@@ -627,12 +651,14 @@ int main(int argc, char **argv) {
             ref = a;
     }
     fetch_args[out] = NULL;
-    if (unsupported || count != 2 || strpbrk(remote, "/:@ \t\n"))
+    if (getenv("GIT_CONFIG") || unsupported || count != 2 || strpbrk(remote, "/:@ \t\n"))
         return delegate();
     query.short_name = strncmp(ref, "refs/heads/", 11) != 0;
     if (!query.short_name)
         ref += 11;
-    else if (!strncmp(ref, "refs/", 5) || eq(ref, "HEAD") || eq(ref, "@"))
+    else if (!strncmp(ref, "refs/", 5) || eq(ref, "HEAD") || eq(ref, "@") || eq(ref, "tag") ||
+             ((strlen(ref) == 40 || strlen(ref) == 64) &&
+              !ref[strspn(ref, "0123456789abcdefABCDEF")]))
         return delegate();
     if (!*ref || *ref == '+' || strlen(ref) >= sizeof(query.branch) ||
         !git("check-ref-format", "--normalize", str("refs/heads/%s", ref)) || strstr(ref, "//") ||
@@ -640,7 +666,8 @@ int main(int argc, char **argv) {
         return delegate();
     strcpy(query.branch, ref);
     url = git("remote", "get-url", remote);
-    if (!url || !transport() ||
+    if (!url || !transport() || recursive("fetch.recurseSubmodules") ||
+        recursive("submodule.recurse") ||
         (!no_tags && eq(git("config", "--get", str("remote.%s.tagOpt", remote)), "--tags")) ||
         eq(git("config", "--bool", "--get", "fetch.prune"), "true") ||
         eq(git("config", "--bool", "--get", str("remote.%s.prune", remote)), "true"))
