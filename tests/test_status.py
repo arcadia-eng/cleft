@@ -2,10 +2,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
-cleft = Path(__file__).resolve().parents[1] / "cleft"
+cleft = Path(sys.argv[1]).resolve()
 
 
 def main():
@@ -61,3 +62,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    print("test_status.py passed")

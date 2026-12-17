@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -29,15 +30,17 @@ static char root[CLEFT_PATH_MAX];
 
 typedef struct Path Path;
 struct Path {
-    Path *next, *modified, **link;
+    Path *next, *modified, **link, *recheck;
     const cleft_index_entry *entry;
     size_t slot;
     char x, y;
-    bool directory;
+    bool directory, linked;
     char name[];
 };
 
 static Path **table, **dirty, *modified;
+static Path *links;
+static char untracked;
 static bool ordered;
 static size_t buckets, count, capacity;
 static cleft_arena arena;
@@ -104,7 +107,7 @@ static bool mark(Path *p, char x, char y) {
 static void clear_snapshot(void) {
     cleft_index_free(&idx);
     cleft_arena_free(&arena);
-    modified = NULL;
+    modified = links = NULL;
     free(table);
     table = NULL;
     free(dirty);
@@ -153,26 +156,69 @@ static bool current(void) {
     return true;
 }
 
+static bool raw_attributes(const char *path) {
+    struct stat st;
+    if (lstat(path, &st))
+        return errno == ENOENT;
+    uint8_t *data;
+    size_t len;
+    if (!S_ISREG(st.st_mode) || cleft_read_entire_file(path, &data, &len))
+        return false;
+    const char *text = (const char *)data;
+    bool ok = !memchr(data, 0, len) && !strstr(text, "working-tree-encoding") &&
+              !strstr(text, "filter=") && !strstr(text, "eol=");
+    free(data);
+    return ok;
+}
+
+static bool status_mode(void) {
+    const char *args[] = {"config", "--default", "normal", "--get", "status.showUntrackedFiles", NULL};
+    cleft_buf value = {0};
+    untracked = 0;
+    if (!cleft_run_git_capture(NULL, args, true, &value) && value.len) {
+        if (cleft_str_eq_ci(value.data, "no\n"))
+            untracked = 'n';
+        else if (cleft_str_eq_ci(value.data, "normal\n"))
+            untracked = 'm';
+        else if (cleft_str_eq_ci(value.data, "all\n"))
+            untracked = 'a';
+    }
+    cleft_buf_free(&value);
+    return untracked != 0;
+}
+
 static bool metadata(void) {
     nstamps = 0;
     const char *git = repo.git_dir, *common = repo.common_dir, *home = getenv("HOME");
     char ref[CLEFT_PATH_MAX], branch[CLEFT_PATH_MAX], file[CLEFT_PATH_MAX];
     if (!remember(git, "index") || !remember(git, "HEAD") || !remember(git, "config.worktree") ||
         !remember(common, "config") || !remember(common, "packed-refs") ||
-        !remember(common, "info/exclude") || !remember(common, "info/attributes") || !remember(".", ".git") ||
+        !remember(common, "info/exclude") || !remember(common, "info/attributes") ||
+        !raw_attributes(stamps[nstamps - 1].path) || !raw_attributes(".gitattributes") || !remember(".", ".git") ||
         !remember(".", ".gitignore") || (home && !remember(home, ".gitconfig")))
         return false;
     if (cleft_read_head_symref(git, branch, sizeof(branch), ref, sizeof(ref)) && !remember(common, ref))
         return false;
     const char *names[] = {"ignore", "attributes", "config"};
     for (size_t i = 0; i < 3; i++)
-        if (cleft_xdg_git_path(names[i], file, sizeof(file)) && !remember("/", file))
+        if (cleft_xdg_git_path(names[i], file, sizeof(file)) &&
+            (!remember("/", file) || (i == 1 && !raw_attributes(file))))
             return false;
     if (cleft_config_load(git, common, root, &cfg) || cfg.sparse_checkout || cfg.has_content_filter ||
         cfg.has_reftable || cfg.has_fsmonitor || cfg.autocrlf || cfg.autocrlf_input || cfg.has_include_if ||
-        cfg.attributes_file[0] || (*cfg.excludes_file && !remember("/", cfg.excludes_file)))
+        cfg.attributes_file[0])
         return false;
-    return true;
+    if (*cfg.excludes_file && !remember(*cfg.excludes_file == '/' ? "/" : root, cfg.excludes_file))
+        return false;
+    return status_mode();
+}
+
+static void track_links(Path *p, const struct stat *st) {
+    if (st->st_nlink > 1 && !p->linked) {
+        p->linked = true;
+        p->recheck = links;
+        links = p;
+    }
 }
 
 static bool snapshot(void) {
@@ -193,6 +239,14 @@ static bool snapshot(void) {
         if (!p)
             return false;
         p->entry = e;
+        struct stat st;
+        if (!lstat(e->path, &st))
+            track_links(p, &st);
+        else {
+            const char *base = strrchr(e->path, '/');
+            if (errno != ENOENT || !strcmp(base ? base + 1 : e->path, ".gitattributes"))
+                return false;
+        }
         for (char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
             char c = s[1];
             s[1] = 0;
@@ -200,7 +254,13 @@ static bool snapshot(void) {
             s[1] = c;
             if (!parent)
                 return false;
-            parent->directory = true;
+            if (!parent->directory) {
+                char path[CLEFT_PATH_MAX];
+                if (cleft_path_join(path, sizeof(path), parent->name, ".gitattributes") ||
+                    !raw_attributes(path))
+                    return false;
+                parent->directory = true;
+            }
         }
     }
     const char *args[] = {"--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", NULL};
@@ -261,8 +321,9 @@ static bool refresh(const char *name) {
         return rc == 0 ? mark(p, ' ', ' ') : rc == 1 && mark(p, '?', '?');
     }
     const cleft_index_entry *e = p->entry;
-    if (!S_ISREG(st.st_mode) || (e->mode & 0170000) != 0100000 || st.st_nlink != 1)
+    if (!S_ISREG(st.st_mode) || (e->mode & 0170000) != 0100000)
         return false;
+    track_links(p, &st);
     bool changed = cfg.file_mode && ((e->mode ^ st.st_mode) & 0100);
     if (!changed) {
         int fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -279,7 +340,10 @@ static bool refresh(const char *name) {
 }
 
 static bool reconcile(void) {
-    for (int pass = 0; pass < 5; pass++) {
+    for (Path *p = links; p; p = p->recheck)
+        if (!refresh(p->name))
+            return false;
+    for (int pass = 0; pass <= 4; pass++) {
         if (monitor_flush())
             return false;
         pthread_mutex_lock(&lock);
@@ -289,6 +353,10 @@ static bool reconcile(void) {
         rebuild = false;
         pthread_mutex_unlock(&lock);
         bool ok = !failed && current();
+        if (!reset && !events.len)
+            return ok;
+        if (pass == 4)
+            ok = false;
         if (ok && reset)
             ok = snapshot();
         else
@@ -297,8 +365,6 @@ static bool reconcile(void) {
         cleft_buf_free(&events);
         if (!ok)
             return false;
-        if (!reset)
-            return current();
     }
     return false;
 }
@@ -310,6 +376,8 @@ static int compare(const void *a, const void *b) {
 }
 
 static bool render(char mode, cleft_buf *out) {
+    if (!mode)
+        mode = untracked;
     if (mode == 'd') {
         for (Path *p = modified; p; p = p->modified)
             if (cleft_buf_append(out, p->name, strlen(p->name) + 1))
@@ -378,8 +446,11 @@ static void serve(int listener, const char *runtime, const char *socket_path) {
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         char mode;
         cleft_buf out = {0};
-        struct pollfd client = {.fd = fd, .events = POLLIN};
-        if (peer_ok(fd) && poll(&client, 1, 1000) > 0 && read(fd, &mode, 1) == 1) {
+        struct timeval timeout = {.tv_sec = 1};
+        bool timed = !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        timeout.tv_sec = 5;
+        if (timed && !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) &&
+            peer_ok(fd) && read(fd, &mode, 1) == 1) {
             if (ready && !current())
                 ready = snapshot();
             ready = ready && reconcile() && render(mode, &out);
@@ -398,6 +469,33 @@ static void serve(int listener, const char *runtime, const char *socket_path) {
     clear_snapshot();
 }
 
+static void close_inherited(void) {
+#ifdef __linux__
+    DIR *dir = opendir("/proc/self/fd");
+#else
+    DIR *dir = opendir("/dev/fd");
+#endif
+    if (dir) {
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(dir);
+            if (!entry) {
+                bool done = !errno;
+                closedir(dir);
+                if (done)
+                    return;
+                break;
+            }
+            int fd = atoi(entry->d_name);
+            if (fd > 3 && fd != dirfd(dir))
+                close(fd);
+        }
+    }
+    int limit = getdtablesize();
+    for (int fd = 4; fd < limit; fd++)
+        close(fd);
+}
+
 static int launch(const struct sockaddr_un *addr, const char *runtime) {
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0)
@@ -411,16 +509,7 @@ static int launch(const struct sockaddr_un *addr, const char *runtime) {
     if (!pid) {
         if (setsid() < 0 || dup2(listener, 3) < 0)
             _exit(1);
-#ifdef __linux__
-        if (close_range(4, ~0U, 0))
-            _exit(1);
-#else
-        {
-            int limit = getdtablesize();
-            for (int i = 4; i < limit; i++)
-                close(i);
-        }
-#endif
+        close_inherited();
         int null = open("/dev/null", O_RDWR);
         for (int i = 0; i < 3; i++)
             if (dup2(null, i) < 0)
@@ -573,7 +662,7 @@ int main(int argc, char **argv) {
     char **args = argv + i;
     args[-1] = "git";
     bool diff = !strcmp(*args, "diff"), json = false, fast = true;
-    char mode = diff ? 'd' : 'm';
+    char mode = diff ? 'd' : 0;
     for (int j = 1; args[j]; j++) {
         char *s = args[j];
         if (diff) {
@@ -592,6 +681,12 @@ int main(int argc, char **argv) {
             fast = false;
     }
     cleft_buf out = {0};
+    if (json && !fast) {
+        fputs("cleft status: --json does not support these options or pathspecs\n", stderr);
+        return 129;
+    }
+    if (diff && getenv("GIT_GLOB_PATHSPECS"))
+        fast = false;
     if (fast && !getenv("GIT_DIR") && !getenv("GIT_WORK_TREE") && !getenv("GIT_INDEX_FILE") &&
         !getenv("GIT_COMMON_DIR") && safe_config() && query(mode, &out)) {
         int rc = diff ? run_diff(args, &out) : show_status(&out, json);
@@ -604,7 +699,8 @@ int main(int argc, char **argv) {
         const char *v[] = {"status", "--porcelain=v1", "-z",
                            mode == 'n'   ? "-uno"
                            : mode == 'a' ? "-uall"
-                                         : "-unormal",
+                           : mode == 'm' ? "-unormal"
+                                         : NULL,
                            NULL};
         int rc = cleft_run_git_capture(NULL, v, false, &out);
         if (!rc)

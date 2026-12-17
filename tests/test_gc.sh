@@ -1073,3 +1073,4 @@ printf "\nAll %d gc/attic wall test groups passed.\n" "$PASSED"
 
 python3 -B "$(dirname "$0")/test_fetch.py" "$CLEFT_BIN"
 bash "$(dirname "$0")/test_switch.sh" "$CLEFT_BIN"
+python3 -B "$(dirname "$0")/test_status.py" "$CLEFT_BIN"
