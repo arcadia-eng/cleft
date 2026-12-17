@@ -63,7 +63,7 @@ OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) src/sync.o src/switch.o cleft-sync $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
+  $(OBJS) $(SYNC_OBJS) cleft-sync $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
@@ -74,8 +74,10 @@ CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAG
 
 all: $(TARGET)
 
-cleft-sync: src/sync.o src/switch.o $(CORE_OBJS)
-	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+SYNC_OBJS := src/sync.o src/switch.o src/status.o src/monitor_$(DIST_OS).o
+src/sync.o: CFLAGS += -include src/status.h -Dmain=cleft_fetch_main
+cleft-sync: $(SYNC_OBJS) $(CORE_OBJS)
+	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(if $(filter Darwin,$(UNAME_S)),-framework CoreServices)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
@@ -161,5 +163,5 @@ dist:
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f src/sync.o src/switch.o cleft-sync $(OBJS) $(TARGET) $(UNIT_BIN)
+	rm -f $(SYNC_OBJS) cleft-sync $(OBJS) $(TARGET) $(UNIT_BIN)
 	rm -rf *.dSYM src/*.dSYM tests/test_unit.dSYM dist/

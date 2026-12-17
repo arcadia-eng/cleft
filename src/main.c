@@ -227,7 +227,7 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
         cmd += argv[cmd][2] ? 1 : 2;
     }
-    if (cmd < argc && (!strcmp(argv[cmd], "fetch") || !strcmp(argv[cmd], "switch"))) {
+    if (cmd < argc && (!strcmp(argv[cmd], "fetch") || !strcmp(argv[cmd], "switch") || !strcmp(argv[cmd], "status") || !strcmp(argv[cmd], "diff"))) {
         char path[CLEFT_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);

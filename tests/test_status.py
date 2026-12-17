@@ -1,0 +1,65 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+cleft = Path(sys.argv[1]).resolve()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM="1")
+        env.pop("GIT_CONFIG_COUNT", None)
+
+        def run(program, *args, no_git=False):
+            return subprocess.check_output(
+                [program, "-C", tmp, *args], env=dict(env, PATH="") if no_git else env
+            )
+
+        def compare(*args):
+            actual = run(cleft, *args)
+            expected = run("git", *args)
+            assert actual == expected, (args, actual, expected)
+
+        run("git", "init", "-q")
+        tracked = root / "tracked"
+        tracked.write_text("before\n")
+        (root / "second").write_text("keep\n")
+        run("git", "add", ".")
+        run("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+        compare("status", "--porcelain")
+        assert run(cleft, "diff", no_git=True) == b""
+        for text in ("after", "before", "after"):
+            tracked.write_text(text + "\n")
+            expected = b"" if text == "before" else b" M tracked\n"
+            assert run(cleft, "status", "--porcelain", no_git=True) == expected
+        compare("diff")
+        compare("diff", "--name-only")
+        compare("diff", "--stat")
+        (root / "new").touch()
+        compare("status", "--porcelain")
+        (root / ".gitignore").write_text("new\n")
+        compare("status", "--porcelain")
+        (root / "dir").mkdir()
+        (root / "dir/file").touch()
+        compare("status", "-s")
+        compare("status", "--porcelain", "-uall")
+        tracked.unlink()
+        compare("status", "--porcelain")
+        compare("diff")
+        (root / "second").rename(root / "renamed")
+        compare("status", "--porcelain")
+        run("git", "add", "-A")
+        compare("status", "--porcelain")
+        compare("diff", "--cached")
+        compare("diff")
+        assert any(row.get("from") == "second" for row in json.loads(run(cleft, "status", "--json")))
+
+
+if __name__ == "__main__":
+    main()
+    print("test_status.py passed")
