@@ -773,7 +773,9 @@ static int read_pack_at_offset(cleft_odb *odb, size_t pack_idx, uint64_t offset,
     }
     bool is_base = (otype >= CLEFT_OBJ_COMMIT && otype <= CLEFT_OBJ_TAG);
     if (size_out != NULL && is_base) {
-        if (otype != CLEFT_OBJ_BLOB) {
+        if (type_out != NULL) {
+            *type_out = otype;
+        } else if (otype != CLEFT_OBJ_BLOB) {
             return CLEFT_ERR_FORMAT;
         }
         *size_out = size;
@@ -783,6 +785,11 @@ static int read_pack_at_offset(cleft_odb *odb, size_t pack_idx, uint64_t offset,
     cleft_oid base_oid = {0};
     if (!is_base && parse_pack_delta_base(p, odb->hash_alg, otype, offset, &pos, &base_offset, &base_oid) != CLEFT_OK) {
         return CLEFT_ERR_FORMAT;
+    }
+    if (size_out != NULL && type_out != NULL) {
+        return otype == CLEFT_OBJ_OFS_DELTA
+            ? read_pack_at_offset(odb, pack_idx, base_offset, depth + 1, type_out, NULL, NULL, size_out)
+            : odb_query_by_oid(odb, &base_oid, depth + 1, type_out, NULL, NULL, size_out);
     }
     if (size_out != NULL) {
         uint8_t hdr[32];
@@ -932,7 +939,9 @@ static CLEFT_ODB_COLD int query_loose_from_dir(
         if (rc != CLEFT_OK) {
             return rc;
         }
-        if (otype != CLEFT_OBJ_BLOB) {
+        if (type_out != NULL) {
+            *type_out = otype;
+        } else if (otype != CLEFT_OBJ_BLOB) {
             return CLEFT_ERR_FORMAT;
         }
         *size_out = declared_size;
@@ -1036,6 +1045,11 @@ static int odb_query_with_rescan(
 
 int cleft_odb_read(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
     return odb_query_with_rescan(odb, oid, type_out, data_out, len_out, NULL);
+}
+
+int cleft_odb_read_header(cleft_odb *odb, const cleft_oid *oid, cleft_obj_type *type_out) {
+    uint64_t size;
+    return odb_query_with_rescan(odb, oid, type_out, NULL, NULL, &size);
 }
 
 int cleft_odb_blob_size(cleft_odb *odb, const cleft_oid *oid, uint64_t *size_out) {

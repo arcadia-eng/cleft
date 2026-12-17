@@ -79,6 +79,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     url = f"http://127.0.0.1:{server.server_port}/source.git"
     git(repo, "remote", "set-url", "origin", url)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    git(repo, "config", "fetch.prune", "true")
     assert fetch(repo)["outcome"] == "unchanged"
     check(repo)
     head = repo / ".git" / "FETCH_HEAD"
