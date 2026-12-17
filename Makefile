@@ -63,7 +63,7 @@ OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
+  $(OBJS) src/sync.o cleft-sync $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
@@ -74,7 +74,13 @@ CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAG
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
+cleft-sync: src/sync.o src/util.o src/hash.o
+	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+ifeq ($(STRIP_BINARY),yes)
+	$(STRIP) $(STRIP_FLAGS) $@
+endif
+
+$(TARGET): $(OBJS) | cleft-sync
 	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
@@ -109,12 +115,13 @@ bench: $(TARGET)
 	python3 bench/bench.py --cleft ./$(TARGET)
 
 size: $(TARGET)
-	@bytes=$$(wc -c < $(TARGET)); \
-	printf '%d bytes (limit: < %d bytes)\n' "$$bytes" "$(SIZE_LIMIT)"; \
-	test "$$bytes" -lt "$(SIZE_LIMIT)"
+	@for bin in $(TARGET) cleft-sync; do \
+	  bytes=$$(wc -c < $$bin); echo "$$bin: $$bytes bytes"; \
+	  test "$$bytes" -lt "$(SIZE_LIMIT)" || exit 1; done
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
+	install -m 0755 cleft-sync "$(DESTDIR)$(PREFIX)/bin/cleft-sync"
 	install -m 0755 $(TARGET) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
@@ -133,6 +140,7 @@ endif
 	ln -sf cleft.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-cleft.fish"
 
 uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/cleft-sync"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/$(TARGET)" "$(DESTDIR)$(PREFIX)/bin/git-$(TARGET)"
 	rm -f "$(DESTDIR)$(PREFIX)/share/man/man1/cleft.1" "$(DESTDIR)$(PREFIX)/share/man/man1/git-cleft.1"
 	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/cleft" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-cleft"
@@ -146,12 +154,12 @@ dist:
 	version=$$(./$(TARGET) --version); \
 	archive=$(TARGET)-$${version#$(TARGET) }-$(DIST_OS)-$(UNAME_M).tar.gz; \
 	mkdir -p dist; \
-	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" $(TARGET) LICENSE README.md man/cleft.1 completions/; \
+	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" $(TARGET) cleft-sync LICENSE README.md man/cleft.1 completions/; \
 	cd dist; \
 	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$$archive"; \
 	else shasum -a 256 "$$archive"; fi > SHA256SUMS; \
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(UNIT_BIN)
+	rm -f src/sync.o cleft-sync $(OBJS) $(TARGET) $(UNIT_BIN)
 	rm -rf *.dSYM src/*.dSYM tests/test_unit.dSYM dist/

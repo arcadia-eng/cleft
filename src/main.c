@@ -1,3 +1,8 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
+#include <mach-o/dyld.h>
+#endif
 #include "cleft.h"
 #include "util.h"
 #include "dedupe.h"
@@ -23,7 +28,7 @@
 static CLEFT_MAIN_COLD void print_usage(void) {
     puts(
         "usage: cleft [-C <dir>] <cmd> [args]\n"
-        "add|list|lock|unlock|move|remove|repair|prune|include|doctor|dedupe|gc|attic\n"
+        "add|list|lock|unlock|move|remove|repair|prune|fetch|include|doctor|dedupe|gc|attic\n"
         "add: --verify=stat|hash --[no-]include --require-cow --index-version=2|3|4 --json\n"
         "dedupe: --apply --json -q\n"
         "gc: -n --dry-run --older-than <dur> --attic --json | attic: list|restore|drop"
@@ -217,6 +222,27 @@ CLEFT_MAIN_COLD int main(int argc, char **argv) {
         if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) != fd) {
             return 128;
         }
+    }
+    int cmd = 1;
+    while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
+        cmd += argv[cmd][2] ? 1 : 2;
+    }
+    if (cmd < argc && !strcmp(argv[cmd], "fetch")) {
+        char path[CLEFT_PATH_MAX];
+#ifdef __APPLE__
+        uint32_t size = sizeof(path);
+        char raw[CLEFT_PATH_MAX];
+        if (_NSGetExecutablePath(raw, &size) || !realpath(raw, path)) return 1;
+#else
+        if (!realpath("/proc/self/exe", path)) return 1;
+#endif
+        char *base = strrchr(path, '/') + 1;
+        if ((size_t)(base - path) + sizeof("../libexec/cleft/cleft-sync") > sizeof(path)) return 1;
+        strcpy(base, "cleft-sync");
+        execv(path, argv);
+        strcpy(base, "../libexec/cleft/cleft-sync");
+        execv(path, argv);
+        return err_rc(false, "cannot execute cleft-sync", 1);
     }
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == 'C') {

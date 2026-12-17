@@ -1070,3 +1070,5 @@ assert_json_err_128 "missing snapshot id" "$CLEFT_BIN" -C "$REPO8D" attic drop -
 pass "08 adversarial regression walls: config-proof patches, conflict/in-progress/submodule safety, restore rollback, and CLI errors"
 
 printf "\nAll %d gc/attic wall test groups passed.\n" "$PASSED"
+
+python3 -B "$(dirname "$0")/test_fetch.py" "$CLEFT_BIN"
