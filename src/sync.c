@@ -42,6 +42,42 @@ static char *host, *port, *command, *control;
 static int lock_fd = -1;
 static uint64_t start;
 
+typedef struct Allocation {
+    struct Allocation *next;
+    char *value;
+} Allocation;
+static Allocation *arena;
+static cleft_buf config_output;
+
+static void free_arena(void) {
+    cleft_buf_free(&config_output);
+    while (arena) {
+        Allocation *item = arena;
+        arena = item->next;
+        free(item->value);
+        free(item);
+    }
+}
+[[noreturn]] static void child_exit(int status) {
+    free_arena();
+    _exit(status);
+}
+[[noreturn]] static void fail(void) {
+    free_arena();
+    exit(1);
+}
+static char *own(char *s) {
+    if (!s)
+        fail();
+    Allocation *item = malloc(sizeof(*item));
+    if (!item) {
+        free(s);
+        fail();
+    }
+    *item = (Allocation){arena, s};
+    arena = item;
+    return s;
+}
 static uint64_t now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -52,16 +88,15 @@ static char *str(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *s;
-    if (vasprintf(&s, fmt, ap) < 0)
-        exit(1);
+    int n = vasprintf(&s, fmt, ap);
     va_end(ap);
-    return s;
+    return own(n < 0 ? NULL : s);
 }
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a, b); }
 static void digest(char *out, const char *s) {
     cleft_oid oid;
     if (cleft_hash_buffer(CLEFT_HASH_SHA256, s, strlen(s), &oid))
-        exit(1);
+        fail();
     cleft_oid_to_hex(&oid, out);
 }
 static bool receive(int fd, void *data, size_t size) {
@@ -140,7 +175,7 @@ static int connect_helper(void) {
         } else
             execlp("git", "git", "-c", "protocol.version=2",
                    !strncmp(url, "https:", 6) ? "remote-https" : "remote-http", remote, url, (char *)NULL);
-        _exit(127);
+        child_exit(127);
     }
     close(pair[1]);
     stream = pair[0];
@@ -272,7 +307,7 @@ static void serve(int listener, const char *dir, const char *path) {
     struct pollfd p = {listener, POLLIN, 0};
     int guard = open(dir, O_RDONLY | O_DIRECTORY);
     if (guard < 0)
-        _exit(1);
+        child_exit(1);
     fcntl(guard, F_SETFD, FD_CLOEXEC);
     int timeout = 120000;
     for (;;) {
@@ -312,7 +347,7 @@ static void serve(int listener, const char *dir, const char *path) {
     }
     close(guard);
     disconnect_helper();
-    _exit(0);
+    child_exit(0);
 }
 static int broker(const char *key, char *oid) {
     const char *base = getenv("XDG_RUNTIME_DIR");
@@ -346,14 +381,14 @@ static int broker(const char *key, char *oid) {
         pid_t pid = fork();
         if (!pid) {
             if (dup2(listener, 3) < 0)
-                _exit(1);
+                child_exit(1);
 #ifdef __linux__
             if (close_range(4, ~0U, 0))
-                _exit(1);
+                child_exit(1);
 #else
             long limit = sysconf(_SC_OPEN_MAX);
             if (limit < 0)
-                _exit(1);
+                child_exit(1);
             for (int i = 4; i < limit; i++)
                 close(i);
 #endif
@@ -393,7 +428,7 @@ static bool transport(const char *policy, bool custom_ssh) {
     const char *path = strchr(begin, uri ? '/' : ':');
     if (!path)
         return false;
-    host = strndup(begin, (size_t)(path - begin));
+    host = own(strndup(begin, (size_t)(path - begin)));
     if (!uri)
         path++;
     char *colon = strchr(host, ':');
@@ -414,6 +449,7 @@ static bool transport(const char *policy, bool custom_ssh) {
 static int delegate(void) {
     signal(SIGPIPE, SIG_DFL);
     if (!json) {
+        free_arena();
         execvp("git", fetch_args);
         return 1;
     }
@@ -572,19 +608,18 @@ static bool configure(cleft_buf *config) {
         return false;
     alg = eq(format, "sha256") ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
     format = alg == CLEFT_HASH_SHA256 ? "sha256" : "sha1";
-    url = strdup(url);
-    return url && transport(ssh_policy ? ssh_policy : policy, custom_ssh);
+    url = own(strdup(url));
+    return transport(ssh_policy ? ssh_policy : policy, custom_ssh);
 }
 static bool auth_context(char *out) {
     const char *args[] = {"config", "--null", "--list", NULL};
-    cleft_buf config = {0};
-    if (cleft_run_git_capture(NULL, args, true, &config))
+    if (cleft_run_git_capture(NULL, args, true, &config_output))
         return false;
     cleft_hash_ctx ctx;
     cleft_hash_init(&ctx, CLEFT_HASH_SHA256, false);
-    cleft_hash_update(&ctx, config.data, config.len);
-    bool supported = configure(&config);
-    cleft_buf_free(&config);
+    cleft_hash_update(&ctx, config_output.data, config_output.len);
+    bool supported = configure(&config_output);
+    cleft_buf_free(&config_output);
     if (!supported)
         return false;
     static const char *const names[] = {
@@ -639,7 +674,7 @@ static int coordinate(const char *common) {
         return finish((Result){.status = 1}, false);
     return finish(r, false);
 }
-int main(int argc, char **argv) {
+static int run(int argc, char **argv) {
     start = now();
     int i = 1;
     while (i < argc && !strncmp(argv[i], "-C", 2)) {
@@ -705,4 +740,10 @@ int main(int argc, char **argv) {
     head = str("%s/FETCH_HEAD", repo.git_dir);
     signal(SIGPIPE, SIG_IGN);
     return coordinate(repo.common_dir);
+}
+
+int main(int argc, char **argv) {
+    int status = run(argc, argv);
+    free_arena();
+    return status;
 }
