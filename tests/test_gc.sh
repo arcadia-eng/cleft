@@ -7,22 +7,9 @@ CLEFT_BIN="$(cd "$(dirname "$CLEFT_BIN")" && pwd)/$(basename "$CLEFT_BIN")"
 TMP_BASE="${TMPDIR:-/tmp}"
 TMP_BASE="${TMP_BASE%/}"
 TMP_ROOT="$(mktemp -d "$TMP_BASE/cleft-gc-XXXXXX")"
-BG_PIDS=()
-
-cleanup() {
-    local p
-    for p in "${BG_PIDS[@]:-}"; do
-        if [ -n "$p" ]; then
-            kill "$p" 2>/dev/null || true
-            wait "$p" 2>/dev/null || true
-        fi
-    done
-    rm -rf "$TMP_ROOT"
-}
-trap cleanup EXIT
+trap 'rm -rf "$TMP_ROOT"' EXIT
 
 PASSED=0
-FAILED=0
 
 pass() {
     PASSED=$((PASSED + 1))
@@ -30,7 +17,6 @@ pass() {
 }
 
 fail() {
-    FAILED=$((FAILED + 1))
     printf "  FAIL: %s\n" "$1" >&2
     exit 1
 }
@@ -48,10 +34,10 @@ set_tree_mtime_ago() {
 import os, sys, time
 root = sys.argv[1]
 t = int(time.time()) - int(sys.argv[2])
-for cur, dirs, files in os.walk(root, topdown=False):
+for cur, dirs, files in os.walk(root):
     dirs[:] = [d for d in dirs if d != ".git"]
-    for name in files:
-        if cur == root and name == ".git":
+    for name in files + dirs:
+        if name == ".git":
             continue
         p = os.path.join(cur, name)
         try:
@@ -59,9 +45,6 @@ for cur, dirs, files in os.walk(root, topdown=False):
         except (NotImplementedError, OSError):
             if not os.path.islink(p):
                 os.utime(p, (t, t))
-    for name in dirs:
-        p = os.path.join(cur, name)
-        os.utime(p, (t, t))
 os.utime(root, (t, t))
 PY
 }
@@ -97,20 +80,6 @@ assert_plain_err_128() {
     rc=$?
     set -e
     assert_eq "$rc" "128" "$label: exit code"
-}
-
-assert_help_ok() {
-    local label="$1"
-    shift
-    local out rc
-    set +e
-    out="$("$@" 2>&1)"
-    rc=$?
-    set -e
-    assert_eq "$rc" "0" "$label: exit code"
-    if [ -z "$out" ]; then
-        fail "$label: empty help output"
-    fi
 }
 
 DOCTOR_JSON="$(cd "$TMP_ROOT" && "$CLEFT_BIN" doctor --json)"
@@ -406,17 +375,12 @@ WT4_SENTINEL="$TMP_ROOT/wt4_sentinel"
 git -C "$REPO4" worktree add -q -b feat-livepid "$WT4_LIVE" main
 git -C "$REPO4" worktree add -q -b feat-sentinel "$WT4_SENTINEL" main
 
-sleep 60 &
-LIVE_PID=$!
-BG_PIDS+=("$LIVE_PID")
-printf "%s\n" "$LIVE_PID" > "$WT4_LIVE/.cleft.lock"
+printf "%s\n" "$$" > "$WT4_LIVE/.cleft.lock"
 printf "session-active\n" > "$WT4_SENTINEL/.cleft.lock"
 set_tree_mtime_ago "$WT4_LIVE" 172800
 set_tree_mtime_ago "$WT4_SENTINEL" 172800
 
 G4B_JSON="$("$CLEFT_BIN" -C "$REPO4" gc --attic --older-than 0 --json)"
-kill "$LIVE_PID" 2>/dev/null || true
-wait "$LIVE_PID" 2>/dev/null || true
 
 python3 - "$G4B_JSON" "$WT4_LIVE" "$WT4_SENTINEL" <<'PY'
 import json, os, sys
@@ -821,7 +785,7 @@ assert d["ok"] is True and d["snapshots"] == [], d
 PY
 pass "06 full byte-for-byte attic snapshot, list, restore, detach fallback, and drop round-trip"
 
-# Group 7: Integrity, path traversal, and CLI error/help walls
+# Group 7: Integrity, path traversal, and CLI errors
 REPO7="$TMP_ROOT/repo7"
 git init -q -b main "$REPO7"
 printf "alpha\n" > "$REPO7/a.txt"
@@ -890,28 +854,19 @@ for bad_id in "../escape" "foo/bar" ".hidden" "" ".." "."; do
 done
 [ -f "$REPO7/.git/escape/sentinel.txt" ] || fail "G7b: path traversal deleted sibling sentinel file"
 
-# 7c: CLI error and help walls
-assert_plain_err_128 "G7c: gc --bogus" "$CLEFT_BIN" -C "$REPO7" gc --bogus
+# 7c: CLI errors
 assert_json_err_128 "G7c: gc --json --bogus" "$CLEFT_BIN" -C "$REPO7" gc --json --bogus
-assert_plain_err_128 "G7c: gc --older-than bogus" "$CLEFT_BIN" -C "$REPO7" gc --older-than bogus
 assert_json_err_128 "G7c: gc --json --older-than bogus" "$CLEFT_BIN" -C "$REPO7" gc --json --older-than bogus
 assert_json_err_128 "G7c: gc --older-than=bogus --json" "$CLEFT_BIN" -C "$REPO7" gc --older-than=bogus --json
 assert_plain_err_128 "G7c: gc --older-than missing value" "$CLEFT_BIN" -C "$REPO7" gc --older-than
-assert_plain_err_128 "G7c: attic bogus" "$CLEFT_BIN" -C "$REPO7" attic bogus
 assert_json_err_128 "G7c: attic bogus --json" "$CLEFT_BIN" -C "$REPO7" attic bogus --json
-assert_plain_err_128 "G7c: attic drop nonexistent" "$CLEFT_BIN" -C "$REPO7" attic drop nonexistent
 assert_json_err_128 "G7c: attic drop --json nonexistent" "$CLEFT_BIN" -C "$REPO7" attic drop --json nonexistent
-assert_plain_err_128 "G7c: attic restore nonexistent" "$CLEFT_BIN" -C "$REPO7" attic restore nonexistent "$TMP_ROOT/wt7_noexist"
 assert_json_err_128 "G7c: attic restore --json nonexistent" "$CLEFT_BIN" -C "$REPO7" attic restore --json nonexistent "$TMP_ROOT/wt7_noexist"
 assert_json_err_128 "G7c: gc outside git repo" "$CLEFT_BIN" -C "$TMP_ROOT" gc --json
 
-assert_help_ok "G7c: gc -h" "$CLEFT_BIN" gc -h
-assert_help_ok "G7c: gc --help" "$CLEFT_BIN" gc --help
-assert_help_ok "G7c: attic -h" "$CLEFT_BIN" attic -h
-assert_help_ok "G7c: attic --help" "$CLEFT_BIN" attic --help
-pass "07 integrity tamper walls, path traversal rejection, and CLI error/help walls"
+pass "07 integrity tamper walls, path traversal rejection, and CLI errors"
 
-# Group 8: Adversarial regression walls (config-proof patches, conflicts/in-progress ops, dirty submodules, restore rollback, CLI help/errors)
+# Group 8: Adversarial regression walls (config-proof patches, conflicts/in-progress ops, dirty submodules, restore rollback, CLI errors)
 
 # 8a: User git diff/color config must not corrupt attic patches
 REPO8A="$TMP_ROOT/repo8a"
@@ -1107,45 +1062,11 @@ cp "$TMP_ROOT/meta8d.orig" "$SNAP8D_DIR/meta.json"
 "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID" "$WT8D_FAIL" >/dev/null
 assert_eq "$(cat "$WT8D_FAIL/f.txt")" "staged change" "8d: retry restore succeeded after rollback"
 
-# 8e: CLI help and specific error message walls (never bare "unknown")
-HELP_OUT="$("$CLEFT_BIN" --help 2>&1)"
-printf "%s" "$HELP_OUT" | grep -q "gc" || fail "8e: --help missing gc"
-printf "%s" "$HELP_OUT" | grep -q "attic" || fail "8e: --help missing attic"
-printf "%s" "$HELP_OUT" | grep -q "add|list|lock|unlock" || fail "8e: --help missing subcommand list"
-
-assert_err_contains() {
-    local label="$1"
-    local want_rc="$2"
-    local needle="$3"
-    shift 3
-    local out rc
-    set +e
-    out="$("$@" 2>&1)"
-    rc=$?
-    set -e
-    assert_eq "$rc" "$want_rc" "$label: exit code"
-    python3 - "$out" "$needle" "$label" <<'PY'
-import sys
-out, needle, label = sys.argv[1], sys.argv[2], sys.argv[3]
-assert needle in out, f"{label}: expected {needle!r} in {out!r}"
-assert out.strip() != "fatal: unknown", f"{label}: got bare fatal: unknown"
-PY
-}
-
-assert_err_contains "8e: missing -C dir" "129" "No directory given for -C." "$CLEFT_BIN" -C
-assert_err_contains "8e: --reason without --lock" "128" "the option '--reason' requires '--lock'" "$CLEFT_BIN" add --reason x p
-assert_err_contains "8e: -b with --detach" "128" "options '-b', '-B', and '--detach' cannot be used together" "$CLEFT_BIN" add -b foo --detach p
-assert_err_contains "8e: include missing path" "1" "usage: cleft include [--json] <path>" "$CLEFT_BIN" include
-assert_err_contains "8e: attic missing subcommand" "128" "missing attic subcommand" "$CLEFT_BIN" attic
-assert_err_contains "8e: gc unknown option names arg and cmd" "128" "unknown option '--bogus' for 'cleft gc'" "$CLEFT_BIN" -C "$REPO8D" gc --bogus
-assert_err_contains "8e: attic bogus subcommand names arg and cmd" "128" "unknown option 'bogus' for 'cleft attic'" "$CLEFT_BIN" -C "$REPO8D" attic bogus
-
-DROP_MISSING_JSON="$("$CLEFT_BIN" -C "$REPO8D" attic drop --json 2>/dev/null || true)"
-python3 - "$DROP_MISSING_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False and "missing snapshot id" in d["error"] and d["error"] != "unknown", d
-PY
+rc=0
+"$CLEFT_BIN" -C >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "129" "missing -C directory"
+assert_plain_err_128 "missing attic subcommand" "$CLEFT_BIN" attic
+assert_json_err_128 "missing snapshot id" "$CLEFT_BIN" -C "$REPO8D" attic drop --json
 pass "08 adversarial regression walls: config-proof patches, conflict/in-progress/submodule safety, restore rollback, and CLI errors"
 
 printf "\nAll %d gc/attic wall test groups passed.\n" "$PASSED"

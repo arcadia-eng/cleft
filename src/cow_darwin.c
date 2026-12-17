@@ -1676,39 +1676,15 @@ static CLEFT_COLD_FN int run_apfs_subtree_pipeline(
 }
 
 static __attribute__((noinline)) int materialize_odb_entry_darwin(cleft_odb *odb, int dst_root_fd, cleft_target_entry *te, darwin_worker_stats *st, bool is_sym) {
-    cleft_obj_type otype = CLEFT_OBJ_NONE;
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    int rc = cleft_odb_read(odb, &te->oid, &otype, &buf, &len);
-    if (rc != CLEFT_OK || otype != CLEFT_OBJ_BLOB) {
-        free(buf);
-        return rc != CLEFT_OK ? rc : CLEFT_ERR_FORMAT;
-    }
-    if (is_sym) {
-        rc = symlinkat((const char *)buf, dst_root_fd, te->path) == 0 ? CLEFT_OK : CLEFT_ERR_IO;
-        if (rc == CLEFT_OK) {
-            te->has_stat = lstat_at(dst_root_fd, te->path, &te->out_stat);
+    int rc = write_odb_entry_at(odb, dst_root_fd, te->path, te, is_sym);
+    if (rc == CLEFT_OK) {
+        if (is_sym) {
             st->symlink_files++;
-        }
-    } else {
-        int dfd = openat(dst_root_fd, te->path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                         te->mode == 0100755u ? 0777 : 0666);
-        if (dfd < 0) {
-            rc = CLEFT_ERR_IO;
         } else {
-            rc = len > 0 ? cleft_write_all(dfd, buf, len) : CLEFT_OK;
-            if (rc == CLEFT_OK) {
-                te->has_stat = fstat(dfd, &te->out_stat) == 0;
-                te->materialized = true;
-                st->materialized_files++;
-            }
-            close(dfd);
-            if (rc != CLEFT_OK) {
-                (void)unlinkat(dst_root_fd, te->path, 0);
-            }
+            te->materialized = true;
+            st->materialized_files++;
         }
     }
-    free(buf);
     return rc;
 }
 
@@ -1803,19 +1779,13 @@ static CLEFT_COLD_FN darwin_dedup_pair *extract_darwin_dedups(
         size_t idx = pending[p];
         const cleft_target_entry *te = &plan->entries[idx];
         if (te->action == CLEFT_ACT_MATERIALIZE) {
-            for (size_t s = (size_t)cleft_get_be64(te->oid.bytes) & mask; ; s = (s + 1) & mask) {
-                if (tab[s] == 0) {
-                    tab[s] = idx + 1;
-                    break;
-                }
-                if (cleft_oid_eq(&plan->entries[tab[s] - 1].oid, &te->oid)) {
-                    pairs[dc++] = (darwin_dedup_pair){idx, tab[s] - 1};
-                    goto next_p;
-                }
+            size_t src = dedup_source(plan, idx, tab, mask);
+            if (src != SIZE_MAX) {
+                pairs[dc++] = (darwin_dedup_pair){idx, src};
+                continue;
             }
         }
         pending[wr++] = idx;
-next_p: ;
     }
     free(tab);
     *pending_count_io = wr;
@@ -1894,6 +1864,9 @@ CLEFT_COLD_FN int cleft_cow_materialize(
     cleft_stats *stats,
     volatile sig_atomic_t *cancel_flag
 ) {
+    if (donor_count > MAX_DONORS) {
+        return CLEFT_ERR_FORMAT;
+    }
     mode_t proc_umask = umask(0);
     (void)umask(proc_umask);
     bool strict_umask = (proc_umask & 0755u) != 0;
@@ -1911,17 +1884,8 @@ CLEFT_COLD_FN int cleft_cow_materialize(
     root.name = "";
 
     int rc = CLEFT_OK;
-    int *donor_root_fds = NULL;
-    if (donor_count > 0) {
-        donor_root_fds = malloc(donor_count * sizeof(int));
-        if (donor_root_fds == NULL) {
-            rc = CLEFT_ERR_NOMEM;
-            goto cleanup;
-        }
-        for (size_t d = 0; d < donor_count; d++) {
-            donor_root_fds[d] = donors[d].loaded ? open(donors[d].root_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
-        }
-    }
+    int donor_root_fds[MAX_DONORS];
+    open_donor_roots(donors, donor_count, donor_root_fds);
 
     apfs_dir *last_dir = &root;
     const cleft_index *sym_didx = (cfg->symlinks && donor_count > 0 && donors[0].loaded) ? &donors[0].index : NULL;
@@ -2083,14 +2047,7 @@ CLEFT_COLD_FN int cleft_cow_materialize(
 cleanup:
     apfs_dir_free_arrays(&root);
     cleft_arena_free(&dir_arena);
-    if (donor_root_fds != NULL) {
-        for (size_t d = 0; d < donor_count; d++) {
-            if (donor_root_fds[d] >= 0) {
-                close(donor_root_fds[d]);
-            }
-        }
-        free(donor_root_fds);
-    }
+    close_donor_roots(donor_root_fds, donor_count);
     close(dst_root_fd);
     return rc;
 }

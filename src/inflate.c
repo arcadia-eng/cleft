@@ -12,14 +12,7 @@ static uInt zlib_chunk(size_t rem) {
     return rem > (size_t)UINT_MAX ? (uInt)UINT_MAX : (uInt)rem;
 }
 
-int cleft_zlib_inflate_into(
-    const uint8_t *src,
-    size_t src_len,
-    uint8_t *dst,
-    size_t dst_cap,
-    size_t *out_len,
-    size_t *consumed_out
-) {
+static int inflate_fixed(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, bool prefix, size_t *out_len) {
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
     if (inflateInit(&strm) != Z_OK) {
@@ -27,7 +20,6 @@ int cleft_zlib_inflate_into(
     }
     size_t in_pos = 0;
     size_t out_pos = 0;
-    int zrc = Z_OK;
     for (;;) {
         if (strm.avail_in == 0 && in_pos < src_len) {
             uInt chunk = zlib_chunk(src_len - in_pos);
@@ -41,9 +33,14 @@ int cleft_zlib_inflate_into(
             strm.avail_out = chunk;
             out_pos += chunk;
         }
-        zrc = inflate(&strm, Z_NO_FLUSH);
-        if (zrc == Z_STREAM_END) {
-            break;
+        int zrc = inflate(&strm, Z_NO_FLUSH);
+        size_t produced = out_pos - strm.avail_out;
+        if (zrc == Z_STREAM_END || (prefix && (zrc == Z_OK || zrc == Z_BUF_ERROR) && produced >= dst_cap)) {
+            inflateEnd(&strm);
+            if (out_len != NULL) {
+                *out_len = produced;
+            }
+            return CLEFT_OK;
         }
         if (zrc == Z_BUF_ERROR && strm.avail_in == 0 && in_pos < src_len) {
             continue;
@@ -60,16 +57,10 @@ int cleft_zlib_inflate_into(
             return CLEFT_ERR_FORMAT;
         }
     }
-    size_t produced = out_pos - strm.avail_out;
-    size_t consumed = in_pos - strm.avail_in;
-    inflateEnd(&strm);
-    if (out_len != NULL) {
-        *out_len = produced;
-    }
-    if (consumed_out != NULL) {
-        *consumed_out = consumed;
-    }
-    return CLEFT_OK;
+}
+
+int cleft_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    return inflate_fixed(src, src_len, dst, dst_cap, false, NULL);
 }
 
 int cleft_zlib_inflate(
@@ -165,46 +156,7 @@ int cleft_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, 
     if (max_out == 0) {
         return CLEFT_OK;
     }
-    z_stream strm;
-    memset(&strm, 0, sizeof(strm));
-    if (inflateInit(&strm) != Z_OK) {
-        return CLEFT_ERR_FORMAT;
-    }
-    size_t in_pos = 0;
-    size_t out_pos = 0;
-    for (;;) {
-        if (strm.avail_in == 0 && in_pos < src_len) {
-            uInt chunk = zlib_chunk(src_len - in_pos);
-            strm.next_in = (Bytef *)(uintptr_t)(src + in_pos);
-            strm.avail_in = chunk;
-            in_pos += chunk;
-        }
-        if (strm.avail_out == 0 && out_pos < max_out) {
-            uInt chunk = zlib_chunk(max_out - out_pos);
-            strm.next_out = (Bytef *)(dst + out_pos);
-            strm.avail_out = chunk;
-            out_pos += chunk;
-        }
-        int zrc = inflate(&strm, Z_NO_FLUSH);
-        size_t produced = out_pos - strm.avail_out;
-        if (zrc == Z_STREAM_END || ((zrc == Z_OK || zrc == Z_BUF_ERROR) && produced >= max_out)) {
-            inflateEnd(&strm);
-            if (out_len != NULL) {
-                *out_len = produced;
-            }
-            return CLEFT_OK;
-        }
-        if (zrc == Z_BUF_ERROR && strm.avail_in == 0 && in_pos < src_len) {
-            continue;
-        }
-        if (zrc == Z_BUF_ERROR && strm.avail_out == 0 && out_pos < max_out) {
-            continue;
-        }
-        if (zrc != Z_OK) {
-            inflateEnd(&strm);
-            return CLEFT_ERR_FORMAT;
-        }
-    }
+    return inflate_fixed(src, src_len, dst, max_out, true, out_len);
 }
 
 #else
@@ -300,25 +252,23 @@ static int inf_build_huff(inf_huff *h, const uint8_t *lengths, int num_syms) {
     memset(offs, 0, (INF_MAXBITS + 1) * sizeof(uint16_t));
     uint16_t code = 0;
     int idx = 0;
-    for (unsigned len = 1; len <= INF_MAXBITS; len++) {
+    for (unsigned len = 1; len <= INF_FASTBITS; len++) {
         uint16_t cnt = h->count[len];
         for (uint16_t j = 0; j < cnt; j++) {
             uint16_t sym = h->symbol[idx++];
-            if (len <= INF_FASTBITS) {
 #if defined(__clang__)
-                uint16_t rev = (uint16_t)(__builtin_bitreverse16(code) >> (16u - len));
+            uint16_t rev = (uint16_t)(__builtin_bitreverse16(code) >> (16u - len));
 #else
-                uint16_t rev = 0;
-                uint16_t v = code;
-                for (unsigned b = 0; b < len; b++) {
-                    rev = (uint16_t)(((unsigned)rev << 1) | ((unsigned)v & 1u));
-                    v >>= 1;
-                }
+            uint16_t rev = 0;
+            uint16_t v = code;
+            for (unsigned b = 0; b < len; b++) {
+                rev = (uint16_t)(((unsigned)rev << 1) | ((unsigned)v & 1u));
+                v >>= 1;
+            }
 #endif
-                uint16_t entry = (uint16_t)(((unsigned)sym << 4) | len);
-                for (uint32_t k = rev; k < (1u << INF_FASTBITS); k += 1u << len) {
-                    h->fast[k] = entry;
-                }
+            uint16_t entry = (uint16_t)(((unsigned)sym << 4) | len);
+            for (uint32_t k = rev; k < (1u << INF_FASTBITS); k += 1u << len) {
+                h->fast[k] = entry;
             }
             code++;
         }
@@ -658,15 +608,8 @@ static int inf_run_entry(
     return CLEFT_OK;
 }
 
-int cleft_zlib_inflate_into(
-    const uint8_t *src,
-    size_t src_len,
-    uint8_t *dst,
-    size_t dst_cap,
-    size_t *out_len,
-    size_t *consumed_out
-) {
-    return inf_run_entry(src, src_len, &dst, dst_cap, false, false, out_len, consumed_out);
+int cleft_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    return inf_run_entry(src, src_len, &dst, dst_cap, false, false, NULL, NULL);
 }
 
 int cleft_zlib_inflate(

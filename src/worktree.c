@@ -278,7 +278,7 @@ typedef struct {
     const cleft_pattern_rule *rules;
     size_t rule_count;
     char *rel_buf;
-    char *ltgt_buf;
+    char *scratch;
     cleft_buf stdin_buf;
 } inc_walk_ctx;
 
@@ -355,6 +355,10 @@ static CLEFT_WT_NOINLINE bool fstatat_is(int fd, const char *name, mode_t type) 
     return fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && (type == 0 || (st.st_mode & S_IFMT) == type);
 }
 
+static bool joined_lstat(const char *dir, const char *name, char *scratch, struct stat *st) {
+    return cleft_path_join(scratch, CLEFT_PATH_MAX, dir, name) == CLEFT_OK && lstat(scratch, st) == 0;
+}
+
 static CLEFT_WT_COLD int walk_include_dir(
     inc_walk_ctx *ctx,
     int dir_fd,
@@ -416,12 +420,13 @@ static CLEFT_WT_COLD int walk_include_dir(
             }
             continue;
         }
+        struct stat st_dst;
         if (!child_inc || index_contains_path(ctx->src_idx, rel) || index_contains_path(ctx->dst_idx, rel) ||
             strlen(ctx->dst_wt) + 1 + rel_len >= CLEFT_PATH_MAX ||
-            cleft_joined_stat(ctx->dst_wt, rel, NULL, false)) {
+            joined_lstat(ctx->dst_wt, rel, ctx->scratch, &st_dst)) {
             continue;
         }
-        if (S_ISLNK(st.st_mode) && !read_safe_symlink(dir_fd, ent->d_name, ctx->src_wt_real, rel, ctx->ltgt_buf)) {
+        if (S_ISLNK(st.st_mode) && !read_safe_symlink(dir_fd, ent->d_name, ctx->src_wt_real, rel, ctx->scratch)) {
             continue;
         }
         rc = cleft_buf_append(&ctx->stdin_buf, rel, rel_len + 1);
@@ -516,7 +521,7 @@ static CLEFT_WT_NOINLINE int apply_include_file(
     ctx.rules = rules;
     ctx.rule_count = rule_count;
     ctx.rel_buf = src_item;
-    ctx.ltgt_buf = dst_item;
+    ctx.scratch = dst_item;
     src_item[0] = '\0';
 
     int root_fd = open(src_wt_real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -564,9 +569,6 @@ static CLEFT_WT_NOINLINE int apply_include_file(
     free(b);
     return CLEFT_OK;
 }
-#define MAX_DONORS 16
-
-
 
 static CLEFT_WT_NOINLINE void try_add_donor(
     cleft_donor_wt donors[MAX_DONORS],
@@ -810,7 +812,8 @@ static CLEFT_WT_NOINLINE int append_reflog_entry(
 static CLEFT_WT_COLD int run_attr_checkout_hybrid(
     const char *wt_git_dir,
     const char *dest_root,
-    cleft_plan *plan
+    cleft_plan *plan,
+    char *scratch
 ) {
     cleft_buf stdin_paths;
     cleft_buf_init(&stdin_paths);
@@ -835,7 +838,7 @@ static CLEFT_WT_COLD int run_attr_checkout_hybrid(
     for (size_t i = 0; i < plan->count; i++) {
         cleft_target_entry *te = &plan->entries[i];
         if (te->action == CLEFT_ACT_ATTR_CHECKOUT &&
-            cleft_joined_stat(dest_root, te->path, &te->out_stat, false)) {
+            joined_lstat(dest_root, te->path, scratch, &te->out_stat)) {
             te->has_stat = true;
         }
     }
@@ -1196,11 +1199,6 @@ static CLEFT_WT_NOINLINE int find_existing_ancestor_dir(const char *path, char *
     }
 }
 
-static CLEFT_WT_NOINLINE bool run_git_clean_line(const char *cwd, const char *const *argv, cleft_buf *out) {
-    unset_git_env();
-    return cleft_run_git_trimmed(cwd, argv, false, out);
-}
-
 static CLEFT_WT_COLD __attribute__((noinline)) void emit_json_error(const char *backend, int exit_code, const char *reason, const char *err) {
     cleft_buf j;
     cleft_buf_init(&j);
@@ -1280,7 +1278,8 @@ static CLEFT_WT_NOINLINE int delegate_git_worktree_add(const cleft_add_opts *opt
                     ? dj->dest_buf : opts->dest_path;
             dj->head_oid.len = CLEFT_OID_SHA1_RAWSZ;
             static const char *const rev_argv[] = {"rev-parse", "--verify", "-q", "HEAD", NULL};
-            if (run_git_clean_line(dest_abs, rev_argv, &out_b)) {
+            unset_git_env();
+            if (cleft_run_git_trimmed(dest_abs, rev_argv, false, &out_b)) {
                 size_t hlen = strlen(out_b.data);
                 cleft_hash_alg alg = hlen == CLEFT_OID_MAX_HEXSZ ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
                 if (cleft_oid_from_hex(out_b.data, hlen, alg, &dj->head_oid) != CLEFT_OK) {
@@ -1289,7 +1288,7 @@ static CLEFT_WT_NOINLINE int delegate_git_worktree_add(const cleft_add_opts *opt
             }
             cleft_oid_to_hex(&dj->head_oid, dj->hex);
             static const char *const sym_argv[] = {"symbolic-ref", "--short", "-q", "HEAD", NULL};
-            bool is_detached = !run_git_clean_line(dest_abs, sym_argv, &out_b);
+            bool is_detached = !cleft_run_git_trimmed(dest_abs, sym_argv, false, &out_b);
             emit_json_result(dest_abs, dj->hex, is_detached ? "" : out_b.data, is_detached, &dj->st, "git");
             free(dj);
         }
@@ -1310,7 +1309,7 @@ static CLEFT_WT_COLD const char *preflight_delegate_reason(const cleft_add_opts 
     if (cleft_getenv_nonempty("GIT_ATTR_SOURCE") != NULL) {
         return "attr_source";
     }
-    if (opts->no_checkout || opts->orphan || opts->track_explicit || opts->guess_remote_explicit) {
+    if (opts->no_checkout || opts->orphan || opts->tracking_explicit) {
         return "flag_delegated";
     }
     if (is_prev_branch_syntax(opts->commit_ish)) {
@@ -1862,7 +1861,7 @@ static CLEFT_WT_NOINLINE double stamp_ms(double *prev) {
 }
 
 CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
-    double t_start = cleft_now_ms();
+    double t_start = opts->json_output ? cleft_now_ms() : 0;
     double t_prev = t_start;
     cleft_bump_nofile();
 
@@ -1954,7 +1953,7 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         (void)cleft_cow_probe(probe_donor_dir, a->scratch, &a->probe);
     }
 #else
-    (void)cleft_cow_probe(probe_donor_dir, a->scratch, &a->probe);
+    (void)cleft_cow_probe_add(probe_donor_dir, a->scratch, &a->probe);
 #endif
     const char *allow_copy = getenv("CLEFT_ALLOW_COPY_FALLBACK");
     if (!a->probe.supported && (opts->require_cow || !(allow_copy != NULL && strcmp(allow_copy, "1") == 0))) {
@@ -1964,7 +1963,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
 
     a->relative = opts->relative_paths_explicit ? opts->relative_paths_value : a->cfg.relative_worktrees;
 
-    a->stats.ms_preflight = stamp_ms(&t_prev);
+    if (opts->json_output) {
+        a->stats.ms_preflight = stamp_ms(&t_prev);
+    }
 
     if (cleft_odb_open(&a->odb, a->common_dir, a->cfg.hash_alg) != CLEFT_OK) {
         del_reason = "odb_open_failed";
@@ -2148,7 +2149,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         cleft_copy_cstr(a->dest_abs, sizeof(a->dest_abs), a->scratch);
     }
 
-    a->stats.ms_plan = stamp_ms(&t_prev);
+    if (opts->json_output) {
+        a->stats.ms_plan = stamp_ms(&t_prev);
+    }
 
     struct sigaction old_sa[3];
     set_cancel_signals(true, old_sa);
@@ -2184,7 +2187,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         }
     }
 
-    a->stats.ms_register = stamp_ms(&t_prev);
+    if (opts->json_output) {
+        a->stats.ms_register = stamp_ms(&t_prev);
+    }
 
     rc = cleft_cow_materialize(
         &a->cfg,
@@ -2201,7 +2206,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         goto cleanup_fail;
     }
 
-    a->stats.ms_materialize = stamp_ms(&t_prev);
+    if (opts->json_output) {
+        a->stats.ms_materialize = stamp_ms(&t_prev);
+    }
 
     int index_ver = opts->index_version_override != 0
         ? opts->index_version_override
@@ -2220,7 +2227,7 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         if (pass > 0 || a->plan.attr_checkout_count == 0) {
             break;
         }
-        rc = run_attr_checkout_hybrid(a->admin_dir, a->dest_abs, &a->plan);
+        rc = run_attr_checkout_hybrid(a->admin_dir, a->dest_abs, &a->plan, a->scratch2);
         if (rc != CLEFT_OK || g_cleft_cancel) {
             goto cleanup_fail;
         }
@@ -2231,7 +2238,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         goto cleanup_fail;
     }
 
-    a->stats.ms_index = stamp_ms(&t_prev);
+    if (opts->json_output) {
+        a->stats.ms_index = stamp_ms(&t_prev);
+    }
 
     if (g_cleft_cancel) {
         goto cleanup_fail;
@@ -2255,7 +2264,9 @@ CLEFT_WT_COLD int cleft_cmd_add(const cleft_add_opts *opts) {
         ret = propagate_cancel();
         goto out;
     }
-    a->stats.ms_total = cleft_now_ms() - t_start;
+    if (opts->json_output) {
+        a->stats.ms_total = cleft_now_ms() - t_start;
+    }
     emit_add_summary(a, opts, hook_rc);
     ret = hook_rc;
     goto out;

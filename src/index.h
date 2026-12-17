@@ -30,7 +30,6 @@ typedef struct {
 
 typedef struct {
     uint32_t version;
-    cleft_hash_alg hash_alg;
     struct timespec index_mtime;
     bool has_root_tree;
     cleft_oid root_tree_oid;

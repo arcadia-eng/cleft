@@ -75,7 +75,7 @@ typedef struct {
     ino_t ino;
     uint64_t size;
     uint64_t alloc_bytes;
-    cleft_oid oid;
+    const cleft_oid *oid;
     uint32_t wt_idx;
     uint32_t entry_idx;
     struct timespec mtime;
@@ -372,7 +372,7 @@ static CLEFT_DEDUPE_COLD int cmp_dedupe_file(const void *a, const void *b) {
     int c;
     if ((c = cmp_u64((uint64_t)fa->dev, (uint64_t)fb->dev)) != 0 ||
         (c = cmp_u64(fa->size, fb->size)) != 0 ||
-        (c = cleft_oid_cmp(&fa->oid, &fb->oid)) != 0 ||
+        (c = cleft_oid_cmp(fa->oid, fb->oid)) != 0 ||
 #if defined(__linux__)
         (c = (int)fb->read_only - (int)fa->read_only) != 0 ||
 #endif
@@ -387,12 +387,6 @@ static CLEFT_DEDUPE_COLD int cmp_span_ev(const void *a, const void *b) {
 }
 
 #if defined(__linux__)
-static CLEFT_DEDUPE_COLD int cmp_enc_span(const void *a, const void *b) {
-    const extent_span *sa = *(const extent_span *const *)a;
-    const extent_span *sb = *(const extent_span *const *)b;
-    return cmp_u64(sa->phys, sb->phys);
-}
-
 static CLEFT_DEDUPE_COLD int cmp_span_phys(const void *a, const void *b) {
     const extent_span *sa = *(const extent_span *const *)a;
     const extent_span *sb = *(const extent_span *const *)b;
@@ -474,23 +468,13 @@ static CLEFT_DEDUPE_COLD int query_extent_range(int fd, uint64_t off, uint64_t r
 #endif
 }
 
-#if defined(__linux__)
-static CLEFT_DEDUPE_COLD bool push_span(span_vec *sv, uint64_t phys, uint64_t len, uint32_t owner, uint8_t flags) {
+static CLEFT_DEDUPE_COLD bool push_span(span_vec *sv, extent_span span) {
     if (!cleft_vec_grow((void **)&sv->items, &sv->cap, sv->count + 1, sizeof(extent_span), 16)) {
         return false;
     }
-    sv->items[sv->count++] = (extent_span){phys, len, owner, flags};
+    sv->items[sv->count++] = span;
     return true;
 }
-#else
-static CLEFT_DEDUPE_COLD bool push_span(span_vec *sv, uint64_t phys, uint64_t len, uint32_t owner) {
-    if (!cleft_vec_grow((void **)&sv->items, &sv->cap, sv->count + 1, sizeof(extent_span), 16)) {
-        return false;
-    }
-    sv->items[sv->count++] = (extent_span){phys, len, owner};
-    return true;
-}
-#endif
 
 static CLEFT_DEDUPE_NOINLINE int inspect_extent_diff(
     int fd_a,
@@ -559,12 +543,12 @@ static CLEFT_DEDUPE_NOINLINE int inspect_extent_diff(
                          ? sv->items[sv->count - 1].phys == eb.phys
                          : sv->items[sv->count - 1].phys + sv->items[sv->count - 1].len == eb.phys)) {
                     sv->items[sv->count - 1].len += step;
-                } else if (!push_span(sv, eb.phys, step, owner, eb.flags)) {
+                } else if (!push_span(sv, (extent_span){eb.phys, step, owner, eb.flags})) {
                     sv->count = saved_count;
                     return -2;
                 }
 #else
-                if (!push_span(sv, eb.phys, step, owner)) {
+                if (!push_span(sv, (extent_span){eb.phys, step, owner})) {
                     sv->count = saved_count;
                     return -2;
                 }
@@ -771,7 +755,7 @@ static CLEFT_DEDUPE_NOINLINE bool compute_cluster_bytes(
                     ep[k++] = &sv->items[i];
                 }
             }
-            qsort(ep, enc_n, sizeof(const extent_span *), cmp_enc_span);
+            qsort(ep, enc_n, sizeof(const extent_span *), cmp_span_phys);
             for (size_t i = 0; i < enc_n;) {
                 uint64_t p = ep[i]->phys;
                 size_t fcnt = 0;
@@ -900,7 +884,6 @@ static CLEFT_DEDUPE_COLD int apply_dedupe_linux(
 ) {
     *reclaimed_out = 0;
     uint64_t off = 0;
-    uint64_t total = 0;
     int ret = 0;
     while (off < size) {
         uint64_t rem = size - off;
@@ -919,14 +902,14 @@ static CLEFT_DEDUPE_COLD int apply_dedupe_linux(
             if (err == EINTR) {
                 continue;
             }
-            ret = (total == 0 && (err == EOPNOTSUPP || err == ENOSYS || err == EXDEV || err == EINVAL)) ? -2 : -1;
+            ret = (off == 0 && (err == EOPNOTSUPP || err == ENOSYS || err == EXDEV || err == EINVAL)) ? -2 : -1;
             break;
         }
         int32_t st = arg.range.info[0].status;
         if (st != FILE_DEDUPE_RANGE_SAME) {
             if (st == FILE_DEDUPE_RANGE_DIFFERS) {
                 ret = 1;
-            } else if (total == 0 && (st == -EOPNOTSUPP || st == -ENOSYS || st == -EXDEV || st == -EINVAL)) {
+            } else if (off == 0 && (st == -EOPNOTSUPP || st == -ENOSYS || st == -EXDEV || st == -EINVAL)) {
                 ret = -2;
             } else {
                 ret = -1;
@@ -937,13 +920,12 @@ static CLEFT_DEDUPE_COLD int apply_dedupe_linux(
         if (done == 0) {
             break;
         }
-        total += done;
         off += done;
     }
-    if (ret == 0 && total == 0) {
+    if (ret == 0 && off == 0) {
         ret = -1;
     }
-    if (total > 0) {
+    if (off > 0) {
         uint64_t after_unshared = 0;
         int irc = inspect_extent_diff(donor_fd, target_fd, size, alloc_cap, UINT32_MAX, sv, NULL, &after_unshared);
         if (irc == -2) {
@@ -952,7 +934,7 @@ static CLEFT_DEDUPE_COLD int apply_dedupe_linux(
         if (irc >= 0) {
             *reclaimed_out = before_unshared > after_unshared ? (before_unshared - after_unshared) : 0;
         } else {
-            *reclaimed_out = total < before_unshared ? total : before_unshared;
+            *reclaimed_out = off < before_unshared ? off : before_unshared;
         }
     }
     return ret;
@@ -1587,8 +1569,6 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
                     blob_sz != (uint64_t)st.st_size) {
                     goto scan_dirty;
                 }
-            } else if (st.st_size < 0 || e->file_size != (uint32_t)st.st_size) {
-                goto scan_dirty;
             }
             if (st.st_size == 0 || st.st_blocks == 0) {
                 goto scan_other;
@@ -1603,7 +1583,7 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
             df->ino = st.st_ino;
             df->size = fsz;
             df->alloc_bytes = blk_bytes < fsz ? blk_bytes : fsz;
-            df->oid = e->oid;
+            df->oid = &e->oid;
             df->wt_idx = (uint32_t)w;
             df->entry_idx = (uint32_t)i;
             df->mtime = DEDUPE_STAT_MTIME(&st);
@@ -1633,7 +1613,7 @@ CLEFT_DEDUPE_COLD int cleft_dedupe_run(
             while (j < file_count &&
                    files[j].dev == files[i].dev &&
                    files[j].size == files[i].size &&
-                   cleft_oid_eq(&files[j].oid, &files[i].oid)) {
+                   cleft_oid_eq(files[j].oid, files[i].oid)) {
                 j++;
             }
             if (j - i >= 2 &&

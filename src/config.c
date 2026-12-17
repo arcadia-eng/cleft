@@ -78,10 +78,13 @@ static CLEFT_CFG_COLD __attribute__((noinline)) bool match_dir_glob(const char *
         return false;
     }
     size_t plen = strlen(pattern);
-    size_t tlen = strlen(target);
     if (plen + 3 > CLEFT_PATH_MAX) {
         return false;
     }
+    if (!icase && pattern[plen - 1] != '/') {
+        return cleft_gitignore_match_path(pattern, target, true, false, false);
+    }
+    size_t tlen = strlen(target);
     char *mem = malloc(plen + tlen + 4);
     if (mem == NULL) {
         return false;
@@ -192,9 +195,6 @@ static CLEFT_CFG_COLD void apply_config_kv(
 ) {
     cleft_config *cfg = ctx->cfg;
     cleft_config_extra *extra = ctx->extra;
-    if (subsection == NULL) {
-        subsection = "";
-    }
     if (cleft_str_eq_ci(section, "filter") &&
         (cleft_str_eq_ci(key, "clean") || cleft_str_eq_ci(key, "smudge") || cleft_str_eq_ci(key, "process")) &&
         val != NULL && *val != '\0') {

@@ -81,7 +81,6 @@ static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, c
 
 int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx) {
     memset(idx, 0, sizeof(*idx));
-    idx->hash_alg = alg;
     cleft_arena_init(&idx->arena, 262144);
 
     cleft_buf prev_path;
@@ -495,19 +494,16 @@ int cleft_index_write(
     }
 
     if (emit_cache_tree && count > 0) {
-        cleft_buf tree_ext;
-        cleft_buf_init(&tree_ext);
-        int tree_rc = build_cache_tree_ext(entries, count, alg, &tree_ext);
-        if (tree_rc == CLEFT_OK && tree_ext.len <= UINT32_MAX) {
-            uint8_t ehdr[8];
-            cleft_put_be32(ehdr, 0x54524545u);
-            cleft_put_be32(ehdr + 4, (uint32_t)tree_ext.len);
-            if (cleft_buf_append(&out, ehdr, sizeof(ehdr)) != CLEFT_OK ||
-                cleft_buf_append(&out, tree_ext.data, tree_ext.len) != CLEFT_OK) {
-                tree_rc = CLEFT_ERR_NOMEM;
-            }
+        size_t start = out.len;
+        int tree_rc = cleft_buf_append(&out, "TREE\0\0\0\0", 8);
+        if (tree_rc == CLEFT_OK) {
+            tree_rc = build_cache_tree_ext(entries, count, alg, &out);
         }
-        cleft_buf_free(&tree_ext);
+        if (tree_rc == CLEFT_OK && out.len - start - 8 <= UINT32_MAX) {
+            cleft_put_be32((uint8_t *)out.data + start + 4, (uint32_t)(out.len - start - 8));
+        } else {
+            out.len = start;
+        }
         if (tree_rc == CLEFT_ERR_NOMEM) {
             rc = tree_rc;
             goto done;

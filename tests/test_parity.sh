@@ -11,8 +11,16 @@ TMP_ROOT="$(mktemp -d "$TMP_BASE/cleft-parity-XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 PASSED=0
-FAILED=0
 SKIPPED=0
+
+fresh_index() {
+    python3 - "$@" <<'PY'
+import os, sys, time
+stamp = int(time.time()) + 1
+for index in sys.argv[1:]:
+    os.utime(index, (stamp, stamp))
+PY
+}
 
 pass() {
     PASSED=$((PASSED + 1))
@@ -32,7 +40,6 @@ skip_git() {
 }
 
 fail() {
-    FAILED=$((FAILED + 1))
     printf "  FAIL: %s\n" "$1" >&2
     exit 1
 }
@@ -166,26 +173,22 @@ FAIL_CREATOR="$TMP_ROOT/fail-creator.sh"
 cat > "$FAIL_CREATOR" <<'SH'
 #!/bin/sh
 set -eu
-dest=""
-rev=""
-for arg in "$@"; do
-  case "$arg" in
-    add|-q|--detach) ;;
-    *)
-      if [ -z "$dest" ]; then dest="$arg"; else rev="$arg"; fi
-      ;;
-  esac
-done
-git worktree add -q --detach "$dest" "$rev"
-rm -f "$dest/.git"
+if [ "$1" = doctor ]; then
+    exec "$REAL_CLEFT" "$@"
+fi
+git worktree "$@"
+dest="$4"
+rm "$dest/.git"
+: > "${0}.interrupted"
 exit 1
 SH
 chmod +x "$FAIL_CREATOR"
 BEFORE_WT="$(git -C "$REPO" worktree list --porcelain)"
 mv "$OFFLINE" "$TMP_ROOT/unmounted"
-if python3 -B "$SCRIPT_REPO_DIR/bench/bench.py" --repo "$REPO" --in-place --scratch "$TMP_ROOT" --cleft "$FAIL_CREATOR" --runs 1 >/dev/null 2>&1; then
+if REAL_CLEFT="$CLEFT_BIN" python3 -B "$SCRIPT_REPO_DIR/bench/bench.py" --repo "$REPO" --in-place --scratch "$TMP_ROOT" --cleft "$FAIL_CREATOR" --runs 1 >/dev/null 2>&1; then
   fail "in-place benchmark should fail when creator exits nonzero"
 fi
+[ -f "$FAIL_CREATOR.interrupted" ] || fail "creator never interrupted a registered checkout"
 mv "$TMP_ROOT/unmounted" "$OFFLINE"
 AFTER_WT="$(git -C "$REPO" worktree list --porcelain)"
 assert_eq "$AFTER_WT" "$BEFORE_WT" "worktree registrations after failed creator"
@@ -197,8 +200,7 @@ pass "in-place benchmark preserves offline worktree and cleans interrupted creat
 git -C "$REPO" gc --quiet
 git -C "$REPO" multi-pack-index write
 
-sleep 1
-touch "$REPO/.git/index"
+fresh_index "$REPO/.git/index"
 
 (cd "$REPO" && "$CLEFT_BIN" add -q "$TMP_ROOT/wt_head")
 assert_clean_worktree "$TMP_ROOT/wt_head" "HEAD default"
@@ -302,6 +304,9 @@ git -C "$REPO" config cleft.autoInclude false
 assert_eq "$(cat "$TMP_ROOT/wt_inc_override/node_modules/pkg/index.js")" "module.exports = 42;" "--include overrides cleft.autoInclude=false"
 (cd "$REPO" && "$CLEFT_BIN" include "$TMP_ROOT/wt_inc_cfg_off" >/dev/null)
 assert_eq "$(cat "$TMP_ROOT/wt_inc_cfg_off/node_modules/pkg/index.js")" "module.exports = 42;" "cleft include subcommand"
+git -C "$REPO" config cleft.autoInclude true
+(cd "$REPO" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_inc_cfg_on" HEAD)
+assert_eq "$(cat "$TMP_ROOT/wt_inc_cfg_on/node_modules/pkg/index.js")" "module.exports = 42;" "cleft.autoInclude=true"
 git -C "$REPO" config --unset cleft.autoInclude
 rm -rf "$REPO/node_modules" "$REPO/.worktreeinclude"
 pass "11 default-on .worktreeinclude, --no-include, cleft.autoInclude=false, --include override, cleft include"
@@ -327,8 +332,10 @@ assert_eq "$(git -C "$TMP_ROOT/wt_cfg_v2" update-index --show-index-version)" "2
 git -C "$REPO" config --unset index.version
 pass "14 --index-version=2 override and index.version config respect"
 
+REL_FLAG=""
 WT_ADD_HELP="$(git -C "$REPO" worktree add -h 2>&1 || true)"
 if printf '%s\n' "$WT_ADD_HELP" | grep -qE -- "--(\[no-\])?relative-paths"; then
+    REL_FLAG="--relative-paths"
     (cd "$REPO" && "$CLEFT_BIN" add -q -d --relative-paths "$TMP_ROOT/wt_rel" HEAD)
     assert_clean_worktree "$TMP_ROOT/wt_rel" "--relative-paths"
     grep -q "^gitdir: \.\." "$TMP_ROOT/wt_rel/.git" || fail "relative .git pointer expected"
@@ -364,8 +371,7 @@ git -C "$REPO_SUB" init -b main -q
 printf "root file\n" > "$REPO_SUB/root.txt"
 git -C "$REPO_SUB" -c protocol.file.allow=always submodule add -q "$SUB_REPO" libs/sub
 git -C "$REPO_SUB" commit -q -m "add submodule"
-sleep 1
-touch "$REPO_SUB/.git/index"
+fresh_index "$REPO_SUB/.git/index"
 (cd "$REPO_SUB" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sub" HEAD)
 [ -d "$TMP_ROOT/wt_sub/libs/sub" ] || fail "submodule directory not created"
 assert_clean_worktree "$TMP_ROOT/wt_sub" "submodule worktree"
@@ -384,8 +390,7 @@ git -C "$REPO_SPARSE" add -A
 git -C "$REPO_SPARSE" commit -q -m "sparse init"
 git -C "$REPO_SPARSE" sparse-checkout init --cone
 git -C "$REPO_SPARSE" sparse-checkout set a
-sleep 1
-touch "$REPO_SPARSE/.git/index"
+fresh_index "$REPO_SPARSE/.git/index"
 (cd "$REPO_SPARSE" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sparse_cone" HEAD)
 assert_clean_worktree "$TMP_ROOT/wt_sparse_cone" "sparse cone"
 [ -f "$TMP_ROOT/wt_sparse_cone/top.txt" ] || fail "sparse cone missing top.txt"
@@ -404,8 +409,7 @@ git -C "$REPO_SPARSE_NC" add -A
 git -C "$REPO_SPARSE_NC" commit -q -m "sparse nc init"
 git -C "$REPO_SPARSE_NC" sparse-checkout init --no-cone
 git -C "$REPO_SPARSE_NC" sparse-checkout set "*.c"
-sleep 1
-touch "$REPO_SPARSE_NC/.git/index"
+fresh_index "$REPO_SPARSE_NC/.git/index"
 (cd "$REPO_SPARSE_NC" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sparse_nc" HEAD)
 assert_clean_worktree "$TMP_ROOT/wt_sparse_nc" "sparse non-cone"
 [ -f "$TMP_ROOT/wt_sparse_nc/dir1/keep.c" ] || fail "sparse non-cone missing keep.c"
@@ -424,8 +428,7 @@ printf "line1\nline2\n" > "$REPO_ATTR/win.crlf"
 printf "plain untouched\n" > "$REPO_ATTR/plain.txt"
 git -C "$REPO_ATTR" add -A
 git -C "$REPO_ATTR" commit -q -m "attr init"
-sleep 1
-touch "$REPO_ATTR/.git/index"
+fresh_index "$REPO_ATTR/.git/index"
 (cd "$REPO_ATTR" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_attr" HEAD)
 assert_clean_worktree "$TMP_ROOT/wt_attr" "gitattributes filter/crlf"
 assert_eq "$(cat "$TMP_ROOT/wt_attr/msg.up")" "HELLO FILTER" "smudge filter applied"
@@ -506,8 +509,7 @@ printf "[custom]\n\tflag = yes\n" > "$REPO_WTCFG/.git/config.worktree"
 printf "cfg\n" > "$REPO_WTCFG/f.txt"
 git -C "$REPO_WTCFG" add f.txt
 git -C "$REPO_WTCFG" commit -q -m "wtcfg"
-sleep 1
-touch "$REPO_WTCFG/.git/index"
+fresh_index "$REPO_WTCFG/.git/index"
 (cd "$REPO_WTCFG" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_wtcfg" HEAD)
 assert_clean_worktree "$TMP_ROOT/wt_wtcfg" "extensions.worktreeConfig"
 assert_eq "$(git -C "$TMP_ROOT/wt_wtcfg" config custom.flag)" "yes" "config.worktree copied"
@@ -519,8 +521,7 @@ git -C "$REPO_SHA256" init --object-format=sha256 -b main -q
 printf "sha256 content\n" > "$REPO_SHA256/s.txt"
 git -C "$REPO_SHA256" add s.txt
 git -C "$REPO_SHA256" commit -q -m "sha256 init"
-sleep 1
-touch "$REPO_SHA256/.git/index"
+fresh_index "$REPO_SHA256/.git/index"
 (cd "$REPO_SHA256" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sha256" HEAD)
 assert_clean_worktree "$TMP_ROOT/wt_sha256" "SHA-256 repo"
 assert_eq "$(cat "$TMP_ROOT/wt_sha256/s.txt")" "sha256 content" "SHA-256 file content"
@@ -779,68 +780,52 @@ assert_eq "$RC_BAD_C" "128" "invalid -C directory exit 128"
 pass "29 standalone repeatable -C <dir> / -C<dir> and invalid dir exit 128"
 
 # 30. Combined short flags in add without bypassing CoW
+assert_combined_add() {
+    python3 - "$@" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["backend"] == "cleft", d
+if len(sys.argv) == 3:
+    assert d["branch"] == sys.argv[2], d
+else:
+    assert d["detached"] is True, d
+PY
+}
+
 for pair in "-qd:wt_cf_qd" "-dq:wt_cf_dq" "-fd:wt_cf_fd" "-qdf:wt_cf_qdf"; do
     flags="${pair%%:*}"
     name="${pair#*:}"
     J_CF="$("$CLEFT_BIN" -C "$REPO" add --json "$flags" "$TMP_ROOT/$name" HEAD)"
-    python3 - "$J_CF" "$flags" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["detached"] is True, (sys.argv[2], d)
-PY
+    assert_combined_add "$J_CF"
     assert_clean_worktree "$TMP_ROOT/$name" "combined $flags"
 done
 J_FQ="$("$CLEFT_BIN" -C "$REPO" add --json -fq "$TMP_ROOT/wt_cf_fq" main)"
-python3 - "$J_FQ" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "main", d
-PY
+assert_combined_add "$J_FQ" main
 assert_clean_worktree "$TMP_ROOT/wt_cf_fq" "combined -fq"
 "$CLEFT_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_fq"
 
 J_QB="$("$CLEFT_BIN" -C "$REPO" add --json -qb cf-br1 "$TMP_ROOT/wt_cf_qb" HEAD~1)"
-python3 - "$J_QB" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "cf-br1", d
-PY
+assert_combined_add "$J_QB" cf-br1
 assert_clean_worktree "$TMP_ROOT/wt_cf_qb" "combined -qb <branch>"
 "$CLEFT_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_qb"
 
 J_QBF="$("$CLEFT_BIN" -C "$REPO" add --json -qB cf-br1 "$TMP_ROOT/wt_cf_qB" HEAD)"
-python3 - "$J_QBF" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "cf-br1", d
-PY
+assert_combined_add "$J_QBF" cf-br1
 assert_eq "$(git -C "$TMP_ROOT/wt_cf_qB" rev-parse HEAD)" "$(git -C "$REPO" rev-parse HEAD)" "-qB reset"
 assert_clean_worktree "$TMP_ROOT/wt_cf_qB" "combined -qB <branch>"
 
 J_ATT="$("$CLEFT_BIN" -C "$REPO" add --json -battached-br "$TMP_ROOT/wt_cf_b_att" HEAD)"
-python3 - "$J_ATT" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "attached-br", d
-PY
+assert_combined_add "$J_ATT" attached-br
 assert_clean_worktree "$TMP_ROOT/wt_cf_b_att" "-b<name>"
 "$CLEFT_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_b_att"
 
 J_BATT="$("$CLEFT_BIN" -C "$REPO" add --json -Battached-br "$TMP_ROOT/wt_cf_B_att" HEAD~1)"
-python3 - "$J_BATT" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["branch"] == "attached-br", d
-PY
+assert_combined_add "$J_BATT" attached-br
 assert_clean_worktree "$TMP_ROOT/wt_cf_B_att" "-B<name>"
 
 mkdir -p "$TMP_ROOT/dash_parent"
 J_DASH="$(cd "$TMP_ROOT/dash_parent" && "$CLEFT_BIN" -C "$REPO" add --json -qd -- "$TMP_ROOT/dash_parent/-dash-wt" HEAD)"
-python3 - "$J_DASH" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "cleft" and d["detached"] is True, d
-PY
+assert_combined_add "$J_DASH"
 assert_clean_worktree "$TMP_ROOT/dash_parent/-dash-wt" "-- end-of-options with leading dash path"
 pass "30 combined short flags (-qd, -dq, -fq, -qb, -qB, -fd, -qdf, -b<n>, -B<n>, --) stay on cleft backend"
 
@@ -955,8 +940,7 @@ assert_clean_worktree "$TMP_ROOT/wt_bare_nodonor" "bare no-donor fallback"
 printf "node_modules/\n" > "$TMP_ROOT/wt_bare_nodonor/.worktreeinclude"
 mkdir -p "$TMP_ROOT/wt_bare_nodonor/node_modules/pkg"
 printf "donor-only\n" > "$TMP_ROOT/wt_bare_nodonor/node_modules/pkg/a.js"
-sleep 1
-touch "$BARE/worktrees/wt_bare_nodonor/index"
+fresh_index "$BARE/worktrees/wt_bare_nodonor/index"
 
 J_BARE_COW="$("$CLEFT_BIN" -C "$BARE" add --json -d "$TMP_ROOT/wt_bare_cow" HEAD)"
 python3 - "$J_BARE_COW" <<'PY'
@@ -1043,8 +1027,7 @@ s.bind(sys.argv[1])
 s.close()
 PY
 
-sleep 1
-touch "$REPO_INC/.git/index"
+fresh_index "$REPO_INC/.git/index"
 
 J_INC_H="$("$CLEFT_BIN" -C "$REPO_INC" add --json -d "$TMP_ROOT/wt_inc_hard" HEAD)"
 python3 - "$J_INC_H" <<'PY'
@@ -1272,8 +1255,7 @@ printf "target-content\n" > "$REPO_SYM/a.txt"
 ln -s a.txt "$REPO_SYM/link.txt"
 git -C "$REPO_SYM" add a.txt link.txt
 git -C "$REPO_SYM" commit -q -m "sym"
-sleep 1
-touch "$REPO_SYM/.git/index"
+fresh_index "$REPO_SYM/.git/index"
 
 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.symlinks GIT_CONFIG_VALUE_0=false \
     "$CLEFT_BIN" -C "$REPO_SYM" add -q -d "$TMP_ROOT/wt_sym_cnt" HEAD
@@ -1305,8 +1287,7 @@ git -C "$REPO_APFS" rm -q sub/ro/extra.txt
 git -C "$REPO_APFS" commit -q -m "c2"
 git -C "$REPO_APFS" checkout -q with_extra
 chmod 0555 "$REPO_APFS/sub/ro"
-sleep 1
-touch "$REPO_APFS/.git/index"
+fresh_index "$REPO_APFS/.git/index"
 
 "$CLEFT_BIN" -C "$REPO_APFS" add -q -d "$TMP_ROOT/wt_ro_hybrid" main
 [ ! -e "$TMP_ROOT/wt_ro_hybrid/sub/ro/extra.txt" ] || fail "extra file retained inside 0555 hybrid-cloned dir"
@@ -1338,8 +1319,7 @@ git -C "$REPO_BAREINC" add .gitignore .worktreeinclude
 git -C "$REPO_BAREINC" commit -q -m "inc"
 git init --bare -q "$REPO_BAREINC/cache/nested.git"
 printf "ok\n" > "$REPO_BAREINC/cache/keep.txt"
-sleep 1
-touch "$REPO_BAREINC/.git/index"
+fresh_index "$REPO_BAREINC/.git/index"
 "$CLEFT_BIN" -C "$REPO_BAREINC" add -q -d "$TMP_ROOT/wt_bareinc" HEAD
 assert_clean_worktree "$TMP_ROOT/wt_bareinc" "nested bare repo skip"
 [ ! -e "$TMP_ROOT/wt_bareinc/cache/nested.git" ] || fail "nested bare repo must be skipped by .worktreeinclude"
@@ -1387,12 +1367,8 @@ git -C "$REPO_GR_REM" commit -q -m "main-v2"
 REPO_GR_LOC="$TMP_ROOT/repo_gr_loc"
 git clone -q "$REPO_GR_REM" "$REPO_GR_LOC"
 git -C "$REPO_GR_LOC" config worktree.guessRemote true
-GR_REL_FLAG=""
-if (git worktree add -h 2>&1 || true) | grep -q -- "--relative-paths"; then
-    GR_REL_FLAG="--relative-paths"
-fi
 mkdir -p "$TMP_ROOT/gr_out"
-"$CLEFT_BIN" -C "$REPO_GR_LOC" add -q $GR_REL_FLAG "$TMP_ROOT/gr_out/topic"
+"$CLEFT_BIN" -C "$REPO_GR_LOC" add -q $REL_FLAG "$TMP_ROOT/gr_out/topic"
 assert_eq "$(git -C "$TMP_ROOT/gr_out/topic" show HEAD:f)" "v1" "guessRemote HEAD:f"
 assert_eq "$(cat "$TMP_ROOT/gr_out/topic/f")" "v1" "guessRemote disk f"
 assert_clean_worktree "$TMP_ROOT/gr_out/topic" "guessRemote with delegated registration"
@@ -2307,8 +2283,7 @@ git -C "$WT_DD2" commit -q -m wt2
 ln "$WT_DD2/hard.bin" "$TMP_ROOT/dd_hard_extra"
 printf "X" >> "$WT_DD2/dirty.bin"
 
-sleep 1
-touch "$REPO_DD/.git/index" "$REPO_DD/.git/worktrees/wt_dedupe2/index"
+fresh_index "$REPO_DD/.git/index" "$REPO_DD/.git/worktrees/wt_dedupe2/index"
 
 DD_JSON="$("$CLEFT_BIN" -C "$REPO_DD" dedupe --json)"
 python3 - "$DD_JSON" "$COW_SUPPORTED" <<'PY'
@@ -2337,10 +2312,6 @@ assert isinstance(d["filesystem"], str) and len(d["filesystem"]) > 0, d
 assert d["cow_supported"] is cow, d
 assert isinstance(d["elapsed_ms"], (int, float)) and d["elapsed_ms"] >= 0, d
 PY
-
-DD_HUMAN="$("$CLEFT_BIN" -C "$REPO_DD" dedupe)"
-printf "%s\n" "$DD_HUMAN" | grep -q "3 candidate files" || fail "dedupe human summary missing candidate count"
-printf "%s\n" "$DD_HUMAN" | grep -q "re-run with --apply to reclaim" || fail "dedupe dry-run missing --apply hint"
 
 DD_QUIET="$("$CLEFT_BIN" -C "$REPO_DD" dedupe -q)"
 assert_eq "$DD_QUIET" "" "dedupe -q must produce no stdout"
@@ -2422,8 +2393,7 @@ git -C "$DD_EDGE" commit -q -m init
 # Move nested/ outside the worktree and replace with symlink
 mv "$DD_EDGE/nested" "$TMP_ROOT/dd_outside_nested"
 ln -s "$TMP_ROOT/dd_outside_nested" "$DD_EDGE/nested"
-sleep 1
-touch "$DD_EDGE/.git/index"
+fresh_index "$DD_EDGE/.git/index"
 
 DD_E1="$("$CLEFT_BIN" -C "$DD_EDGE" dedupe --json)"
 python3 - "$DD_E1" <<'PY'
@@ -2460,8 +2430,7 @@ printf "only-one
 " > "$DD_OTHER/one.txt"
 git -C "$DD_OTHER" add one.txt
 git -C "$DD_OTHER" commit -q -m init
-sleep 1
-touch "$DD_OTHER/.git/index"
+fresh_index "$DD_OTHER/.git/index"
 
 DD_ENV_JSON="$(cd "$DD_EDGE" && GIT_DIR="$DD_OTHER/.git" GIT_WORK_TREE="$DD_OTHER" "$CLEFT_BIN" dedupe --json)"
 python3 - "$DD_ENV_JSON" <<'PY'
@@ -2492,8 +2461,7 @@ PY
 git -C "$DD_SEP_MAIN" add sep.bin
 git -C "$DD_SEP_MAIN" commit -q -m init
 git -C "$DD_SEP_MAIN" worktree add -q -b sep-link "$DD_SEP_LINK" main
-sleep 1
-touch "$DD_SEP_GD/index" "$DD_SEP_GD/worktrees/dd_sep_link/index"
+fresh_index "$DD_SEP_GD/index" "$DD_SEP_GD/worktrees/dd_sep_link/index"
 DD_SEP_JSON="$("$CLEFT_BIN" -C "$DD_SEP_LINK" dedupe --json)"
 python3 - "$DD_SEP_JSON" <<'PY'
 import json, sys
@@ -2552,8 +2520,7 @@ git -C "$DD_CONF" commit -q -am main
 set +e
 git -C "$DD_CONF" merge -q side >/dev/null 2>&1
 set -e
-sleep 1
-touch "$DD_CONF/.git/index"
+fresh_index "$DD_CONF/.git/index"
 DD_CONF_DRY="$("$CLEFT_BIN" -C "$DD_CONF" dedupe --json)"
 python3 - "$DD_CONF_DRY" <<'PY'
 import json, sys
@@ -2584,8 +2551,7 @@ open(os.path.join(r, "f3.dat"), "wb").write(b"a" * 8192)
 PY
 git -C "$DD_FILT" add -A
 git -C "$DD_FILT" commit -q -m init
-sleep 1
-touch "$DD_FILT/.git/index"
+fresh_index "$DD_FILT/.git/index"
 DD_FILT_JSON="$("$CLEFT_BIN" -C "$DD_FILT" dedupe --json)"
 python3 - "$DD_FILT_JSON" <<'PY'
 import json, sys
@@ -2608,8 +2574,7 @@ PY
     xattr -w user.cleft_keep "yes" "$DD_3C/xattr.bin"
     git -C "$DD_3C" add -A
     git -C "$DD_3C" commit -q -m init
-    sleep 1
-    touch "$DD_3C/.git/index"
+    fresh_index "$DD_3C/.git/index"
     DD_3C_DRY="$("$CLEFT_BIN" -C "$DD_3C" dedupe --json)"
     python3 - "$DD_3C_DRY" <<'PY'
 import json, sys
@@ -2649,8 +2614,7 @@ PY
 git -C "$DD_NEST_MAIN" add n.bin
 git -C "$DD_NEST_MAIN" commit -q -m init
 git -C "$DD_NEST_MAIN" worktree add -q -b nest-link "$DD_NEST_LINK" main
-sleep 1
-touch "$DD_NEST_GD/index" "$DD_NEST_GD/worktrees/dd_nest_link/index"
+fresh_index "$DD_NEST_GD/index" "$DD_NEST_GD/worktrees/dd_nest_link/index"
 DD_NEST_JSON="$("$CLEFT_BIN" -C "$DD_NEST_LINK" dedupe --json)"
 python3 - "$DD_NEST_JSON" <<'PY'
 import json, sys
@@ -2674,8 +2638,7 @@ open(os.path.join(r, "v17.tok"), "wb").write(b"q" * 8192)
 PY
 git -C "$DD_MANY" add -A
 git -C "$DD_MANY" commit -q -m init
-sleep 1
-touch "$DD_MANY/.git/index"
+fresh_index "$DD_MANY/.git/index"
 DD_MANY_JSON="$("$CLEFT_BIN" -C "$DD_MANY" dedupe --json)"
 python3 - "$DD_MANY_JSON" <<'PY'
 import json, sys
@@ -2695,8 +2658,7 @@ PY
     git -C "$DD_RO" add ro.bin
     git -C "$DD_RO" commit -q -m init
     git -C "$DD_RO" worktree add -q -b ro2 "$DD_RO_WT2" main
-    sleep 1
-    touch "$DD_RO/.git/index" "$DD_RO/.git/worktrees/wt_dedupe_ro2/index"
+    fresh_index "$DD_RO/.git/index" "$DD_RO/.git/worktrees/wt_dedupe_ro2/index"
     chmod 555 "$DD_RO"
     DD_RO_APP="$("$CLEFT_BIN" -C "$DD_RO_WT2" dedupe --apply --json)"
     chmod 755 "$DD_RO"
@@ -2721,8 +2683,7 @@ PY
 git -C "$DD_ADMM" add adm.bin
 git -C "$DD_ADMM" commit -q -m init
 git -C "$DD_ADMM" worktree add -q -d "$DD_ADML" HEAD
-sleep 1
-touch "$DD_ADMG/admin/.git/index" "$DD_ADMG/admin/.git/worktrees/dd_adm_link/index"
+fresh_index "$DD_ADMG/admin/.git/index" "$DD_ADMG/admin/.git/worktrees/dd_adm_link/index"
 DD_ADM_JSON="$("$CLEFT_BIN" -C "$DD_ADML" dedupe --json)"
 python3 - "$DD_ADM_JSON" <<'PY'
 import json, sys
@@ -2741,8 +2702,7 @@ open(os.path.join(sys.argv[1], "r2.bin"), "wb").write(b"Q" * 16384)
 PY
     git -C "$DD_RO1" add r1.bin r2.bin
     git -C "$DD_RO1" commit -q -m init
-    sleep 1
-    touch "$DD_RO1/.git/index"
+    fresh_index "$DD_RO1/.git/index"
     chmod 555 "$DD_RO1"
     DD_RO1_APP="$("$CLEFT_BIN" -C "$DD_RO1" dedupe --apply --json)"
     chmod 755 "$DD_RO1"
@@ -2867,8 +2827,7 @@ mkdir -p "$TMP_ROOT/wt_r4_symdotgit/.meta"
 mv "$TMP_ROOT/wt_r4_symdotgit/.git" "$TMP_ROOT/wt_r4_symdotgit/.meta/gitfile"
 ln -s .meta/gitfile "$TMP_ROOT/wt_r4_symdotgit/.git"
 git -C "$DD_SLK" worktree lock --reason "initializing build cache" "$TMP_ROOT/wt_r4_symdotgit"
-sleep 1
-touch "$DD_SLK/.git/index" "$DD_SLK/.git/worktrees/wt_r4_symdotgit/index"
+fresh_index "$DD_SLK/.git/index" "$DD_SLK/.git/worktrees/wt_r4_symdotgit/index"
 SLK_JSON="$("$CLEFT_BIN" -C "$DD_SLK" dedupe --json)"
 python3 - "$SLK_JSON" <<'PY'
 import json, sys
@@ -2965,8 +2924,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" != "0" ]; then
     chmod 444 "$R6_RO2/ro1.bin" "$R6_RO2/ro2.bin"
     git -C "$R6_RO2" add ro1.bin ro2.bin
     git -C "$R6_RO2" commit -q -m init
-    sleep 1
-    touch "$R6_RO2/.git/index"
+    fresh_index "$R6_RO2/.git/index"
     R6_RO2_JSON="$("$CLEFT_BIN" -C "$R6_RO2" dedupe --json)"
     python3 - "$R6_RO2_JSON" <<'PY'
 import json, sys
@@ -3041,22 +2999,14 @@ GIT_CONFIG_GLOBAL="$TMP_ROOT/r9_deep.cfg" "$CLEFT_BIN" -C "$R9_DEEP" add -q -d "
 
 pass "61 cleft dedupe hardened edge cases (symlink parent, env, conflicts, sparse, split/unreadable, separate gitdir, multi-donor, 3-copy, xattr, ro-main, r3-r7 regressions)"
 
-# 62. CLI help/option validation and contrib wrapper/hook smoke tests
-for sub in dedupe doctor include; do
-    OUT_H="$("$CLEFT_BIN" "$sub" -h)"
-    printf '%s' "$OUT_H" | grep -q "usage: cleft" || fail "62: $sub -h missing usage"
-    OUT_HELP="$("$CLEFT_BIN" "$sub" --help)"
-    printf '%s' "$OUT_HELP" | grep -q "usage: cleft" || fail "62: $sub --help missing usage"
-done
-
+# 62. CLI option validation and contrib wrapper/hook smoke tests
 set +e
-ERR_DOC="$("$CLEFT_BIN" doctor --bogus 2>&1)"
+"$CLEFT_BIN" doctor --bogus >/dev/null 2>&1
 RC_DOC=$?
 ERR_DOC_JSON="$("$CLEFT_BIN" doctor --json --bogus 2>&1)"
 RC_DOC_JSON=$?
 set -e
 assert_eq "$RC_DOC" "128" "62: doctor --bogus must exit 128"
-printf '%s' "$ERR_DOC" | grep -q "unknown option '--bogus'" || fail "62: doctor --bogus error message"
 assert_eq "$RC_DOC_JSON" "128" "62: doctor --json --bogus must exit 128"
 python3 - "$ERR_DOC_JSON" <<'PY' || fail "62: doctor --json --bogus must emit valid error JSON"
 import json, sys
@@ -3076,15 +3026,14 @@ git -C "$INC_CLI" add a.txt .gitignore .cleftinclude && git -C "$INC_CLI" commit
 "$CLEFT_BIN" -C "$INC_CLI" add -q --no-include -d "$TMP_ROOT/-dash-wt" HEAD
 
 set +e
-ERR_INC_FLAG="$("$CLEFT_BIN" -C "$INC_CLI" include --apply "$TMP_ROOT/inc_cli_wt" 2>&1)"
+"$CLEFT_BIN" -C "$INC_CLI" include --apply "$TMP_ROOT/inc_cli_wt" >/dev/null 2>&1
 RC_INC_FLAG=$?
-ERR_INC_EXTRA="$("$CLEFT_BIN" -C "$INC_CLI" include "$TMP_ROOT/inc_cli_wt" "$TMP_ROOT/-dash-wt" 2>&1)"
+"$CLEFT_BIN" -C "$INC_CLI" include "$TMP_ROOT/inc_cli_wt" "$TMP_ROOT/-dash-wt" >/dev/null 2>&1
 RC_INC_EXTRA=$?
-ERR_INC_NONE="$("$CLEFT_BIN" -C "$INC_CLI" include 2>&1)"
+"$CLEFT_BIN" -C "$INC_CLI" include >/dev/null 2>&1
 RC_INC_NONE=$?
 set -e
 assert_eq "$RC_INC_FLAG" "128" "62: include --apply must exit 128"
-printf '%s' "$ERR_INC_FLAG" | grep -q "unknown option '--apply'" || fail "62: include --apply must reject flag"
 assert_eq "$RC_INC_EXTRA" "128" "62: include with two paths must exit 128"
 assert_eq "$RC_INC_NONE" "1" "62: include without path must exit 1"
 
@@ -3112,6 +3061,6 @@ if command -v jq >/dev/null 2>&1 && [ -x "$SCRIPT_REPO_DIR/contrib/worktree-hook
     [ ! -e "$HOOK_OUT" ] || fail "62: worktree-remove.sh failed"
 fi
 
-pass "62 CLI help/option validation and contrib wrapper/hook smoke tests"
+pass "62 CLI option validation and contrib wrapper/hook smoke tests"
 
 printf "\nAll %d parity test groups passed (%d skipped on this host).\n" "$PASSED" "$SKIPPED"

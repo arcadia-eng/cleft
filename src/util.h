@@ -65,7 +65,7 @@ int cleft_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len
 int cleft_write_all(int fd, const void *data, size_t len);
 
 int cleft_run_git(const char *cwd, const char *const *argv, cleft_buf *stdout_buf, cleft_buf *stderr_buf, const void *stdin_data, size_t stdin_len);
-void cleft_exec_git_worktree(int argc, char **argv);
+[[noreturn]] void cleft_exec_git_worktree(int argc, char **argv);
 void cleft_json_append_escaped(cleft_buf *out, const char *s);
 void cleft_json_append_kv(cleft_buf *out, const char *prefix, const char *val);
 void cleft_copy_cstr(char *dst, size_t dst_sz, const char *src);

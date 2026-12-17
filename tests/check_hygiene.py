@@ -46,8 +46,6 @@ def list_files():
             if name.endswith(".o") or name.endswith(".pyc"):
                 continue
             rel = Path(root, name)
-            if rel.parts and rel.parts[0] == ".":
-                rel = Path(*rel.parts[1:])
             if rel.as_posix() in SKIP_FILES:
                 continue
             found.append(rel)
@@ -83,11 +81,10 @@ def collect_anchors(text: str) -> set[str]:
     return anchors
 
 
-def check_markdown_links(md_files: list[Path], anchor_cache: dict[Path, set[str]]) -> bool:
+def check_markdown_links(md_files: dict[Path, str], anchor_cache: dict[Path, set[str]]) -> bool:
     failed = False
     repo_root = Path.cwd().resolve()
-    for path in md_files:
-        text = path.read_text(encoding="utf-8", errors="replace")
+    for path, text in md_files.items():
         in_fence = False
         for lineno, line in enumerate(text.splitlines(), 1):
             if line.lstrip().startswith("```"):
@@ -132,7 +129,7 @@ def check_markdown_links(md_files: list[Path], anchor_cache: dict[Path, set[str]
 def main():
     files = list_files()
     failed = False
-    md_files: list[Path] = []
+    md_files: dict[Path, str] = {}
     anchor_cache: dict[Path, set[str]] = {}
     for path in files:
         if not path.exists():
@@ -154,7 +151,7 @@ def main():
                     print(f"{path}:{spliced.count(chr(10), 0, match.start()) + 1}: C comment", file=sys.stderr)
                     failed = True
         if path.suffix == ".md":
-            md_files.append(path)
+            md_files[path] = source
             anchor_cache[path] = collect_anchors(source)
         if path.suffix == ".json":
             try:

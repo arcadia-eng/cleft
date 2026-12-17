@@ -45,7 +45,6 @@ typedef struct {
     size_t cap;
     cleft_arena arena;
     bool has_gitattributes;
-    bool has_submodules;
     bool has_case_collisions;
     size_t attr_checkout_count;
 } cleft_plan;

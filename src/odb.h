@@ -22,7 +22,6 @@ typedef struct {
     size_t pack_len;
     uint32_t obj_count;
     uint8_t idx_version;
-    char pack_path[CLEFT_PATH_MAX];
     char idx_path[CLEFT_PATH_MAX];
 } cleft_pack;
 
@@ -35,7 +34,6 @@ typedef struct {
     const uint8_t *ooff;
     const uint8_t *loff;
     size_t loff_len;
-    uint32_t obj_count;
     size_t *pack_map_idx;
 } cleft_midx;
 

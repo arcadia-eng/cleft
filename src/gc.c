@@ -92,11 +92,10 @@ typedef struct {
 } gc_ws_rt;
 
 #define GC_STRTAB_LEN 1860u
+enum { S_ARTS = 67 };
 enum {
-    OFF_KSTR = 0u,
     OFF_UNTRACKED = 203u,
     OFF_LOCKED = 261u,
-    OFF_ARTS = 767u,
     OFF_UNTRACKED_LIST = 810u,
     OFF_MANIFEST = 825u,
     OFF_META_JSON = 841u,
@@ -209,6 +208,7 @@ typedef struct {
     cleft_repo repo;
     char p[9][CLEFT_PATH_MAX];
     const char *argv[24];
+    const char *strings[S_ARTS + 6];
 } gc_ws;
 
 _Static_assert(offsetof(gc_wt_entry, admin_name) == 453 && offsetof(gc_wt_entry, path) == 965, "worktree JSON offsets");
@@ -259,7 +259,6 @@ enum {
     S_RM_FAILED = 56,
     S_WOULD_ATTIC = 57,
     S_ATTIC_FAILED = 58,
-    S_RECLAIMED = 59,
     S_UNMERGED = 60,
     S_DIRTY = 63,
     S_IN_PROG = 64,
@@ -283,19 +282,12 @@ enum {
     G_APPLY = 12
 };
 
-static CLEFT_GC_COLD const char *nul_nth(const char *s, size_t idx) {
-    while (idx-- > 0) {
-        s += strlen(s) + 1;
-    }
-    return s;
-}
-
 static CLEFT_GC_AI bool pjoin(char *out, const char *a, const char *b) {
     return cleft_path_join(out, CLEFT_PATH_MAX, a, b) == CLEFT_OK;
 }
 
 static CLEFT_GC_AI const char *art_path(gc_ws *w, const char *dir, int idx) {
-    const char *rel = idx >= 0 ? nul_nth(ZS(w, OFF_ARTS), (size_t)idx) : w->p[6];
+    const char *rel = idx >= 0 ? w->strings[S_ARTS + idx] : w->p[6];
     return pjoin(w->p[4], dir, rel) ? rel : NULL;
 }
 
@@ -352,12 +344,17 @@ static CLEFT_GC_AI gc_ws *ws_open(bool json_out, int *rc_out) {
         *rc_out = emit_err(json_out, "out of memory", 1);
         return NULL;
     }
-    if (cleft_zlib_inflate_into(k_zstr, sizeof(k_zstr), (uint8_t *)&w->lo.z, offsetof(gc_zdata, str) + GC_STRTAB_LEN, NULL, NULL) != CLEFT_OK ||
+    if (cleft_zlib_inflate_into(k_zstr, sizeof(k_zstr), (uint8_t *)&w->lo.z, offsetof(gc_zdata, str) + GC_STRTAB_LEN) != CLEFT_OK ||
         cleft_repo_discover(NULL, &w->repo) != CLEFT_OK ||
         !pjoin(w->p[1], w->repo.common_dir, ZS(w, OFF_ATTIC_DIR))) {
         free(w);
         *rc_out = emit_err(json_out, "not a git repository", 128);
         return NULL;
+    }
+    const char *s = w->lo.z.str;
+    for (size_t i = 0; i < sizeof(w->strings) / sizeof(w->strings[0]); i++) {
+        w->strings[i] = s;
+        s += strlen(s) + 1;
     }
     return w;
 }
@@ -427,9 +424,9 @@ static CLEFT_GC_COLD void append_fields_json(gc_ws *w, const void *obj, unsigned
         unsigned desc = w->lo.z.fd[i];
         unsigned kind = desc & 0xfu;
         const char *p = (const char *)obj + (desc >> 4);
-        (void)cleft_buf_appendf(j, "%c\"%s\":", i > st ? ',' : '{', nul_nth(w->lo.z.str, i < 19u ? i : w->lo.z.ki[i - 19u]));
+        (void)cleft_buf_appendf(j, "%c\"%s\":", i > st ? ',' : '{', w->strings[i < 19u ? i : w->lo.z.ki[i - 19u]]);
         if (kind <= MF_KSTR) {
-            cleft_json_append_escaped(j, kind < MF_KSTR ? p : nul_nth(w->lo.z.str, *(const uint8_t *)p));
+            cleft_json_append_escaped(j, kind < MF_KSTR ? p : w->strings[*(const uint8_t *)p]);
         } else if (kind == MF_BOOL) {
             (void)cleft_buf_append_str(j, *(const bool *)p ? "true" : "false");
         } else {
@@ -724,10 +721,9 @@ static CLEFT_GC_COLD bool read_meta_file(gc_ws *w, const char *snap_dir, attic_m
             goto out;
         }
         p = skip_ws(p + 1);
-        const char *kp = w->lo.z.str;
         size_t i = 0;
-        for (; i < 19 && strcmp(w->p[7], kp) != 0; i++) {
-            kp += strlen(kp) + 1;
+        while (i < 19 && strcmp(w->p[7], w->strings[i]) != 0) {
+            i++;
         }
         unsigned desc = i < 19 ? w->lo.z.fd[i] : MF_KSTR;
         unsigned kind = desc & 0xfu;
@@ -883,7 +879,7 @@ static CLEFT_GC_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
 
     pos = 0;
     for (size_t i = 0; i < 4; i++) {
-        if (w->lo.m.has[i] && !manifest_find_next(w, &pos, nul_nth(ZS(w, OFF_ARTS), i))) {
+        if (w->lo.m.has[i] && !manifest_find_next(w, &pos, w->strings[S_ARTS + i])) {
             goto done;
         }
     }
@@ -1133,7 +1129,7 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
                     range = w->p[4];
                 }
             }
-            if (!merged && git_run(w, NULL, G_REVLIST, range) == 0) {
+            if (!merged && (opts->attic || opts->json_output) && git_run(w, NULL, G_REVLIST, range) == 0) {
                 (void)parse_u64(w->lo.rt.b[0].data, &e->c.stats[4]);
             }
         }
@@ -1167,7 +1163,7 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
                 }
                 if (x == '?') {
                     e->c.stats[3]++;
-                    if (cleft_buf_append(&w->lo.rt.b[1], rel, rlen + 1) != CLEFT_OK) {
+                    if (opts->attic && !opts->dry_run && cleft_buf_append(&w->lo.rt.b[1], rel, rlen + 1) != CLEFT_OK) {
                         unsafe_rsn = S_ATTIC_FAILED;
                     }
                 } else {
@@ -1244,11 +1240,11 @@ CLEFT_GC_COLD int cleft_cmd_gc(const cleft_gc_opts *opts) {
     } else {
         printf("gc:");
         for (size_t i = 0; i < 7; i++) {
-            printf(" %s=%llu", nul_nth(w->lo.z.str, w->lo.z.pl[i]), (unsigned long long)w->lo.h.cnt[i]);
+            printf(" %s=%llu", w->strings[w->lo.z.pl[i]], (unsigned long long)w->lo.h.cnt[i]);
         }
         puts("B");
         for (size_t i = 0; i < wt_count; i++) {
-            printf("  %s %s %s\n", nul_nth(w->lo.z.str, wts[i].sar[0]), nul_nth(w->lo.z.str, wts[i].sar[1]), wts[i].path);
+            printf("  %s %s %s\n", w->strings[wts[i].sar[0]], w->strings[wts[i].sar[1]], wts[i].path);
         }
     }
 

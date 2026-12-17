@@ -742,7 +742,7 @@ static __attribute__((noinline)) int hash_init_git_hdr(cleft_hash_ctx *ctx, clef
     return CLEFT_OK;
 }
 
-static __attribute__((noinline)) int hash_one_shot(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
+int cleft_hash_git_object(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
     cleft_hash_ctx ctx;
     if (type != NULL) {
         int rc = hash_init_git_hdr(&ctx, alg, type, (uint64_t)len, detect_collision);
@@ -759,11 +759,7 @@ static __attribute__((noinline)) int hash_one_shot(cleft_hash_alg alg, const cha
 }
 
 int cleft_hash_buffer(cleft_hash_alg alg, const void *data, size_t len, cleft_oid *out) {
-    return hash_one_shot(alg, NULL, data, len, false, out);
-}
-
-int cleft_hash_git_object(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
-    return hash_one_shot(alg, type, data, len, detect_collision, out);
+    return cleft_hash_git_object(alg, NULL, data, len, false, out);
 }
 
 int cleft_hash_file_as_blob(cleft_hash_alg alg, int fd, uint64_t size, bool detect_collision, cleft_oid *out) {
