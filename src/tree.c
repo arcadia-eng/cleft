@@ -92,9 +92,6 @@ static int plan_push(cleft_plan *plan, const char *path, size_t path_len, uint32
     te->dir_len = sl != NULL ? (uint32_t)(sl - copy) : 0;
     te->mode = mode;
     te->oid = *oid;
-    if (mode == 0160000u) {
-        plan->has_submodules = true;
-    }
     if (path_is_gitattributes(copy, path_len)) {
         plan->has_gitattributes = true;
     }
@@ -381,7 +378,6 @@ static CLEFT_TREE_COLD ssize_t cone_find_dir(const cone_ruleset *cs, size_t n, c
 }
 
 static CLEFT_TREE_COLD bool build_cone_ruleset(const cleft_pattern_rule *rules, size_t nrules, bool has_empty_slash, cone_ruleset *cs, char *unesc) {
-    memset(cs, 0, sizeof(*cs));
     if (has_empty_slash) {
         return false;
     }
@@ -1045,6 +1041,39 @@ static CLEFT_TREE_COLD int set_donor_verification(
     return CLEFT_OK;
 }
 
+static int build_donor_map(oid_map *omap, const cleft_donor_wt *donors, size_t donor_count) {
+    size_t total_donor_entries = 0;
+    for (size_t d = 0; d < donor_count; d++) {
+        if (donors[d].loaded) {
+            total_donor_entries += donors[d].index.count;
+        }
+    }
+    if (total_donor_entries == 0) {
+        return CLEFT_OK;
+    }
+    int rc = oid_map_init(omap, total_donor_entries);
+    if (rc != CLEFT_OK) {
+        return rc;
+    }
+    for (size_t d = 0; d < donor_count; d++) {
+        if (!donors[d].loaded) {
+            continue;
+        }
+        const cleft_index *didx = &donors[d].index;
+        for (size_t i = 0; i < didx->count; i++) {
+            const cleft_index_entry *e = &didx->entries[i];
+            if (entry_is_certifiable_reg(e, &didx->index_mtime)) {
+                oid_map_slot *s = oid_map_slot_for(omap, &e->oid);
+                if (s->entry == NULL) {
+                    s->donor_wt_idx = (uint16_t)d;
+                    s->entry = e;
+                }
+            }
+        }
+    }
+    return CLEFT_OK;
+}
+
 int cleft_plan_build(
     const cleft_config *cfg,
     cleft_odb *odb,
@@ -1091,18 +1120,10 @@ int cleft_plan_build(
         goto fail;
     }
 
-    if (plan->count > 1) {
-        bool already_sorted = true;
-        for (size_t i = 1; i < plan->count; i++) {
-            if (cleft_plan_sort_cmp_paths(
-                    plan->entries[i - 1].path, plan->entries[i - 1].path_len,
-                    plan->entries[i].path, plan->entries[i].path_len) > 0) {
-                already_sorted = false;
-                break;
-            }
-        }
-        if (!already_sorted) {
+    for (size_t i = 1; i < plan->count; i++) {
+        if (target_entry_cmp(&plan->entries[i - 1], &plan->entries[i]) > 0) {
             qsort(plan->entries, plan->count, sizeof(cleft_target_entry), target_entry_cmp);
+            break;
         }
     }
 
@@ -1111,41 +1132,8 @@ int cleft_plan_build(
         goto fail;
     }
 
-    const cleft_index *path_donor = NULL;
-    size_t total_donor_entries = 0;
-    for (size_t d = 0; d < donor_count; d++) {
-        if (donors[d].loaded) {
-            total_donor_entries += donors[d].index.count;
-        }
-    }
-    oid_map omap;
-    memset(&omap, 0, sizeof(omap));
-    if (total_donor_entries > 0) {
-        rc = oid_map_init(&omap, total_donor_entries);
-        if (rc != CLEFT_OK) {
-            goto fail;
-        }
-        for (size_t d = 0; d < donor_count; d++) {
-            if (!donors[d].loaded) {
-                continue;
-            }
-            const cleft_index *didx = &donors[d].index;
-            if (d == 0) {
-                path_donor = didx;
-            }
-            for (size_t i = 0; i < didx->count; i++) {
-                const cleft_index_entry *e = &didx->entries[i];
-                if (entry_is_certifiable_reg(e, &didx->index_mtime)) {
-                    oid_map_slot *s = oid_map_slot_for(&omap, &e->oid);
-                    if (s->entry == NULL) {
-                        s->donor_wt_idx = (uint16_t)d;
-                        s->entry = e;
-                    }
-                }
-            }
-        }
-    }
-
+    oid_map omap = {0};
+    bool map_ready = false;
     size_t path_cursor = 0;
     for (size_t i = 0; i < plan->count; i++) {
         cleft_target_entry *te = &plan->entries[i];
@@ -1161,8 +1149,8 @@ int cleft_plan_build(
             continue;
         }
         te->action = CLEFT_ACT_MATERIALIZE;
-        const cleft_index_entry *cand = path_donor != NULL
-            ? match_sorted_path(path_donor, &path_cursor, te->path, te->path_len) : NULL;
+        const cleft_index_entry *cand = src_idx != NULL
+            ? match_sorted_path(src_idx, &path_cursor, te->path, te->path_len) : NULL;
         if (cand != NULL &&
             (!entry_is_certifiable_reg(cand, &src_idx->index_mtime) ||
              !cleft_oid_eq(&cand->oid, &te->oid))) {
@@ -1174,6 +1162,13 @@ int cleft_plan_build(
         for (int pass = 0; pass < 2; pass++) {
             uint16_t wt_idx = 0;
             if (pass == 1) {
+                if (!map_ready) {
+                    rc = build_donor_map(&omap, donors, donor_count);
+                    if (rc != CLEFT_OK) {
+                        goto fail;
+                    }
+                    map_ready = true;
+                }
                 const oid_map_slot *slot = omap.slots != NULL ? oid_map_slot_for(&omap, &te->oid) : NULL;
                 cand = slot != NULL ? slot->entry : NULL;
                 if (cand != NULL) {

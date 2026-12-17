@@ -208,12 +208,12 @@ static CLEFT_REF_COLD int scan_ref_cands(
             return CLEFT_OK;
         }
     }
-    char *mem = malloc(CLEFT_PATH_MAX * 2u);
+    char *mem = malloc(CLEFT_PATH_MAX * (check_ambig ? 1u : 2u));
     if (mem == NULL) {
         return CLEFT_ERR_NOMEM;
     }
     char *cand = mem;
-    char *sym = mem + CLEFT_PATH_MAX;
+    char *sym = check_ambig ? NULL : mem + CLEFT_PATH_MAX;
     int found = 0;
     int rc = CLEFT_ERR_NOTFOUND;
     for (int i = 0; i < 6; i++) {
@@ -222,8 +222,10 @@ static CLEFT_REF_COLD int scan_ref_cands(
             rc = CLEFT_ERR_IO;
             break;
         }
-        sym[0] = '\0';
-        int rrc = resolve_ref_depth(git_dir, common_dir, alg, cand, oid_out, check_ambig ? NULL : sym, CLEFT_PATH_MAX);
+        if (sym != NULL) {
+            sym[0] = '\0';
+        }
+        int rrc = resolve_ref_depth(git_dir, common_dir, alg, cand, oid_out, sym, CLEFT_PATH_MAX);
         if (rrc == CLEFT_OK) {
             if (check_ambig) {
                 if (++found > 1) {
