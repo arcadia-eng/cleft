@@ -44,6 +44,22 @@ test "$(cat new/add)" = added
 test "$(cat edit)" = changed
 test -z "$(git status --porcelain)"
 git fsck --full --strict
+git switch -q main
+(cd old && "$bin" switch -q topic)
+test -d old
+test ! -e old/delete
+mkdir hooks
+printf '#!/bin/sh\ntouch hook-ran\n' >hooks/post-checkout
+chmod +x hooks/post-checkout
+echo '[core] hooksPath = hooks' >>.git/config
+"$bin" switch -q main
+test -f hook-ran
+git config --unset core.hooksPath
+echo '[core] sparseCheckout = true' >>.git/config
+echo '/edit' >.git/info/sparse-checkout
+"$bin" switch -q topic
+test ! -e new/add
+git sparse-checkout disable
 echo local >keep
 echo staged >stage
 git add stage

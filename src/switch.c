@@ -13,6 +13,46 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+
+typedef struct {
+    const cleft_repo *repo;
+    const char *ref;
+    char cwd[CLEFT_PATH_MAX];
+    char index[CLEFT_PATH_MAX];
+    char lock[CLEFT_PATH_MAX];
+    char head_lock[CLEFT_PATH_MAX];
+    cleft_oid head, target;
+    bool common_bare, ignore_case, published;
+} switch_state;
+
+static int compare_paths(const void *a, const void *b) {
+    return strcasecmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static bool distinct_targets(const cleft_diff *diff) {
+    if (diff->count < 2) return true;
+    const char **paths = calloc(diff->count, sizeof(*paths));
+    if (!paths) return false;
+    size_t n = 0;
+    for (size_t i = 0; i < diff->count; i++)
+        if (diff->items[i].kind != CLEFT_DELETE) paths[n++] = diff->items[i].after.path;
+    qsort(paths, n, sizeof(*paths), compare_paths);
+    bool ok = true;
+    for (size_t i = 0; ok && i < n; i++) {
+        if (i && !strcasecmp(paths[i - 1], paths[i])) ok = false;
+        char buf[CLEFT_PATH_MAX];
+        strcpy(buf, paths[i]);
+        const char *prefix = buf;
+        char *slash;
+        while ((slash = strrchr(buf, '/'))) {
+            *slash = 0;
+            if (bsearch(&prefix, paths, n, sizeof(*paths), compare_paths)) ok = false;
+        }
+    }
+    free(paths);
+    return ok;
+}
 
 typedef struct {
     char *temp;
@@ -140,17 +180,18 @@ static bool stage_file(cleft_odb *odb, const cleft_change *c, replacement *file,
     return true;
 }
 
-static void prune(const char *path) {
+static void prune(const char *path, const char *cwd) {
     char buf[CLEFT_PATH_MAX];
     strcpy(buf, path);
     char *slash;
     while ((slash = strrchr(buf, '/'))) {
         *slash = 0;
-        if (rmdir(buf)) break;
+        char dir[CLEFT_PATH_MAX];
+        if (cleft_path_realpath(buf, dir, sizeof(dir)) || cleft_path_is_within(dir, cwd) || rmdir(buf)) break;
     }
 }
 
-static int install(const cleft_change *c, replacement *file) {
+static int install(const cleft_change *c, replacement *file, const char *cwd) {
     const char *path = c->after.path;
     if (!parents_safe(path, NULL, false)) return -1;
     if (c->kind == CLEFT_ADD) {
@@ -171,38 +212,81 @@ static int install(const cleft_change *c, replacement *file) {
         st.st_ctime != file->original.st_ctime) return -1;
     if (file->temp) return rename(file->temp, path);
     if (unlink(path)) return -1;
-    prune(path);
+    prune(path, cwd);
     return 0;
 }
 
 static int checkout(cleft_odb *odb, const cleft_index *idx, const cleft_diff *diff,
-                    const char *index, const char *lock, const char *ref, const char *message, bool *published) {
+                    switch_state *state, const char *message) {
     int rc = CLEFT_ERR_FALLBACK;
+    const cleft_repo *repo = state->repo;
+    char head[CLEFT_PATH_MAX], log[CLEFT_PATH_MAX];
+    char target_lock[CLEFT_PATH_MAX];
+    int log_fd = -1;
+    bool locked_target = false;
+    cleft_buf ident = {0}, line = {0};
     size_t count = 0;
     replacement *files = calloc(diff->count + 1, sizeof(*files));
     cleft_index_entry *next = calloc(idx->count + diff->count + 1, sizeof(*next));
     if (!files || !next || !prepare(idx, odb->hash_alg, diff, files, next, &count)) goto done;
+    if ((state->ignore_case && !distinct_targets(diff)) ||
+        cleft_path_join(head, sizeof(head), repo->git_dir, "HEAD") ||
+        cleft_path_join(log, sizeof(log), repo->git_dir, "logs/HEAD") ||
+        snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= CLEFT_PATH_MAX)
+        goto done;
+    for (size_t i = 0; i < count; i++)
+        if (next[i].mtime_sec >= idx->index_mtime.tv_sec) next[i].file_size = 0;
+    log_fd = open(log, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (log_fd < 0 && errno != ENOENT) goto done;
+    if (log_fd >= 0) {
+        char old[65], target[65];
+        struct stat st;
+        cleft_oid_to_hex(&state->head, old);
+        cleft_oid_to_hex(&state->target, target);
+        if (fstat(log_fd, &st) || !S_ISREG(st.st_mode) ||
+            !cleft_run_git_trimmed(NULL, (const char *[]){"var", "GIT_COMMITTER_IDENT", NULL}, true, &ident) ||
+            cleft_buf_appendf(&line, "%s %s %s\t%s\n", old, target, ident.data, message)) goto done;
+    }
+    int fd = open(target_lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+    if (fd < 0) goto done;
+    locked_target = true;
+    close(fd);
+    cleft_oid current;
+    if (cleft_refs_is_symref(repo->common_dir, state->ref) ||
+        cleft_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, state->ref, &current) ||
+        !cleft_oid_eq(&current, &state->target)) goto done;
     for (size_t i = 0; i < diff->count; i++) {
         cleft_change *c = &diff->items[i];
         if (c->kind != CLEFT_DELETE && !stage_file(odb, c, &files[i], &next[files[i].slot])) goto done;
     }
-    if (cleft_index_write(lock, (int)idx->version, odb->hash_alg, next, count, false)) goto done;
+    if (cleft_index_write(state->lock, (int)idx->version, odb->hash_alg, next, count, false)) goto done;
     rc = 1;
     for (size_t i = 0; i < diff->count; i++) {
-        if (install(&diff->items[i], &files[i])) {
+        if (install(&diff->items[i], &files[i], state->cwd)) {
             fprintf(stderr, "cannot install %s\n", diff->items[i].after.path);
             goto done;
         }
         free(files[i].temp);
         files[i].temp = NULL;
     }
-    if (rename(lock, index)) {
-        perror(index);
+    if (rename(state->lock, state->index)) {
+        perror(state->index);
         goto done;
     }
-    *published = true;
-    rc = cleft_run_git(NULL, (const char *[]){"symbolic-ref", "-m", message, "HEAD", ref, NULL}, NULL, NULL, NULL, 0);
+    state->published = true;
+    bool logged = log_fd < 0 || !cleft_write_all(log_fd, line.data, line.len);
+    if (!logged) perror(log);
+    if (rename(state->head_lock, head)) {
+        perror(head);
+        goto done;
+    }
+    state->head_lock[0] = '\0';
+    rc = logged ? 0 : 1;
 done:
+    if (locked_target) unlink(target_lock);
+    if (log_fd >= 0) close(log_fd);
+    cleft_buf_free(&line);
+    cleft_buf_free(&ident);
     for (size_t i = 0; files && i < diff->count; i++) {
         if (files[i].temp) {
             unlink(files[i].temp);
@@ -214,11 +298,11 @@ done:
     return rc;
 }
 
-static bool eligible(const cleft_repo *repo, cleft_config *cfg) {
+static bool eligible(const cleft_repo *repo, cleft_config *cfg, switch_state *state) {
     char hook[CLEFT_PATH_MAX], attrs[CLEFT_PATH_MAX];
     cleft_config_extra extra;
     if (cleft_config_load_ex(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, &extra) ||
-        cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
+        extra.has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
         cfg->has_reftable || cfg->has_promisor || cfg->has_fsmonitor || cfg->autocrlf || cfg->attributes_file[0] ||
         !cfg->symlinks || extra.has_invalid_config || extra.has_onbranch_include || extra.has_attr_tree ||
         cleft_path_join(hook, sizeof(hook), repo->common_dir, "hooks/post-checkout") || !access(hook, X_OK) ||
@@ -226,34 +310,40 @@ static bool eligible(const cleft_repo *repo, cleft_config *cfg) {
         !access("/etc/gitattributes", F_OK) ||
         cleft_joined_stat(repo->common_dir, "info/attributes", NULL, false) ||
         cleft_joined_stat(repo->top_level, ".gitattributes", NULL, false)) return false;
-    const char *states[] = {"HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
+    const char *states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
                             "rebase-merge", "sequencer", "BISECT_LOG"};
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
         if (cleft_joined_stat(repo->git_dir, states[i], NULL, false)) return false;
+    state->common_bare = extra.common_bare;
+    state->ignore_case = cfg->ignore_case;
+#ifdef __APPLE__
+    state->ignore_case = true;
+#endif
     return true;
 }
 
-static int switch_locked(const cleft_repo *repo, cleft_odb *odb, const char *branch, const char *ref,
-                         const char *index, const char *lock, bool *published) {
-    cleft_oid head, target, from, to;
+static int switch_locked(switch_state *state, cleft_odb *odb, const char *branch) {
+    const cleft_repo *repo = state->repo;
+    const char *ref = state->ref;
+    cleft_oid from, to;
     char sym[CLEFT_PATH_MAX], hex[65], message[2 * CLEFT_PATH_MAX + 64];
     cleft_hash_alg alg = odb->hash_alg;
-    if (cleft_refs_read_head(repo->git_dir, repo->common_dir, alg, &head, sym, sizeof(sym)) ||
+    if (cleft_refs_read_head(repo->git_dir, repo->common_dir, alg, &state->head, sym, sizeof(sym)) ||
         !strcmp(sym, ref) || cleft_refs_is_symref(repo->common_dir, ref) ||
-        cleft_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, ref, &target) ||
-        cleft_refs_commit_tree(odb, &head, &from, NULL, NULL) ||
-        cleft_refs_commit_tree(odb, &target, &to, NULL, NULL)) return CLEFT_ERR_FALLBACK;
-    int rc = cleft_refs_check_worktrees(repo->common_dir, ref, true, NULL, NULL, NULL);
+        cleft_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, ref, &state->target) ||
+        cleft_refs_commit_tree(odb, &state->head, &from, NULL, NULL) ||
+        cleft_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return CLEFT_ERR_FALLBACK;
+    int rc = cleft_refs_check_worktrees(repo->common_dir, ref, !state->common_bare, NULL, NULL, NULL);
     if (rc == CLEFT_ERR_EXISTS) {
         fprintf(stderr, "fatal: '%s' is already checked out in another worktree\n", branch);
         return 128;
     }
     if (rc) return CLEFT_ERR_FALLBACK;
-    cleft_oid_to_hex(&head, hex);
+    cleft_oid_to_hex(&state->head, hex);
     snprintf(message, sizeof(message), "checkout: moving from %s to %s",
              !strncmp(sym, "refs/heads/", 11) ? sym + 11 : hex, branch);
     cleft_index idx;
-    if (cleft_index_read(index, alg, &idx)) return CLEFT_ERR_FALLBACK;
+    if (cleft_index_read(state->index, alg, &idx)) return CLEFT_ERR_FALLBACK;
     cleft_diff diff = {0};
     rc = CLEFT_ERR_FALLBACK;
     size_t body = idx.mmap_len - cleft_oid_rawsz(alg);
@@ -262,7 +352,7 @@ static int switch_locked(const cleft_repo *repo, cleft_odb *odb, const char *bra
         !cleft_hash_buffer(alg, idx.mmap_base, body, &checksum) &&
         !memcmp(checksum.bytes, idx.mmap_base + body, checksum.len) &&
         !cleft_tree_diff(odb, &from, &to, &idx, &diff))
-        rc = checkout(odb, &idx, &diff, index, lock, ref, message, published);
+        rc = checkout(odb, &idx, &diff, state, message);
     cleft_diff_free(&diff);
     cleft_index_free(&idx);
     return rc;
@@ -271,25 +361,41 @@ static int switch_locked(const cleft_repo *repo, cleft_odb *odb, const char *bra
 static int native_switch(const char *branch) {
     cleft_repo repo;
     cleft_config cfg;
-    char ref[CLEFT_PATH_MAX], index[CLEFT_PATH_MAX], lock[CLEFT_PATH_MAX];
+    char ref[CLEFT_PATH_MAX];
+    switch_state state = {.repo = &repo, .ref = ref};
     if (getenv("GIT_DIR") || getenv("GIT_WORK_TREE") || getenv("GIT_COMMON_DIR") || getenv("GIT_INDEX_FILE") ||
         getenv("GIT_OBJECT_DIRECTORY") || getenv("GIT_ATTR_SOURCE") || !cleft_refs_is_valid_branch_name(branch) ||
         cleft_path_join(ref, sizeof(ref), "refs/heads", branch) ||
-        cleft_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg) ||
-        cleft_path_join(index, sizeof(index), repo.git_dir, "index") ||
-        cleft_path_join(lock, sizeof(lock), repo.git_dir, "index.lock") || chdir(repo.top_level))
+        cleft_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, &state) ||
+        !getcwd(state.cwd, sizeof(state.cwd)) ||
+        cleft_path_join(state.head_lock, sizeof(state.head_lock), repo.git_dir, "HEAD.lock") ||
+        cleft_path_join(state.index, sizeof(state.index), repo.git_dir, "index") ||
+        cleft_path_join(state.lock, sizeof(state.lock), repo.git_dir, "index.lock") || chdir(repo.top_level))
         return CLEFT_ERR_FALLBACK;
-    int fd = open(lock, O_CREAT | O_EXCL | O_WRONLY, 0666);
+    int fd = open(state.lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
     if (fd < 0) return CLEFT_ERR_FALLBACK;
     close(fd);
-    bool published = false;
+    fd = open(state.head_lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        perror(state.head_lock);
+        unlink(state.lock);
+        return 1;
+    }
+    bool ready = dprintf(fd, "ref: %s\n", ref) > 0 && !fsync(fd);
+    if (close(fd) || !ready) {
+        perror(state.head_lock);
+        unlink(state.head_lock);
+        unlink(state.lock);
+        return 1;
+    }
     cleft_odb odb;
     int rc = CLEFT_ERR_FALLBACK;
     if (!cleft_odb_open(&odb, repo.common_dir, cfg.hash_alg)) {
-        rc = switch_locked(&repo, &odb, branch, ref, index, lock, &published);
+        rc = switch_locked(&state, &odb, branch);
         cleft_odb_close(&odb);
     }
-    if (!published) unlink(lock);
+    if (state.head_lock[0]) unlink(state.head_lock);
+    if (!state.published) unlink(state.lock);
     return rc;
 }
 

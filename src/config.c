@@ -295,7 +295,8 @@ static CLEFT_CFG_COLD void apply_config_kv(
         }
         return;
     }
-    static const cfg_key_ent k_keys[27] = {
+    static const cfg_key_ent k_keys[] = {
+        {"worktree", NULL, (uint16_t)offsetof(cleft_config_extra, has_worktree), 4, 0x85},
         {"bare", NULL, (uint16_t)offsetof(cleft_config, is_bare), 4, 2},
         {"ignorecase", NULL, (uint16_t)offsetof(cleft_config, ignore_case), 4, 2},
         {"filemode", NULL, (uint16_t)offsetof(cleft_config, file_mode), 4, 2},
@@ -325,7 +326,7 @@ static CLEFT_CFG_COLD void apply_config_kv(
         {"tree", NULL, (uint16_t)offsetof(cleft_config_extra, has_attr_tree), 11, 0x8a}
     };
     const cfg_key_ent *e = NULL;
-    for (size_t i = 0; i < 27; i++) {
+    for (size_t i = 0; i < sizeof(k_keys) / sizeof(*k_keys); i++) {
         if ((int)k_keys[i].sec == sec && cleft_str_eq_ci(key, k_keys[i].key)) {
             e = &k_keys[i];
             break;
@@ -470,7 +471,8 @@ static CLEFT_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *ct
                     i++;
                 }
             }
-            i = cfg_skip_eol(raw, i, len);
+            while (i < len && raw[i] != ']' && raw[i] != '\n') i++;
+            if (i < len) i++;
             continue;
         }
         char key[128];
@@ -655,6 +657,7 @@ CLEFT_CFG_COLD int cleft_config_load_target(
         parse_joined_config_file(getenv("HOME"), ".gitconfig", &ctx);
     }
     parse_joined_config_file(common_dir, "config", &ctx);
+    bool common_bare = cfg->is_bare;
     if (cfg->worktree_config) {
         ctx.in_worktree_cfg = true;
         parse_joined_config_file(config_git_dir, "config.worktree", &ctx);
@@ -683,6 +686,7 @@ CLEFT_CFG_COLD int cleft_config_load_target(
         !(extra != NULL && extra->has_onbranch_include)) {
         load_config_via_git(worktree_dir, &ctx);
     }
+    if (extra) extra->common_bare = common_bare;
     struct stat st_r;
     if (!cfg->has_reftable && cleft_joined_stat(common_dir, "reftable", &st_r, true) && S_ISDIR(st_r.st_mode)) {
         cfg->has_reftable = true;
