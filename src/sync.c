@@ -194,16 +194,20 @@ static int lookup(const Query *q, char *oid) {
         if (rc)
             return rc;
     }
-    char fmt[32], branch[1100], tag[1100], prefix[1150];
+    char fmt[32], branch[1100], tag[1100], other[1100], prefix[1150];
     snprintf(fmt, sizeof(fmt), "object-format=%s\n", format);
     snprintf(branch, sizeof(branch), "refs/heads/%s", q->branch);
     snprintf(tag, sizeof(tag), "refs/tags/%s", q->branch);
+    snprintf(other, sizeof(other), "refs/%s", q->branch);
     snprintf(prefix, sizeof(prefix), "ref-prefix %s\n", branch);
     if (!packet(stream, "command=ls-refs\n") || !packet(stream, fmt) || !send_text(stream, "0001") ||
         !packet(stream, "symrefs\n") || !packet(stream, "peel\n") || !packet(stream, prefix))
         return -1;
     if (q->short_name) {
         snprintf(prefix, sizeof(prefix), "ref-prefix %s\n", tag);
+        if (!packet(stream, prefix))
+            return -1;
+        snprintf(prefix, sizeof(prefix), "ref-prefix %s\n", other);
         if (!packet(stream, prefix))
             return -1;
     }
@@ -226,7 +230,7 @@ static int lookup(const Query *q, char *oid) {
             *attr = 0;
         if (!*ref)
             return -2;
-        if (q->short_name && eq(ref, tag))
+        if (q->short_name && (eq(ref, tag) || eq(ref, other)))
             ambiguous = true;
         if (eq(ref, branch)) {
             if (*oid || attr || eq(line, "unborn"))
@@ -250,6 +254,18 @@ static void disconnect_helper(void) {
         waitpid(child, NULL, 0);
         child = 0;
     }
+}
+static bool same_user(int fd) {
+#ifdef __linux__
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) && len == sizeof(peer) &&
+           peer.uid == geteuid();
+#else
+    uid_t uid;
+    gid_t gid;
+    return !getpeereid(fd, &uid, &gid) && uid == geteuid();
+#endif
 }
 static void serve(int listener, const char *dir, const char *path) {
     setsid();
@@ -278,13 +294,17 @@ static void serve(int listener, const char *dir, const char *path) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0)
             break;
+        if (!same_user(fd)) {
+            close(fd);
+            continue;
+        }
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         Query q;
         if (receive(fd, &q, sizeof(q)) && !q.branch[sizeof(q.branch) - 1] && !strpbrk(q.branch, "\r\n")) {
             char reply[66] = {0};
             for (int i = 0; i < 2; i++) {
                 int rc = lookup(&q, reply + 1);
-                if (rc != UNCHANGED)
+                if (host || rc != UNCHANGED)
                     disconnect_helper();
                 if (rc == -1)
                     continue;
@@ -312,7 +332,7 @@ static int broker(const char *key, char *oid) {
     if ((mkdir(dir, 0700) && errno != EEXIST) || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
         st.st_uid != getuid() || (st.st_mode & 077))
         return ERROR;
-    control = str("-oControlPath=%s/ssh-%%C", dir);
+    control = str("-oControlPath=%s/ssh-%.32s", dir, key);
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%.24s", dir, key) >= (int)sizeof(addr.sun_path))
         return ERROR;
@@ -353,12 +373,21 @@ static int broker(const char *key, char *oid) {
     return UNCHANGED;
 }
 
+static bool ssh_allowed(void) {
+    const char *allowed = getenv("GIT_ALLOW_PROTOCOL");
+    if (allowed && !strstr(str(":%s:", allowed), ":ssh:"))
+        return false;
+    char *policy = git("config", "--get", "protocol.ssh.allow");
+    if (!policy)
+        policy = git("config", "--get", "protocol.allow");
+    return !policy || eq(policy, "always");
+}
 static bool transport(void) {
     if (strpbrk(url, "\r\n?#"))
         return false;
     if (!strncmp(url, "https://", 8) || !strncmp(url, "http://", 7))
         return !strchr(url, '@');
-    if (getenv("GIT_SSH") || getenv("GIT_SSH_COMMAND") || getenv("GIT_SSH_VARIANT") ||
+    if (!ssh_allowed() || getenv("GIT_SSH") || getenv("GIT_SSH_COMMAND") || getenv("GIT_SSH_VARIANT") ||
         git("config", "--get", "core.sshCommand") || git("config", "--get", "ssh.variant"))
         return false;
     bool uri = !strncmp(url, "ssh://", 6);
@@ -388,25 +417,51 @@ static bool transport(void) {
 }
 static int delegate(void) {
     signal(SIGPIPE, SIG_DFL);
-    execvp("git", fetch_args);
-    return 1;
+    if (!json) {
+        execvp("git", fetch_args);
+        return 1;
+    }
+    cleft_buf output = {0};
+    int rc = cleft_run_git_capture(NULL, (const char *const *)(fetch_args + 1), false, &output);
+    cleft_buf_free(&output);
+    if (rc < 0)
+        rc = 1;
+    printf("{\"outcome\":\"delegated\",\"exit_code\":%d}\n", rc);
+    return rc;
 }
 static char *local_oid(void) { return git("show-ref", "--verify", "--hash", tracking); }
-static bool exists(const char *oid) {
+static bool present(const char *oid, bool check_tracking) {
     const char *args[] = {"cat-file", "-e", str("%s^{commit}", oid), NULL};
     cleft_buf err = {0};
     char *saved = getenv("GIT_NO_LAZY_FETCH");
     if (saved)
         saved = strdup(saved);
     setenv("GIT_NO_LAZY_FETCH", "1", 1);
-    int rc = cleft_run_git(NULL, args, NULL, &err, NULL, 0);
+    bool found = (!check_tracking || eq(local_oid(), oid)) &&
+                 !cleft_run_git(NULL, args, NULL, &err, NULL, 0);
     cleft_buf_free(&err);
     if (saved) {
         setenv("GIT_NO_LAZY_FETCH", saved, 1);
         free(saved);
     } else
         unsetenv("GIT_NO_LAZY_FETCH");
-    return rc == 0;
+    return found;
+}
+static bool fetched_oid(char *oid) {
+    if (no_write) {
+        char *tip = local_oid();
+        if (!valid_oid(tip))
+            return false;
+        strcpy(oid, tip);
+    } else {
+        uint8_t prefix[65];
+        size_t len = eq(format, "sha256") ? 64 : 40;
+        if (cleft_read_prefix(head, prefix, len + 1) != (ssize_t)(len + 1) || prefix[len] != '\t')
+            return false;
+        memcpy(oid, prefix, len);
+        oid[len] = 0;
+    }
+    return valid_oid(oid) && present(oid, false);
 }
 static int update(Result *r, const char *key) {
     r->outcome = broker(key, r->oid);
@@ -414,17 +469,13 @@ static int update(Result *r, const char *key) {
         return 1;
     if (r->outcome == DELEGATE)
         return 0;
-    if (eq(local_oid(), r->oid) && exists(r->oid))
+    if (present(r->oid, true))
         return 0;
     r->outcome = FETCHED;
     int rc = cleft_run_git(NULL, (const char *const *)(fetch_args + 1), NULL, NULL, NULL, 0);
     if (rc)
         return rc < 0 ? 1 : rc;
-    char *oid = local_oid();
-    if (!valid_oid(oid) || !exists(oid))
-        return 1;
-    strcpy(r->oid, oid);
-    return 0;
+    return fetched_oid(r->oid) ? 0 : 1;
 }
 static Result previous(void) {
     Result r = {0};
@@ -441,9 +492,15 @@ static int finish(Result r, bool shared) {
     if (r.outcome == DELEGATE)
         return delegate();
     int rc = r.status;
-    if (!rc && (!valid_oid(r.oid) || (shared && (!eq(local_oid(), r.oid) || !exists(r.oid)))))
+    if (!rc && (!valid_oid(r.oid) || (shared && !present(r.oid, r.outcome == UNCHANGED))))
         rc = 1;
     if (!rc && !no_write && (shared || r.outcome == UNCHANGED)) {
+        if (host) {
+            char *begin = url + (!strncmp(url, "ssh://", 6) ? 6 : 0);
+            char *at = strrchr(begin, '@');
+            if (at)
+                memmove(begin, at + 1, strlen(at + 1) + 1);
+        }
         size_t len = strlen(url);
         while (len && url[len - 1] == '/')
             url[--len] = 0;
@@ -453,6 +510,8 @@ static int finish(Result r, bool shared) {
         if (cleft_write_file_atomic(head, data, strlen(data), 0666))
             rc = 1;
     }
+    if (rc && !no_write && cleft_write_file_atomic(head, "", 0, 0666))
+        perror(head);
     close(lock_fd);
     if (rc && !json)
         fputs("cleft fetch failed\n", stderr);
@@ -464,10 +523,38 @@ static int finish(Result r, bool shared) {
                shared ? "true" : "false", rc, (unsigned long long)(now() - start), rc ? "" : r.oid);
     return rc;
 }
+static bool auth_context(char *out) {
+    const char *args[] = {"config", "--null", "--list", NULL};
+    cleft_buf config = {0};
+    if (cleft_run_git_capture(NULL, args, true, &config))
+        return false;
+    cleft_hash_ctx ctx;
+    cleft_hash_init(&ctx, CLEFT_HASH_SHA256, false);
+    cleft_hash_update(&ctx, config.data, config.len);
+    cleft_buf_free(&config);
+    static const char *const names[] = {
+        "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS",
+        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_SYSTEM", "HOME", "XDG_CONFIG_HOME", "GIT_TERMINAL_PROMPT", "GIT_SSL_CERT",
+        "GIT_SSL_KEY", "GIT_PROXY_COMMAND", "HTTPS_PROXY", "https_proxy", "http_proxy", NULL};
+    for (size_t i = 0; names[i]; i++) {
+        const char *value = getenv(names[i]);
+        cleft_hash_update(&ctx, value ? "+" : "-", 1);
+        if (value)
+            cleft_hash_update(&ctx, value, strlen(value) + 1);
+    }
+    cleft_oid oid;
+    if (cleft_hash_final(&ctx, &oid))
+        return false;
+    cleft_oid_to_hex(&oid, out);
+    return true;
+}
 static int coordinate(const char *common) {
-    char key[65], request[65];
-    digest(key, str("%s\n%s\n%s\n%s", common, remote, url, format));
-    digest(request, str("%s:%d:%d:%s", key, query.short_name, no_tags, query.branch));
+    char key[65], request[65], auth[65];
+    if (!auth_context(auth))
+        return delegate();
+    digest(key, str("%s\n%s\n%s\n%s\n%s", common, remote, url, format, auth));
+    digest(request, str("%s:%d:%d:%d:%s", key, query.short_name, no_tags, no_write, query.branch));
     char *dir = str("%s/cleft/fetch", common);
     if (cleft_mkdir_p(dir, 0700))
         return 1;
@@ -553,7 +640,10 @@ int main(int argc, char **argv) {
         return delegate();
     strcpy(query.branch, ref);
     url = git("remote", "get-url", remote);
-    if (!url || !transport())
+    if (!url || !transport() ||
+        (!no_tags && eq(git("config", "--get", str("remote.%s.tagOpt", remote)), "--tags")) ||
+        eq(git("config", "--bool", "--get", "fetch.prune"), "true") ||
+        eq(git("config", "--bool", "--get", str("remote.%s.prune", remote)), "true"))
         return delegate();
     char *mapping = git("config", "--get-all", str("remote.%s.fetch", remote));
     tracking = str("refs/remotes/%s/%s", remote, ref);

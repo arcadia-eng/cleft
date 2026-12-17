@@ -107,9 +107,22 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     broken = True
     args = [cleft, "-C", repo, "fetch", "-q", "origin", "main"]
     assert subprocess.run(args, timeout=20).returncode == 1
+    assert head.read_bytes() == b""
     broken = False
+    git(source, "tag", "published")
+    git(repo, "config", "remote.origin.tagOpt", "--tags")
+    delegated = {"outcome": "delegated", "exit_code": 0}
+    assert fetch(repo) == delegated
+    assert git(repo, "rev-parse", "refs/tags/published") == git(source, "rev-parse", "HEAD")
+    git(repo, "config", "--unset", "remote.origin.tagOpt")
+    git(source, "tag", "main")
+    assert fetch(repo) == delegated
+    assert "\t\ttag 'main' of " in head.read_text()
+    git(source, "tag", "-d", "main")
     git(source, "checkout", "--detach", "-q")
     git(source, "branch", "-D", "main")
-    assert subprocess.run(args, timeout=20).returncode == 128
+    failure = subprocess.run([*args, "--json"], stdout=subprocess.PIPE, timeout=20)
+    assert failure.returncode == 128
+    assert json.loads(failure.stdout) == {"outcome": "delegated", "exit_code": 128}
     server.shutdown()
     print("Fetch interoperability and single-flight walls passed")
