@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1672,7 +1673,7 @@ finish:
 }
 
 static SOURCE_DEDUPE_COLD void format_bytes(uint64_t bytes, char *out) {
-    static const char *const k_units[4] = {"B", "KiB", "MiB", "GiB"};
+    static const char k_units[][4] = {"B", "KiB", "MiB", "GiB"};
     unsigned u = 0;
     while (u < 3 && bytes >= (1024ULL << (u * 10))) {
         u++;
@@ -1694,19 +1695,17 @@ SOURCE_DEDUPE_COLD int source_cmd_dedupe(const source_dedupe_opts *opts) {
         return source_error(opts->json_output, err_msg, rc);
     }
     if (opts->json_output) {
-        static const char *const k_tf[2] = {"false", "true"};
+        static const char k_tf[][6] = {"false", "true"};
         source_buf j = {0};
-        _Static_assert(offsetof(source_dedupe_report, reclaimed_bytes) - offsetof(source_dedupe_report, worktrees_scanned) == 8 * sizeof(uint64_t), "dedupe report u64 layout");
-        static const char *const k_dk[9] = {
-            "worktrees_scanned", "files_scanned", "candidate_files", "deduped_files",
-            "skipped_already_shared", "skipped_dirty", "skipped_other",
-            "reclaimable_bytes", "reclaimed_bytes"
-        };
-        (void)source_buf_appendf(&j, "{\"ok\":true,\"dry_run\":%s", k_tf[!opts->apply]);
-        const uint64_t *dv = &rep.worktrees_scanned;
-        for (size_t i = 0; i < 9; i++) {
-            (void)source_buf_appendf(&j, ",\"%s\":%llu", k_dk[i], (unsigned long long)dv[i]);
-        }
+        (void)source_buf_appendf(
+            &j, "{\"ok\":true,\"dry_run\":%s,\"worktrees_scanned\":%" PRIu64 ",\"files_scanned\":%" PRIu64
+            ",\"candidate_files\":%" PRIu64 ",\"deduped_files\":%" PRIu64
+            ",\"skipped_already_shared\":%" PRIu64 ",\"skipped_dirty\":%" PRIu64 ",\"skipped_other\":%" PRIu64
+            ",\"reclaimable_bytes\":%" PRIu64 ",\"reclaimed_bytes\":%" PRIu64,
+            k_tf[!opts->apply], rep.worktrees_scanned, rep.files_scanned, rep.candidate_files,
+            rep.deduped_files, rep.skipped_already_shared, rep.skipped_dirty, rep.skipped_other,
+            rep.reclaimable_bytes, rep.reclaimed_bytes
+        );
         source_json_append_kv(&j, ",\"filesystem\":", rep.filesystem);
         (void)source_buf_appendf(&j, ",\"cow_supported\":%s,\"elapsed_ms\":%.2f}\n", k_tf[rep.cow_supported], rep.elapsed_ms);
         source_flush_buf_stdout(&j);

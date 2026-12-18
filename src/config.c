@@ -177,8 +177,8 @@ static SOURCE_CFG_COLD void include_config_path(const char *base_file, const cha
 }
 
 typedef struct {
-    const char *key;
-    const char *lit;
+    char key[sizeof("sparsecheckoutcone")];
+    char lit[sizeof("reftable")];
     uint16_t off;
     uint8_t sec;
     uint8_t kind;
@@ -296,34 +296,34 @@ static SOURCE_CFG_COLD void apply_config_kv(
         return;
     }
     static const cfg_key_ent k_keys[] = {
-        {"worktree", NULL, (uint16_t)offsetof(source_config_extra, has_worktree), 4, 0x85},
-        {"bare", NULL, (uint16_t)offsetof(source_config, is_bare), 4, 2},
-        {"ignorecase", NULL, (uint16_t)offsetof(source_config, ignore_case), 4, 2},
-        {"filemode", NULL, (uint16_t)offsetof(source_config, file_mode), 4, 2},
-        {"trustctime", NULL, (uint16_t)offsetof(source_config, trust_ctime), 4, 2},
-        {"symlinks", NULL, (uint16_t)offsetof(source_config, symlinks), 4, 2},
-        {"sparsecheckout", NULL, (uint16_t)offsetof(source_config, sparse_checkout), 4, 2},
-        {"sparsecheckoutcone", NULL, (uint16_t)offsetof(source_config, sparse_checkout_cone), 4, 2},
-        {"fsmonitor", NULL, (uint16_t)offsetof(source_config, has_fsmonitor), 4, 1},
-        {"ignorestat", NULL, (uint16_t)offsetof(source_config_extra, ignore_stat), 4, 0x80},
-        {"worktreeconfig", NULL, (uint16_t)offsetof(source_config, worktree_config), 5, 0},
-        {"userelativepaths", NULL, (uint16_t)offsetof(source_config, relative_worktrees), 6, 0},
-        {"guessremote", NULL, (uint16_t)offsetof(source_config_extra, guess_remote), 6, 0x80},
-        {"autoinclude", NULL, (uint16_t)offsetof(source_config, auto_include), 8, 0x22},
-        {"hookspath", NULL, (uint16_t)offsetof(source_config, hooks_path), 4, 3},
-        {"attributesfile", NULL, (uint16_t)offsetof(source_config, attributes_file), 4, 3},
-        {"excludesfile", NULL, (uint16_t)offsetof(source_config, excludes_file), 4, 3},
+        {"worktree", "", (uint16_t)offsetof(source_config_extra, has_worktree), 4, 0x85},
+        {"bare", "", (uint16_t)offsetof(source_config, is_bare), 4, 2},
+        {"ignorecase", "", (uint16_t)offsetof(source_config, ignore_case), 4, 2},
+        {"filemode", "", (uint16_t)offsetof(source_config, file_mode), 4, 2},
+        {"trustctime", "", (uint16_t)offsetof(source_config, trust_ctime), 4, 2},
+        {"symlinks", "", (uint16_t)offsetof(source_config, symlinks), 4, 2},
+        {"sparsecheckout", "", (uint16_t)offsetof(source_config, sparse_checkout), 4, 2},
+        {"sparsecheckoutcone", "", (uint16_t)offsetof(source_config, sparse_checkout_cone), 4, 2},
+        {"fsmonitor", "", (uint16_t)offsetof(source_config, has_fsmonitor), 4, 1},
+        {"ignorestat", "", (uint16_t)offsetof(source_config_extra, ignore_stat), 4, 0x80},
+        {"worktreeconfig", "", (uint16_t)offsetof(source_config, worktree_config), 5, 0},
+        {"userelativepaths", "", (uint16_t)offsetof(source_config, relative_worktrees), 6, 0},
+        {"guessremote", "", (uint16_t)offsetof(source_config_extra, guess_remote), 6, 0x80},
+        {"autoinclude", "", (uint16_t)offsetof(source_config, auto_include), 8, 0x22},
+        {"hookspath", "", (uint16_t)offsetof(source_config, hooks_path), 4, 3},
+        {"attributesfile", "", (uint16_t)offsetof(source_config, attributes_file), 4, 3},
+        {"excludesfile", "", (uint16_t)offsetof(source_config, excludes_file), 4, 3},
         {"autocrlf", "input", (uint16_t)offsetof(source_config, autocrlf), 4, 11},
         {"eol", "crlf", (uint16_t)offsetof(source_config, eol_crlf), 4, 4},
         {"logallrefupdates", "always", (uint16_t)offsetof(source_config_extra, log_all_ref_updates), 4, 0xc1},
         {"sharedrepository", "umask", (uint16_t)offsetof(source_config_extra, shared_repository), 4, 0xa1},
-        {"partialclone", NULL, (uint16_t)offsetof(source_config, has_promisor), 5, 5},
+        {"partialclone", "", (uint16_t)offsetof(source_config, has_promisor), 5, 5},
         {"objectformat", "sha256", 0, 5, 6},
         {"refstorage", "reftable", (uint16_t)offsetof(source_config, has_reftable), 5, 4},
-        {"version", NULL, 0, 7, 7},
-        {"autosetupmerge", NULL, 0, 9, 0x88},
-        {"defaultremote", NULL, 0, 10, 0x89},
-        {"tree", NULL, (uint16_t)offsetof(source_config_extra, has_attr_tree), 11, 0x8a}
+        {"version", "", 0, 7, 7},
+        {"autosetupmerge", "", 0, 9, 0x88},
+        {"defaultremote", "", 0, 10, 0x89},
+        {"tree", "", (uint16_t)offsetof(source_config_extra, has_attr_tree), 11, 0x8a}
     };
     const cfg_key_ent *e = NULL;
     for (size_t i = 0; i < sizeof(k_keys) / sizeof(*k_keys); i++) {
@@ -344,11 +344,11 @@ static SOURCE_CFG_COLD void apply_config_kv(
     if (kind <= 2) {
         bool *bd = (bool *)dst;
         bool no_err = (e->kind & 0x20u) != 0u;
-        bool match = e->lit != NULL && cfg_val_eq_ci(val, e->lit);
+        bool match = e->lit[0] != '\0' && cfg_val_eq_ci(val, e->lit);
         if ((e->kind & 0x40u) != 0u) {
             extra->log_all_ref_updates_explicit = true;
         }
-        *bd = match ? !(no_err && e->lit != NULL)
+        *bd = match ? !no_err
             : parse_cfg_bool(val, kind == 2 ? *bd : (kind != 0), no_err ? NULL : extra);
     } else if (kind == 3) {
         if (val != NULL) {
