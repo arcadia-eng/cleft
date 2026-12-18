@@ -58,6 +58,7 @@ Check the exit status before parsing stdout. A successful `--json` result has th
 | --- | --- |
 | `ok`, `backend` | Success sets `ok` to true. The backend is `cleft` or `git`. |
 | `path`, `commit` | Destination path and full hexadecimal commit ID. A Git checkout with no resolvable tip can report zeros. |
+| `checkout.head`, `checkout.algorithm` | Final commit ID in lowercase hexadecimal. The algorithm is `sha1` for 40 digits or `sha256` for 64 digits. |
 | `branch`, `detached` | Short branch name or null, and whether `HEAD` points directly to a commit. |
 | `cloned_files`, `dir_cloned_subtrees` | File clones and whole directory clones. |
 | `oid_donor_matches`, `dedup_cloned_files` | Matches by object ID and clones of repeated content in the new checkout. |
@@ -67,6 +68,9 @@ Check the exit status before parsing stdout. A successful `--json` result has th
 | `included_entries` | Ignored entries that Cleft added. |
 | `fallback_reason` | Reason for the handoff or null. |
 | `timings_ms` | Milliseconds for `preflight`, `plan`, `register`, `materialize`, `index` and `total`. |
+
+Cleft verifies `HEAD` in the new worktree after the post-checkout hook runs, even when Git creates the worktree.
+Cleft omits `checkout` if verification fails or the branch has no commits, as with `--orphan`.
 
 For a full Git checkout, Cleft reports zero file counts and only measures `total`.
 Structured errors contain `ok: false`, `backend`, `exit_code`, `fallback_reason` and `error`.
