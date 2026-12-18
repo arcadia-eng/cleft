@@ -12,7 +12,7 @@
           pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.stdenv.mkDerivation {
-            pname = "cleft";
+            pname = "source";
             version = "0.2.2";
             src = self;
             installPhase = ''
@@ -23,7 +23,7 @@
             meta = {
               description = "Copy-on-write Git worktree creation";
               license = pkgs.lib.licenses.mit;
-              mainProgram = "cleft";
+              mainProgram = "src";
               platforms = systems;
             };
           };

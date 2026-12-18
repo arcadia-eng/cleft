@@ -6,7 +6,7 @@ body:
     id: problem
     attributes:
       label: Problem or use case
-      description: What workflow are you trying to run with cleft?
+      description: What do you want to do with Arcadia Source?
     validations:
       required: true
   - type: textarea

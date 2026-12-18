@@ -1,14 +1,14 @@
 # Architecture
 
-Cleft uses Git's repository, index and worktree formats. A filesystem clone changes how files occupy disk space. Git still sees separate files with their own names, modes and timestamps.
+Source uses Git's repository, index and worktree formats. A filesystem clone changes how files occupy disk space. Git still sees separate files with their own names, modes and timestamps.
 
 ## Two executables
 
-`cleft` handles worktrees and storage. For `fetch`, `status`, `diff` and `switch`, it replaces its process with `cleft-sync`. The helper receives the original arguments, including any leading `-C` options.
+`src` handles worktrees and storage. For `fetch`, `status`, `diff` and `switch`, it replaces its process with `src-sync`. The helper receives the original arguments, including any leading `-C` options.
 
-The launcher resolves its own executable path. It looks beside that file for `cleft-sync`, then in `../libexec/cleft/`. It does not search `PATH` for the helper. If both attempts fail, the command reports `cannot execute cleft-sync`.
+The launcher resolves its own executable path. It looks for `src-sync` beside the launcher, then checks `../libexec/source/src-sync` relative to the launcher directory. It does not search `PATH` for the helper. If both attempts fail, the command reports `cannot execute src-sync`.
 
-The default build uses pure C23 and system interfaces with no third-party runtime libraries. Git must be on `PATH`. SSH remotes also need an SSH client. The two programs share object files at build time, not a Cleft shared library.
+The default build uses pure C23 and system interfaces with no third-party runtime libraries. Git must be on `PATH`. SSH remotes also need an SSH client. The Makefile links the same core object files into `bin/src` and `bin/src-sync`.
 
 ```sh
 make
@@ -19,7 +19,7 @@ The Makefile probes `-std=c23` and uses `-std=c2x` for compilers such as GCC 13.
 
 ## Source map
 
-All paths in these tables start in `src/`.
+The header `src/source.h` defines `SOURCE_VERSION`. The command `src --version` prints `src`, a space and that version. All paths in these tables start in `src/`.
 
 | Command code | Responsibility |
 | --- | --- |
@@ -32,7 +32,7 @@ All paths in these tables start in `src/`.
 | `sync.c` | Checks remote refs, coordinates concurrent callers and runs Git for object transfers. |
 | `switch.c` | Checks changed paths, prepares replacement files and updates the index, HEAD and reflog. |
 
-The helper starts in `status.c`. The Makefile compiles the `main` function in `sync.c` as `cleft_fetch_main`. That function handles `fetch` and routes `switch` to `cleft_cmd_switch`.
+The helper starts in `status.c`. The Makefile compiles the `main` function in `sync.c` as `source_fetch_main`. That function handles `fetch` and routes `switch` to `source_cmd_switch`.
 
 | Shared code | Responsibility |
 | --- | --- |
@@ -66,26 +66,26 @@ The first path names the checkout's administrative directory. The second names t
 | Common directory under `worktrees/<id>/` | `HEAD`, `index`, a `gitdir` link back to the checkout and a `commondir` link to shared state. |
 | Common directory | Objects, shared branch and remote refs, and repository configuration. |
 
-Cleft keeps its registration lock in `cleft-worktree.lock` under the common directory. It stores fetch coordination files in `cleft/fetch/` and snapshots in `cleft-attic/` there. Git does not need these files to read a commit or stage an edit.
+Source keeps its registration lock in `source-worktree.lock` under the common directory. It stores fetch coordination files in `source/fetch/` and snapshots in `source-attic/` there. Git does not need these files to read a commit or stage an edit.
 
 ## How a checkout reaches disk
 
-1. `cleft_cmd_add` resolves the commit and checks the destination, configuration and filesystem.
-2. `cleft_plan_build` walks the target tree. It matches regular files by path and blob ID, then by blob ID across donor indexes.
+1. `source_cmd_add` resolves the commit and checks the destination, configuration and filesystem.
+2. `source_plan_build` walks the target tree. It matches regular files by path and blob ID, then by blob ID across donor indexes.
 3. Native registration checks branch and path conflicts under one lock. It writes the administrative links and HEAD before releasing the lock.
-4. `cleft_cow_materialize` clones eligible files and reads other blobs from the object database. Different worktrees can run this step concurrently.
-5. Cleft writes a new index with destination file metadata. If Git must apply attributes to selected files, Cleft refreshes the index afterward.
-6. Cleft finalizes the worktree lock, applies optional ignored files and runs the applicable `post-checkout` hook.
+4. `source_cow_materialize` clones eligible files and reads other blobs from the object database. Different worktrees can run this step concurrently.
+5. Source writes a new index with destination file metadata. If Git must apply attributes to selected files, Source refreshes the index afterward.
+6. Source finalizes the worktree lock, applies optional ignored files and runs the applicable `post-checkout` hook.
 
-A hook can fail after registration. Check `cleft list` before retrying. [Worktrees](worktrees.md#read-the-checkout-report) explains how to distinguish registration from file creation in the timing report.
+A hook can fail after registration. Check `src list` before retrying. [Worktrees](worktrees.md#read-the-checkout-report) explains how to distinguish registration from file creation in the timing report.
 
 ## The protocol v2 boundary
 
-`cleft fetch origin refs/heads/main` asks the remote which commit the branch names. For SSH, the helper requests Git Protocol v2 through `git-upload-pack`. For HTTP or HTTPS, it uses Git's remote helper and `stateless-connect`.
+`src fetch origin refs/heads/main` asks the remote which commit the branch names. For SSH, the helper requests Git Protocol v2 through `git-upload-pack`. For HTTP or HTTPS, it uses Git's remote helper and `stateless-connect`.
 
-Cleft checks the protocol version, `ls-refs` capability and object format. It sends a ref prefix and checks the exact response. A short branch name also requires checks for conflicting refs. An ambiguous name or unsupported protocol sends the fetch to Git.
+Source checks the protocol version, `ls-refs` capability and object format. It sends a ref prefix and checks the exact response. A short branch name also requires checks for conflicting refs. An ambiguous name or unsupported protocol sends the fetch to Git.
 
-Cleft accepts an unchanged tip only if the remote-tracking ref matches and the object database identifies a local commit. Otherwise Git fetches the objects. Cleft does not implement a second pack transfer protocol.
+Source accepts an unchanged tip only if the remote-tracking ref matches and the object database identifies a local commit. Otherwise Git fetches the objects. Source does not implement a second pack transfer protocol.
 
 Overlapping requests can share a result. Each caller still needs its own `FETCH_HEAD` unless it requested `--no-write-fetch-head`. See [Shared fetches](shared-multi-agent-sync.md#when-requests-overlap).
 
@@ -93,6 +93,6 @@ Overlapping requests can share a result. Each caller still needs its own `FETCH_
 
 You do not need to install a service. A fetch helper can keep a connection for 120 seconds of inactivity. A status helper waits up to five minutes for another query. Both start on demand.
 
-The status helper starts with Git porcelain output and monitors the worktree. If it loses events or cannot validate the snapshot, Cleft can ask Git for a fresh result. For a supported diff, Git formats the patch for the paths Cleft identifies.
+The status helper starts with Git porcelain output and monitors the worktree. If it loses events or cannot validate the snapshot, Source can ask Git for a fresh result. For a supported diff, Git formats the patch for the paths Source identifies.
 
 [Git interoperability](git-interoperability.md) covers delegation. [Live status and diff](live-status-and-diff.md) describes the commands that can reuse a snapshot.

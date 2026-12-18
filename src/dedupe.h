@@ -1,13 +1,13 @@
-#ifndef CLEFT_DEDUPE_H
-#define CLEFT_DEDUPE_H
+#ifndef SOURCE_DEDUPE_H
+#define SOURCE_DEDUPE_H
 
-#include "cleft.h"
+#include "source.h"
 
 typedef struct {
     bool apply;
     bool json_output;
     bool quiet;
-} cleft_dedupe_opts;
+} source_dedupe_opts;
 
 typedef struct {
     uint64_t worktrees_scanned;
@@ -22,16 +22,16 @@ typedef struct {
     char filesystem[64];
     bool cow_supported;
     double elapsed_ms;
-} cleft_dedupe_report;
+} source_dedupe_report;
 
-int cleft_dedupe_run(
+int source_dedupe_run(
     const char *start_dir,
-    const cleft_dedupe_opts *opts,
-    cleft_dedupe_report *report_out,
+    const source_dedupe_opts *opts,
+    source_dedupe_report *report_out,
     char *err_out,
     size_t err_sz
 );
-void cleft_dedupe_emit_error(bool json_output, const char *err_msg);
-int cleft_cmd_dedupe(const cleft_dedupe_opts *opts);
+void source_dedupe_emit_error(bool json_output, const char *err_msg);
+int source_cmd_dedupe(const source_dedupe_opts *opts);
 
 #endif

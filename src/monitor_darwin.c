@@ -74,7 +74,7 @@ int monitor_start(const char *root, const char *runtime) {
     CFRelease(paths);
     if (!stream)
         return -1;
-    queue = dispatch_queue_create("cleft.status", DISPATCH_QUEUE_SERIAL);
+    queue = dispatch_queue_create("source.status", DISPATCH_QUEUE_SERIAL);
     observed = dispatch_semaphore_create(0);
     FSEventStreamSetDispatchQueue(stream, queue);
     if (FSEventStreamStart(stream))

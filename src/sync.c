@@ -35,8 +35,8 @@ typedef struct {
     bool short_name;
 } Query;
 static Query query;
-static cleft_repo repo;
-static cleft_hash_alg alg;
+static source_repo repo;
+static source_hash_alg alg;
 static char *remote, *url, *format, *tracking, *head, *result_path;
 static char **fetch_args;
 static bool no_write, no_tags, json;
@@ -49,10 +49,10 @@ typedef struct Allocation {
     char *value;
 } Allocation;
 static Allocation *arena;
-static cleft_buf config_output;
+static source_buf config_output;
 
 static void free_arena(void) {
-    cleft_buf_free(&config_output);
+    source_buf_free(&config_output);
     while (arena) {
         Allocation *item = arena;
         arena = item->next;
@@ -96,10 +96,10 @@ static char *str(const char *fmt, ...) {
 }
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a, b); }
 static void digest(char *out, const char *s) {
-    cleft_oid oid;
-    if (cleft_hash_buffer(CLEFT_HASH_SHA256, s, strlen(s), &oid))
+    source_oid oid;
+    if (source_hash_buffer(SOURCE_HASH_SHA256, s, strlen(s), &oid))
         fail();
-    cleft_oid_to_hex(&oid, out);
+    source_oid_to_hex(&oid, out);
 }
 static bool receive(int fd, void *data, size_t size) {
     char *p = data;
@@ -115,7 +115,7 @@ static bool receive(int fd, void *data, size_t size) {
     }
     return true;
 }
-static bool send_text(int fd, const char *s) { return !cleft_write_all(fd, s, strlen(s)); }
+static bool send_text(int fd, const char *s) { return !source_write_all(fd, s, strlen(s)); }
 static bool packet(int fd, const char *s) {
     char header[5];
     size_t n = strlen(s) + 4;
@@ -362,7 +362,7 @@ static void serve(int listener, const char *dir, const char *path) {
         if (receive(fd, &q, sizeof(q)) && !q.branch[sizeof(q.branch) - 1] && !strpbrk(q.branch, "\r\n")) {
             char reply[66] = {0};
             reply[0] = (char)check_tip(&q, reply + 1);
-            cleft_write_all(fd, reply, sizeof(reply));
+            source_write_all(fd, reply, sizeof(reply));
         }
         close(fd);
         timeout = stream < 0 ? 0 : 120000;
@@ -378,7 +378,7 @@ static char *runtime_dir(void) {
     if (!base || *base != '/' ||
         strlen(base) + 76 >= sizeof(((struct sockaddr_un *)0)->sun_path))
         base = "/tmp";
-    char *dir = str("%s/cleft-%u", base, (unsigned)getuid());
+    char *dir = str("%s/source-%u", base, (unsigned)getuid());
     struct stat st;
     if ((mkdir(dir, 0700) && errno != EEXIST) || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
         st.st_uid != getuid() || (st.st_mode & 077))
@@ -431,7 +431,7 @@ static int broker(const char *key, char *oid) {
     }
     close(guard);
     char reply[66];
-    bool ok = !cleft_write_all(fd, &query, sizeof(query)) && receive(fd, reply, sizeof(reply));
+    bool ok = !source_write_all(fd, &query, sizeof(query)) && receive(fd, reply, sizeof(reply));
     close(fd);
     if (!ok || reply[65])
         return ERROR;
@@ -483,9 +483,9 @@ static int delegate(void) {
         execvp("git", fetch_args);
         return 1;
     }
-    cleft_buf output = {0};
-    int rc = cleft_run_git_capture(NULL, (const char *const *)(fetch_args + 1), false, &output);
-    cleft_buf_free(&output);
+    source_buf output = {0};
+    int rc = source_run_git_capture(NULL, (const char *const *)(fetch_args + 1), false, &output);
+    source_buf_free(&output);
     if (rc < 0)
         rc = 1;
     printf("{\"outcome\":\"delegated\",\"exit_code\":%d}\n", rc);
@@ -493,23 +493,23 @@ static int delegate(void) {
 }
 enum tracking_mode { IGNORE_TRACKING, CHECK_TRACKING, READ_TRACKING };
 static bool present(char *oid, enum tracking_mode mode) {
-    cleft_oid id;
+    source_oid id;
     if (mode != IGNORE_TRACKING) {
         char tip[65];
-        if (cleft_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, tracking, &id))
+        if (source_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, tracking, &id))
             return false;
-        cleft_oid_to_hex(&id, tip);
+        source_oid_to_hex(&id, tip);
         if (!valid_oid(tip) || (mode == CHECK_TRACKING && !eq(tip, oid)))
             return false;
         strcpy(oid, tip);
-    } else if (cleft_oid_from_hex(oid, strlen(oid), alg, &id))
+    } else if (source_oid_from_hex(oid, strlen(oid), alg, &id))
         return false;
-    cleft_odb odb;
-    if (cleft_odb_open(&odb, repo.common_dir, alg))
+    source_odb odb;
+    if (source_odb_open(&odb, repo.common_dir, alg))
         return false;
-    cleft_obj_type type;
-    bool found = !cleft_odb_read_header(&odb, &id, &type) && type == CLEFT_OBJ_COMMIT;
-    cleft_odb_close(&odb);
+    source_obj_type type;
+    bool found = !source_odb_read_header(&odb, &id, &type) && type == SOURCE_OBJ_COMMIT;
+    source_odb_close(&odb);
     return found;
 }
 static bool fetched_oid(char *oid) {
@@ -519,7 +519,7 @@ static bool fetched_oid(char *oid) {
     size_t len = eq(format, "sha256") ? 64 : 40;
     char *marker = str("\t\tbranch '%s' of ", query.branch);
     size_t size = len + strlen(marker);
-    if (cleft_read_prefix(head, prefix, size) != (ssize_t)size ||
+    if (source_read_prefix(head, prefix, size) != (ssize_t)size ||
         memcmp(prefix + len, marker, size - len))
         return false;
     memcpy(oid, prefix, len);
@@ -535,7 +535,7 @@ static int update(Result *r, const char *key) {
     if (present(r->oid, CHECK_TRACKING))
         return 0;
     r->outcome = FETCHED;
-    int rc = cleft_run_git(NULL, (const char *const *)(fetch_args + 1), NULL, NULL, NULL, 0);
+    int rc = source_run_git(NULL, (const char *const *)(fetch_args + 1), NULL, NULL, NULL, 0);
     if (rc)
         return rc < 0 ? 1 : rc;
     return fetched_oid(r->oid) ? 0 : 1;
@@ -571,15 +571,15 @@ static int finish(Result r, bool shared) {
         if (len >= 4 && eq(url + len - 4, ".git"))
             url[len - 4] = 0;
         char *data = str("%s\t\tbranch '%s' of %s\n", r.oid, query.branch, url);
-        if (cleft_write_file_atomic(head, data, strlen(data), 0666))
+        if (source_write_file_atomic(head, data, strlen(data), 0666))
             rc = 1;
     }
-    if (rc && !no_write && cleft_write_file_atomic(head, "", 0, 0666))
+    if (rc && !no_write && source_write_file_atomic(head, "", 0, 0666))
         perror(head);
     if (lock_fd >= 0)
         close(lock_fd);
     if (rc && !json)
-        fputs("cleft fetch failed\n", stderr);
+        fputs("src fetch failed\n", stderr);
     if (json)
         printf("{\"outcome\":\"%s\",\"shared\":%s,\"exit_status\":%d,\"elapsed_ns\":%llu,\"oid\":\"%s\"}\n",
                rc                       ? "error"
@@ -589,7 +589,7 @@ static int finish(Result r, bool shared) {
     return rc;
 }
 typedef struct {
-    char seal[65], auth[65], address[CLEFT_PATH_MAX], paths[16384];
+    char seal[65], auth[65], address[SOURCE_PATH_MAX], paths[16384];
     uint8_t sha256, scoped;
 } Snapshot;
 static Snapshot snapshot;
@@ -639,17 +639,17 @@ static void dependency(const char *origin, const char *key, const char *value) {
     else
         cacheable = false;
 }
-static void hash_text(cleft_hash_ctx *ctx, const char *s) {
-    cleft_hash_update(ctx, s, strlen(s) + 1);
+static void hash_text(source_hash_ctx *ctx, const char *s) {
+    source_hash_update(ctx, s, strlen(s) + 1);
 }
-static bool hash_end(cleft_hash_ctx *ctx, char *out) {
-    cleft_oid oid;
-    if (cleft_hash_final(ctx, &oid))
+static bool hash_end(source_hash_ctx *ctx, char *out) {
+    source_oid oid;
+    if (source_hash_final(ctx, &oid))
         return false;
-    cleft_oid_to_hex(&oid, out);
+    source_oid_to_hex(&oid, out);
     return true;
 }
-static bool stamp(cleft_hash_ctx *ctx, const char *path) {
+static bool stamp(source_hash_ctx *ctx, const char *path) {
     struct stat st;
     if (stat(path, &st)) {
         if (errno != ENOENT)
@@ -664,24 +664,24 @@ static bool stamp(cleft_hash_ctx *ctx, const char *path) {
 #endif
     uint64_t fields[] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size,
                          (uint64_t)m.tv_sec, (uint64_t)m.tv_nsec, (uint64_t)c.tv_sec, (uint64_t)c.tv_nsec};
-    cleft_hash_update(ctx, fields, sizeof(fields));
+    source_hash_update(ctx, fields, sizeof(fields));
     return true;
 }
-static bool seal(cleft_hash_ctx ctx, char *out) {
+static bool seal(source_hash_ctx ctx, char *out) {
     if (!cacheable || snapshot.paths[sizeof(snapshot.paths) - 1])
         return false;
     if (snapshot.scoped)
         hash_text(&ctx, repo.git_dir);
     if (!stamp(&ctx, worktree_config))
         return false;
-    cleft_hash_update(&ctx, (const uint8_t *)&snapshot + sizeof(snapshot.seal),
+    source_hash_update(&ctx, (const uint8_t *)&snapshot + sizeof(snapshot.seal),
                       sizeof(snapshot) - sizeof(snapshot.seal));
     for (const char *p = snapshot.paths; *p; p += strlen(p) + 1)
         if (!stamp(&ctx, p))
             return false;
     return hash_end(&ctx, out);
 }
-static bool configure(cleft_buf *config, cleft_hash_ctx ctx) {
+static bool configure(source_buf *config, source_hash_ctx ctx) {
     char *prefix = str("remote.%s.", remote);
     size_t len = strlen(prefix);
     char *expected = str("refs/heads/*:refs/remotes/%s/*", remote);
@@ -719,9 +719,9 @@ static bool configure(cleft_buf *config, cleft_hash_ctx ctx) {
         } else if (!strncmp(key, "url.", 4) && eq(strrchr(key, '.'), ".insteadof"))
             return false;
         else if (eq(key, "fetch.recursesubmodules"))
-            recurse = cleft_parse_git_bool(value, false) != 0;
+            recurse = source_parse_git_bool(value, false) != 0;
         else if (eq(key, "submodule.recurse"))
-            submodules = cleft_parse_git_bool(value, false) != 0;
+            submodules = source_parse_git_bool(value, false) != 0;
         else if (eq(key, "protocol.ssh.allow"))
             ssh_policy = value;
         else if (eq(key, "protocol.allow"))
@@ -736,54 +736,54 @@ static bool configure(cleft_buf *config, cleft_hash_ctx ctx) {
     if (!url || !mapped || recurse || submodules || (!no_tags && eq(tagopt, "--tags")) ||
         (!eq(format, "sha1") && !eq(format, "sha256")))
         return false;
-    alg = eq(format, "sha256") ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
-    format = alg == CLEFT_HASH_SHA256 ? "sha256" : "sha1";
+    alg = eq(format, "sha256") ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
+    format = alg == SOURCE_HASH_SHA256 ? "sha256" : "sha1";
     url = own(strdup(url));
     return transport(ssh_policy ? ssh_policy : policy, custom_ssh) && hash_end(&ctx, snapshot.auth);
 }
-static bool cached(const char *path, cleft_hash_ctx ctx) {
+static bool cached(const char *path, source_hash_ctx ctx) {
     char check[65];
-    if (cleft_read_prefix(path, (uint8_t *)&snapshot, sizeof(snapshot)) != (ssize_t)sizeof(snapshot) ||
+    if (source_read_prefix(path, (uint8_t *)&snapshot, sizeof(snapshot)) != (ssize_t)sizeof(snapshot) ||
         snapshot.address[sizeof(snapshot.address) - 1] || snapshot.auth[64] ||
         !seal(ctx, check) || memcmp(snapshot.seal, check, sizeof(check)))
         return false;
-    alg = snapshot.sha256 ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
+    alg = snapshot.sha256 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
     format = snapshot.sha256 ? "sha256" : "sha1";
     url = snapshot.address;
     return transport(NULL, false);
 }
-static bool load_config(const char *shared, const char *local, cleft_hash_ctx ctx, cleft_hash_ctx env) {
+static bool load_config(const char *shared, const char *local, source_hash_ctx ctx, source_hash_ctx env) {
     snapshot = (Snapshot){0};
     const char *args[] = {"config", "--null", "--list", "--show-origin", NULL};
-    if (cleft_run_git_capture(NULL, args, true, &config_output))
+    if (source_run_git_capture(NULL, args, true, &config_output))
         return false;
-    cleft_oid first, last;
-    if (cleft_hash_buffer(CLEFT_HASH_SHA256, config_output.data, config_output.len, &first) ||
+    source_oid first, last;
+    if (source_hash_buffer(SOURCE_HASH_SHA256, config_output.data, config_output.len, &first) ||
         !configure(&config_output, env))
         return false;
     if (!cacheable || strlen(url) >= sizeof(snapshot.address))
         return true;
     const char *home = getenv("HOME");
-    char xdg[CLEFT_PATH_MAX];
+    char xdg[SOURCE_PATH_MAX];
     if (home)
         remember(str("%s/.gitconfig", home));
-    if (cleft_xdg_git_path("config", xdg, sizeof(xdg)))
+    if (source_xdg_git_path("config", xdg, sizeof(xdg)))
         remember(xdg);
     remember(getenv("GIT_CONFIG_GLOBAL"));
     remember(getenv("GIT_CONFIG_SYSTEM"));
     remember("/etc/gitconfig");
     remember(str("%s/config", repo.common_dir));
     strcpy(snapshot.address, url);
-    snapshot.sha256 = alg == CLEFT_HASH_SHA256;
+    snapshot.sha256 = alg == SOURCE_HASH_SHA256;
     char check[65];
     if (!seal(ctx, snapshot.seal))
         return true;
-    cleft_buf_reset(&config_output);
-    if (cleft_run_git_capture(NULL, args, true, &config_output) ||
-        cleft_hash_buffer(CLEFT_HASH_SHA256, config_output.data, config_output.len, &last) ||
-        !cleft_oid_eq(&first, &last) || !seal(ctx, check) || !eq(snapshot.seal, check))
+    source_buf_reset(&config_output);
+    if (source_run_git_capture(NULL, args, true, &config_output) ||
+        source_hash_buffer(SOURCE_HASH_SHA256, config_output.data, config_output.len, &last) ||
+        !source_oid_eq(&first, &last) || !seal(ctx, check) || !eq(snapshot.seal, check))
         return false;
-    cleft_write_file_atomic(snapshot.scoped ? local : shared, &snapshot, sizeof(snapshot), 0600);
+    source_write_file_atomic(snapshot.scoped ? local : shared, &snapshot, sizeof(snapshot), 0600);
     return true;
 }
 extern char **environ;
@@ -791,8 +791,8 @@ static bool shell_entry(const char *entry) {
     return !strncmp(entry, "PWD=", 4) || !strncmp(entry, "OLDPWD=", 7) || !strncmp(entry, "_=", 2);
 }
 static bool auth_context(char *out) {
-    cleft_hash_ctx env;
-    cleft_hash_init(&env, CLEFT_HASH_SHA256, false);
+    source_hash_ctx env;
+    source_hash_init(&env, SOURCE_HASH_SHA256, false);
     for (char **e = environ; *e; e++)
         if (!shell_entry(*e))
             hash_text(&env, *e);
@@ -803,7 +803,7 @@ static bool auth_context(char *out) {
     const char *agent = getenv("SSH_AUTH_SOCK");
     if (agent && !stamp(&env, agent))
         return false;
-    cleft_hash_ctx ctx = env;
+    source_hash_ctx ctx = env;
     for (char **e = environ; *e; e++)
         if (shell_entry(*e))
             hash_text(&ctx, *e);
@@ -833,7 +833,7 @@ static bool auth_context(char *out) {
         bool ok = cached(shared, ctx) || (!separate && cached(local, ctx)) ||
                   load_config(shared, local, ctx, env);
         close(guard);
-        cleft_buf_free(&config_output);
+        source_buf_free(&config_output);
         if (!ok)
             return false;
     }
@@ -846,8 +846,8 @@ static int coordinate(const char *common) {
         return delegate();
     digest(key, str("%s\n%s\n%s\n%s\n%s", common, remote, url, format, auth));
     digest(request, str("%s:%d:%d:%d:%s", key, query.short_name, no_tags, no_write, query.branch));
-    char *dir = str("%s/cleft/fetch", common);
-    if (cleft_mkdir_p(dir, 0700))
+    char *dir = str("%s/source/fetch", common);
+    if (source_mkdir_p(dir, 0700))
         return finish((Result){.status = 1}, false);
     result_path = str("%s/%s.result", dir, request);
     lock_fd = open(str("%s/%s.lock", dir, request), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -869,7 +869,7 @@ static int coordinate(const char *common) {
     Result r = {.generation = current.generation + 1, .started = start};
     r.status = update(&r, key);
     r.finished = now();
-    if (cleft_write_file_atomic(result_path, &r, sizeof(r), 0600))
+    if (source_write_file_atomic(result_path, &r, sizeof(r), 0600))
         return finish((Result){.status = 1}, false);
     return finish(r, false);
 }
@@ -888,7 +888,7 @@ static int run(int argc, char **argv) {
         i++;
     }
     if (i < argc && eq(argv[i], "switch"))
-        return cleft_cmd_switch(argc - i, argv + i);
+        return source_cmd_switch(argc - i, argv + i);
     if (i == argc || !eq(argv[i], "fetch"))
         return 129;
     fetch_args = argv + i - 1;
@@ -930,13 +930,13 @@ static int run(int argc, char **argv) {
               !ref[strspn(ref, "0123456789abcdefABCDEF")]))
         return delegate();
     if (*ref == '+' || strlen(ref) >= sizeof(query.branch) || strstr(ref, "./") ||
-        !cleft_refs_is_valid_branch_name(ref) || !cleft_refs_is_valid_branch_name(remote) ||
+        !source_refs_is_valid_branch_name(ref) || !source_refs_is_valid_branch_name(remote) ||
         getenv("GIT_DIR") || getenv("GIT_COMMON_DIR") || getenv("GIT_WORK_TREE") ||
-        getenv("GIT_OBJECT_DIRECTORY") || cleft_repo_discover(NULL, &repo))
+        getenv("GIT_OBJECT_DIRECTORY") || source_repo_discover(NULL, &repo))
         return delegate();
     strcpy(query.branch, ref);
     tracking = str("refs/remotes/%s/%s", remote, ref);
-    if (cleft_refs_is_symref(repo.common_dir, tracking))
+    if (source_refs_is_symref(repo.common_dir, tracking))
         return delegate();
     head = str("%s/FETCH_HEAD", repo.git_dir);
     signal(SIGPIPE, SIG_IGN);

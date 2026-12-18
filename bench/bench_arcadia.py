@@ -70,7 +70,7 @@ def measure(tools, trials, sample):
             "median_ms": statistics.median(times),
             "p95_ms": sorted(times)[math.ceil(0.95 * trials) - 1],
         }
-    result["speedup"] = result["git"]["median_ms"] / result["cleft"]["median_ms"]
+    result["speedup"] = result["git"]["median_ms"] / result["src"]["median_ms"]
     return result
 
 
@@ -174,14 +174,14 @@ def fetches(repo, paths, url, tools, trials, rows):
                 return elapsed
 
             rows[name] = measure(tools, trials, sample)
-            rows[name]["cleft"]["shared"] = shared
+            rows[name]["src"]["shared"] = shared
     for path in paths:
         git(repo, "worktree", "remove", "--force", path)
     return tip
 
 
 def benchmark(args, source, root):
-    tools = {"git": GIT, "cleft": str(args.cleft.resolve(strict=True))}
+    tools = {"git": GIT, "src": str(args.src.resolve(strict=True))}
     head = rev(source)
     report = {
         "head": head, "trials": args.trials, "platform": platform.platform(),
@@ -220,26 +220,26 @@ def benchmark(args, source, root):
 
 
 def markdown(report):
-    print(f"HEAD {report['head']} · {report['trials']} trials · {report['platform']}")
-    print(" · ".join(report["versions"].values()))
+    print(f"HEAD {report['head']}, {report['trials']} trials, {report['platform']}")
+    print(", ".join(report["versions"].values()))
     if "main" in report:
-        print(f"main {report['main']} · cold: fresh remote · warm: one prior fetch")
+        print(f"main {report['main']}, cold uses a fresh remote, warm follows one fetch")
     print()
-    print("| Operation | Git median ms | Git p95 ms | Cleft median ms | Cleft p95 ms | Git/Cleft |")
+    print("| Operation | Git median ms | Git p95 ms | Source median ms | Source p95 ms | Git/Source |")
     print("|---|---:|---:|---:|---:|---:|")
     for name, row in report["results"].items():
-        g, c = row["git"], row["cleft"]
+        g, c = row["git"], row["src"]
         if "shared" in c and f"x{SWARM}" in name:
-            name += f" · {sum(c['shared'])}/{SWARM * report['trials']} shared"
+            name += f", {sum(c['shared'])}/{SWARM * report['trials']} shared"
         print(f"| {name} | {g['median_ms']:.2f} | {g['p95_ms']:.2f} | "
               f"{c['median_ms']:.2f} | {c['p95_ms']:.2f} | {row['speedup']:.2f}x |")
     print(f"\ngit fsck --full --strict: {'PASS' if report['fsck'] else 'FAIL'}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare Cleft and stock Git on a copy of HEAD.")
+    parser = argparse.ArgumentParser(description="Compare Arcadia Source and stock Git on a copy of HEAD.")
     parser.add_argument("--repo", type=Path, required=True)
-    parser.add_argument("--cleft", type=Path, default=Path(__file__).resolve().parents[1] / "cleft")
+    parser.add_argument("--src", type=Path, default=Path(__file__).resolve().parents[1] / "bin" / "src")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--with-network", action="store_true",
                         help="check origin/main with a fresh remote (cold) or after one fetch (warm)")
@@ -248,7 +248,7 @@ def main():
     if args.trials < 1:
         parser.error("--trials must be positive")
     for key in list(os.environ):
-        if key.startswith(("GIT_", "CLEFT_")):
+        if key.startswith(("GIT_", "SOURCE_")):
             del os.environ[key]
     os.environ.update(PATH="/usr/bin:" + os.environ["PATH"], GIT_NO_LAZY_FETCH="1",
                       GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1",
@@ -257,7 +257,7 @@ def main():
     source = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").rstrip(b"\n")))
     require(source != source.parent and source.parent.stat().st_dev == source.stat().st_dev,
             "need space for a sibling directory on the repository volume")
-    with tempfile.TemporaryDirectory(prefix="cleft-bench-", dir=source.parent) as tmp:
+    with tempfile.TemporaryDirectory(prefix="source-bench-", dir=source.parent) as tmp:
         os.environ.update(HOME=tmp, XDG_CONFIG_HOME=tmp, TMPDIR=tmp)
         report = benchmark(args, source, Path(tmp))
     if args.json:

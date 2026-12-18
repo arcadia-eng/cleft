@@ -44,9 +44,9 @@ static int watch_dir(const char *path) {
             continue;
         if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)
             continue;
-        char child[CLEFT_PATH_MAX];
+        char child[SOURCE_PATH_MAX];
         struct stat st;
-        if (cleft_path_join(child, sizeof(child), path, e->d_name) || lstat(child, &st) ||
+        if (source_path_join(child, sizeof(child), path, e->d_name) || lstat(child, &st) ||
             (S_ISDIR(st.st_mode) && watch_dir(child)))
             break;
     }
@@ -73,8 +73,8 @@ int monitor_flush(void) {
             if ((e->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) ||
                 !e->len || e->wd < 0 || (size_t)e->wd >= capacity || !dirs[e->wd])
                 return -1;
-            char path[CLEFT_PATH_MAX];
-            if (cleft_path_join(path, sizeof(path), dirs[e->wd], e->name))
+            char path[SOURCE_PATH_MAX];
+            if (source_path_join(path, sizeof(path), dirs[e->wd], e->name))
                 return -1;
             if (e->mask & IN_ISDIR) {
                 if (!(e->mask & (IN_CREATE | IN_MOVED_TO)) || watch_dir(path))

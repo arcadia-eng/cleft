@@ -1,4 +1,4 @@
-_cleft_complete() {
+_src_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}" i=1 options prefix=
     COMPREPLY=()
     while (( i < COMP_CWORD )) && [[ "${COMP_WORDS[i]}" == -C ]]; do
@@ -52,4 +52,4 @@ _cleft_complete() {
     done
     return 0
 }
-complete -o default -F _cleft_complete cleft git-cleft
+complete -o default -F _src_complete src git-src

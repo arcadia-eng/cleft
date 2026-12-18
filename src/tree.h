@@ -1,95 +1,95 @@
-#ifndef CLEFT_TREE_H
-#define CLEFT_TREE_H
+#ifndef SOURCE_TREE_H
+#define SOURCE_TREE_H
 
-#include "cleft.h"
+#include "source.h"
 #include "index.h"
 #include "odb.h"
 
 typedef enum {
-    CLEFT_ACT_CLONE_PATH = 0,
-    CLEFT_ACT_CLONE_OID = 1,
-    CLEFT_ACT_MATERIALIZE = 2,
-    CLEFT_ACT_SYMLINK = 3,
-    CLEFT_ACT_GITLINK = 4,
-    CLEFT_ACT_ATTR_CHECKOUT = 5,
-    CLEFT_ACT_SKIP_SPARSE = 6
-} cleft_entry_action;
+    SOURCE_ACT_CLONE_PATH = 0,
+    SOURCE_ACT_CLONE_OID = 1,
+    SOURCE_ACT_MATERIALIZE = 2,
+    SOURCE_ACT_SYMLINK = 3,
+    SOURCE_ACT_GITLINK = 4,
+    SOURCE_ACT_ATTR_CHECKOUT = 5,
+    SOURCE_ACT_SKIP_SPARSE = 6
+} source_entry_action;
 
 typedef struct {
     bool loaded;
     dev_t dev;
-    cleft_index index;
-    char root_dir[CLEFT_PATH_MAX];
-    char index_path[CLEFT_PATH_MAX];
-} cleft_donor_wt;
+    source_index index;
+    char root_dir[SOURCE_PATH_MAX];
+    char index_path[SOURCE_PATH_MAX];
+} source_donor_wt;
 
 typedef struct {
     const char *path;
     uint32_t path_len;
     uint32_t dir_len;
     uint32_t mode;
-    cleft_oid oid;
-    cleft_entry_action action;
+    source_oid oid;
+    source_entry_action action;
     uint16_t donor_wt_idx;
-    const cleft_index_entry *donor_entry;
+    const source_index_entry *donor_entry;
     bool verify_donor;
     bool case_collision;
     bool has_stat;
     bool materialized;
     struct stat out_stat;
-} cleft_target_entry;
+} source_target_entry;
 
 typedef struct {
-    cleft_target_entry *entries;
+    source_target_entry *entries;
     size_t count;
     size_t cap;
-    cleft_arena arena;
+    source_arena arena;
     bool has_gitattributes;
     bool has_case_collisions;
     size_t attr_checkout_count;
-} cleft_plan;
+} source_plan;
 
-int cleft_plan_build(
-    const cleft_config *cfg,
-    cleft_odb *odb,
+int source_plan_build(
+    const source_config *cfg,
+    source_odb *odb,
     const char *common_dir,
     const char *src_git_dir,
     const char *src_wt_dir,
-    const cleft_oid *head_tree_oid,
-    const cleft_oid *target_commit_oid,
-    const cleft_oid *target_tree_oid,
-    const cleft_donor_wt *donors,
+    const source_oid *head_tree_oid,
+    const source_oid *target_commit_oid,
+    const source_oid *target_tree_oid,
+    const source_donor_wt *donors,
     size_t donor_count,
-    cleft_plan *plan
+    source_plan *plan
 );
 
-#define CLEFT_ATTR_RULE_CHECKOUT 1u
-#define CLEFT_ATTR_RULE_TEXT_CLEAN 2u
+#define SOURCE_ATTR_RULE_CHECKOUT 1u
+#define SOURCE_ATTR_RULE_TEXT_CLEAN 2u
 
-void cleft_plan_free(cleft_plan *plan);
-int cleft_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t blen);
-bool cleft_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path);
-unsigned cleft_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checkout);
+void source_plan_free(source_plan *plan);
+int source_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t blen);
+bool source_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path);
+unsigned source_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checkout);
 
 typedef enum {
-    CLEFT_ADD, CLEFT_DELETE, CLEFT_MODIFY, CLEFT_MODE_CHANGE, CLEFT_TYPE_CHANGE
-} cleft_change_kind;
+    SOURCE_ADD, SOURCE_DELETE, SOURCE_MODIFY, SOURCE_MODE_CHANGE, SOURCE_TYPE_CHANGE
+} source_change_kind;
 
 typedef struct {
-    cleft_change_kind kind;
+    source_change_kind kind;
     size_t index_pos;
-    cleft_index_entry before, after;
-    const cleft_index_entry *donor;
-} cleft_change;
+    source_index_entry before, after;
+    const source_index_entry *donor;
+} source_change;
 
 typedef struct {
-    cleft_change *items;
+    source_change *items;
     size_t count, cap;
-    cleft_arena paths;
-} cleft_diff;
+    source_arena paths;
+} source_diff;
 
-size_t cleft_index_lower_bound(const cleft_index *idx, const char *prefix, size_t plen);
-int cleft_tree_diff(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to, const cleft_index *idx, cleft_diff *diff);
-void cleft_diff_free(cleft_diff *diff);
+size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen);
+int source_tree_diff(source_odb *odb, const source_oid *from, const source_oid *to, const source_index *idx, source_diff *diff);
+void source_diff_free(source_diff *diff);
 
 #endif

@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(CLEFT_USE_SYS_ZLIB)
+#if defined(SOURCE_USE_SYS_ZLIB)
 #include <limits.h>
 #include <zlib.h>
 
@@ -16,7 +16,7 @@ static int inflate_fixed(const uint8_t *src, size_t src_len, uint8_t *dst, size_
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
     if (inflateInit(&strm) != Z_OK) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     size_t in_pos = 0;
     size_t out_pos = 0;
@@ -40,7 +40,7 @@ static int inflate_fixed(const uint8_t *src, size_t src_len, uint8_t *dst, size_
             if (out_len != NULL) {
                 *out_len = produced;
             }
-            return CLEFT_OK;
+            return SOURCE_OK;
         }
         if (zrc == Z_BUF_ERROR && strm.avail_in == 0 && in_pos < src_len) {
             continue;
@@ -50,20 +50,20 @@ static int inflate_fixed(const uint8_t *src, size_t src_len, uint8_t *dst, size_
         }
         if (zrc != Z_OK) {
             inflateEnd(&strm);
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
         if (strm.avail_out == 0 && out_pos == dst_cap) {
             inflateEnd(&strm);
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
     }
 }
 
-int cleft_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+int source_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
     return inflate_fixed(src, src_len, dst, dst_cap, false, NULL);
 }
 
-int cleft_zlib_inflate(
+int source_zlib_inflate(
     const uint8_t *src,
     size_t src_len,
     uint8_t **out_buf,
@@ -73,17 +73,17 @@ int cleft_zlib_inflate(
 ) {
     size_t cap = expected_len > 0 ? expected_len : 64;
     if (cap == SIZE_MAX) {
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     uint8_t *buf = malloc(cap + 1);
     if (buf == NULL) {
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     z_stream strm;
     memset(&strm, 0, sizeof(strm));
     if (inflateInit(&strm) != Z_OK) {
         free(buf);
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     size_t in_pos = 0;
     size_t total = 0;
@@ -92,14 +92,14 @@ int cleft_zlib_inflate(
             if (cap > (SIZE_MAX - 1) / 2) {
                 inflateEnd(&strm);
                 free(buf);
-                return CLEFT_ERR_NOMEM;
+                return SOURCE_ERR_NOMEM;
             }
             size_t next_cap = cap * 2;
             uint8_t *nb = realloc(buf, next_cap + 1);
             if (nb == NULL) {
                 inflateEnd(&strm);
                 free(buf);
-                return CLEFT_ERR_NOMEM;
+                return SOURCE_ERR_NOMEM;
             }
             buf = nb;
             cap = next_cap;
@@ -124,7 +124,7 @@ int cleft_zlib_inflate(
         if (zrc != Z_OK) {
             inflateEnd(&strm);
             free(buf);
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
     }
     size_t consumed = in_pos - strm.avail_in;
@@ -135,26 +135,26 @@ int cleft_zlib_inflate(
     if (consumed_out != NULL) {
         *consumed_out = consumed;
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
-int cleft_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, size_t max_out, size_t *out_len) {
+int source_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, size_t max_out, size_t *out_len) {
     if (out_len != NULL) {
         *out_len = 0;
     }
     if (src == NULL || src_len < 2 || (max_out > 0 && dst == NULL)) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     uint8_t cmf = src[0];
     uint8_t flg = src[1];
     if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || ((((uint32_t)cmf << 8) | flg) % 31u) != 0u) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     if ((flg & 0x20u) != 0u) {
-        return CLEFT_ERR_UNSUPPORTED;
+        return SOURCE_ERR_UNSUPPORTED;
     }
     if (max_out == 0) {
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     return inflate_fixed(src, src_len, dst, max_out, true, out_len);
 }
@@ -213,32 +213,32 @@ static int inf_bits(inf_state *s, unsigned n, uint32_t *out) {
     if (s->bitcnt < n) {
         inf_refill(s);
         if (s->bitcnt < n) {
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
     }
     *out = (uint32_t)(s->bitbuf & ((1ULL << n) - 1ULL));
     s->bitbuf >>= n;
     s->bitcnt -= n;
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
 static int inf_build_huff(inf_huff *h, const uint8_t *lengths, int num_syms) {
     memset(h, 0, sizeof(h->fast) + sizeof(h->count));
     for (int i = 0; i < num_syms; i++) {
         if (lengths[i] > INF_MAXBITS) {
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
         h->count[lengths[i]]++;
     }
     if (h->count[0] == (uint16_t)num_syms) {
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     int left = 1;
     uint16_t *offs = h->fast;
     for (int len = 1; len <= INF_MAXBITS; len++) {
         left = (left << 1) - (int)h->count[len];
         if (left < 0) {
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
         if (len < INF_MAXBITS) {
             offs[len + 1] = (uint16_t)(offs[len] + h->count[len]);
@@ -274,7 +274,7 @@ static int inf_build_huff(inf_huff *h, const uint8_t *lengths, int num_syms) {
         }
         code = (uint16_t)(code << 1);
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
 static int inf_decode_sym(inf_state *s, const inf_huff *h, uint16_t *sym_out) {
@@ -285,44 +285,44 @@ static int inf_decode_sym(inf_state *s, const inf_huff *h, uint16_t *sym_out) {
     if (entry != 0) {
         unsigned len = entry & 0xfu;
         if (s->bitcnt < len) {
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
         s->bitbuf >>= len;
         s->bitcnt -= len;
         *sym_out = (uint16_t)(entry >> 4);
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     int code = 0;
     int first = 0;
     int index = 0;
     for (unsigned len = 1; len <= INF_MAXBITS; len++) {
         uint32_t bit = 0;
-        if (inf_bits(s, 1, &bit) != CLEFT_OK) {
-            return CLEFT_ERR_FORMAT;
+        if (inf_bits(s, 1, &bit) != SOURCE_OK) {
+            return SOURCE_ERR_FORMAT;
         }
         code |= (int)bit;
         int count = (int)h->count[len];
         if (code - count < first) {
             *sym_out = h->symbol[index + (code - first)];
-            return CLEFT_OK;
+            return SOURCE_OK;
         }
         index += count;
         first = (first + count) << 1;
         code <<= 1;
     }
-    return CLEFT_ERR_FORMAT;
+    return SOURCE_ERR_FORMAT;
 }
 
 static int inf_ensure_dst(inf_state *s, size_t add) {
     if (add > SIZE_MAX - s->dst_len - 1) {
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     size_t need = s->dst_len + add;
     if (need <= s->dst_cap) {
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     if (!s->owned_dst) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     size_t new_cap = s->dst_cap == 0 ? 4096 : s->dst_cap;
     while (new_cap < need) {
@@ -334,11 +334,11 @@ static int inf_ensure_dst(inf_state *s, size_t add) {
     }
     uint8_t *nb = realloc(s->dst, new_cap + 1);
     if (nb == NULL) {
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     s->dst = nb;
     s->dst_cap = new_cap;
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
 static void inf_align_byte(inf_state *s) {
@@ -350,13 +350,13 @@ static void inf_align_byte(inf_state *s) {
 static int inf_block_stored(inf_state *s) {
     inf_align_byte(s);
     if (s->pos + 4 > s->src_len) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     uint16_t len = (uint16_t)((uint16_t)s->src[s->pos] | ((uint16_t)s->src[s->pos + 1] << 8));
     uint16_t nlen = (uint16_t)((uint16_t)s->src[s->pos + 2] | ((uint16_t)s->src[s->pos + 3] << 8));
     s->pos += 4;
     if ((uint16_t)(len ^ 0xffffu) != nlen) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     size_t take = len;
     if (s->stop_at_cap) {
@@ -366,11 +366,11 @@ static int inf_block_stored(inf_state *s) {
         }
     }
     if (s->pos + take > s->src_len) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     if (!s->stop_at_cap) {
         int rc = inf_ensure_dst(s, take);
-        if (rc != CLEFT_OK) {
+        if (rc != SOURCE_OK) {
             return rc;
         }
     }
@@ -379,31 +379,31 @@ static int inf_block_stored(inf_state *s) {
         s->dst_len += take;
         s->pos += take;
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
 static int inf_block_huff(inf_state *s, const inf_huff *lit, const inf_huff *dist) {
     for (;;) {
         if (s->stop_at_cap && s->dst_len >= s->dst_cap) {
-            return CLEFT_OK;
+            return SOURCE_OK;
         }
         uint16_t sym = 0;
         int rc = inf_decode_sym(s, lit, &sym);
-        if (rc != CLEFT_OK) {
+        if (rc != SOURCE_OK) {
             return rc;
         }
         if (sym < 256) {
             rc = inf_ensure_dst(s, 1);
-            if (rc != CLEFT_OK) {
+            if (rc != SOURCE_OK) {
                 return rc;
             }
             s->dst[s->dst_len++] = (uint8_t)sym;
         } else if (sym == 256) {
-            return CLEFT_OK;
+            return SOURCE_OK;
         } else {
             unsigned lidx = (unsigned)sym - 257u;
             if (lidx >= 29u) {
-                return CLEFT_ERR_FORMAT;
+                return SOURCE_ERR_FORMAT;
             }
             unsigned le = (lidx < 8u || lidx == 28u) ? 0u : ((lidx - 4u) >> 2);
             size_t match_len = lidx == 28u ? 258u
@@ -411,28 +411,28 @@ static int inf_block_huff(inf_state *s, const inf_huff *lit, const inf_huff *dis
             uint32_t extra = 0;
             if (le > 0u) {
                 rc = inf_bits(s, le, &extra);
-                if (rc != CLEFT_OK) {
+                if (rc != SOURCE_OK) {
                     return rc;
                 }
                 match_len += extra;
             }
             uint16_t dsym = 0;
             rc = inf_decode_sym(s, dist, &dsym);
-            if (rc != CLEFT_OK || dsym >= 30u) {
-                return CLEFT_ERR_FORMAT;
+            if (rc != SOURCE_OK || dsym >= 30u) {
+                return SOURCE_ERR_FORMAT;
             }
             unsigned de = dsym < 4u ? 0u : ((unsigned)(dsym - 2u) >> 1);
             size_t match_dist = dsym < 4u ? (size_t)dsym + 1u
                 : (((size_t)(dsym & 1u) + 2u) << de) + 1u;
             if (de > 0u) {
                 rc = inf_bits(s, de, &extra);
-                if (rc != CLEFT_OK) {
+                if (rc != SOURCE_OK) {
                     return rc;
                 }
                 match_dist += extra;
             }
             if (match_dist > s->dst_len) {
-                return CLEFT_ERR_FORMAT;
+                return SOURCE_ERR_FORMAT;
             }
             size_t copy_len = match_len;
             if (s->stop_at_cap) {
@@ -442,7 +442,7 @@ static int inf_block_huff(inf_state *s, const inf_huff *lit, const inf_huff *dis
                 }
             } else {
                 rc = inf_ensure_dst(s, copy_len);
-                if (rc != CLEFT_OK) {
+                if (rc != SOURCE_OK) {
                     return rc;
                 }
             }
@@ -476,108 +476,108 @@ static int inf_block_trees(inf_state *s, bool dynamic) {
             16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
         };
         uint32_t hdr = 0;
-        if (inf_bits(s, 14, &hdr) != CLEFT_OK) {
-            return CLEFT_ERR_FORMAT;
+        if (inf_bits(s, 14, &hdr) != SOURCE_OK) {
+            return SOURCE_ERR_FORMAT;
         }
         nlen = (int)(hdr & 31u) + 257;
         ndist = (int)((hdr >> 5) & 31u) + 1;
         int ncode = (int)(hdr >> 10) + 4;
         if (nlen > INF_MAXLCODES || ndist > INF_MAXDCODES) {
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
         uint8_t code_lens[19];
         memset(code_lens, 0, sizeof(code_lens));
         for (int i = 0; i < ncode; i++) {
             uint32_t v = 0;
-            if (inf_bits(s, 3, &v) != CLEFT_OK) {
-                return CLEFT_ERR_FORMAT;
+            if (inf_bits(s, 3, &v) != SOURCE_OK) {
+                return SOURCE_ERR_FORMAT;
             }
             code_lens[order[i]] = (uint8_t)v;
         }
         inf_huff code_huff;
-        if (inf_build_huff(&code_huff, code_lens, 19) != CLEFT_OK) {
-            return CLEFT_ERR_FORMAT;
+        if (inf_build_huff(&code_huff, code_lens, 19) != SOURCE_OK) {
+            return SOURCE_ERR_FORMAT;
         }
         int total = nlen + ndist;
         int idx = 0;
         while (idx < total) {
             uint16_t sym = 0;
-            if (inf_decode_sym(s, &code_huff, &sym) != CLEFT_OK) {
-                return CLEFT_ERR_FORMAT;
+            if (inf_decode_sym(s, &code_huff, &sym) != SOURCE_OK) {
+                return SOURCE_ERR_FORMAT;
             }
             if (sym < 16) {
                 lengths[idx++] = (uint8_t)sym;
             } else {
                 if (sym > 18 || (sym == 16 && idx == 0)) {
-                    return CLEFT_ERR_FORMAT;
+                    return SOURCE_ERR_FORMAT;
                 }
                 uint8_t val = sym == 16 ? lengths[idx - 1] : 0;
                 unsigned rbits = sym == 16 ? 2u : (sym == 17 ? 3u : 7u);
                 uint32_t rep = 0;
-                if (inf_bits(s, rbits, &rep) != CLEFT_OK) {
-                    return CLEFT_ERR_FORMAT;
+                if (inf_bits(s, rbits, &rep) != SOURCE_OK) {
+                    return SOURCE_ERR_FORMAT;
                 }
                 rep += sym == 18 ? 11u : 3u;
                 if (idx + (int)rep > total) {
-                    return CLEFT_ERR_FORMAT;
+                    return SOURCE_ERR_FORMAT;
                 }
                 memset(lengths + idx, val, rep);
                 idx += (int)rep;
             }
         }
         if (lengths[256] == 0) {
-            return CLEFT_ERR_FORMAT;
+            return SOURCE_ERR_FORMAT;
         }
     }
     inf_huff lit;
     inf_huff dist;
-    if (inf_build_huff(&lit, lengths, nlen) != CLEFT_OK ||
-        inf_build_huff(&dist, lengths + nlen, ndist) != CLEFT_OK) {
-        return CLEFT_ERR_FORMAT;
+    if (inf_build_huff(&lit, lengths, nlen) != SOURCE_OK ||
+        inf_build_huff(&dist, lengths + nlen, ndist) != SOURCE_OK) {
+        return SOURCE_ERR_FORMAT;
     }
     return inf_block_huff(s, &lit, &dist);
 }
 
 static int inf_run_zlib(inf_state *s, size_t *consumed_out) {
     if (s->src == NULL || s->src_len < (s->stop_at_cap ? 2u : 6u)) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     uint8_t cmf = s->src[0];
     uint8_t flg = s->src[1];
     if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u ||
         ((((uint32_t)cmf << 8) | flg) % 31u) != 0u) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     if ((flg & 0x20u) != 0u) {
-        return CLEFT_ERR_UNSUPPORTED;
+        return SOURCE_ERR_UNSUPPORTED;
     }
     if (s->stop_at_cap && s->dst_cap == 0) {
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     s->pos = 2;
     uint32_t bhdr = 0;
     do {
-        if (inf_bits(s, 3, &bhdr) != CLEFT_OK || (bhdr >> 1) == 3u) {
-            return CLEFT_ERR_FORMAT;
+        if (inf_bits(s, 3, &bhdr) != SOURCE_OK || (bhdr >> 1) == 3u) {
+            return SOURCE_ERR_FORMAT;
         }
         int rc = (bhdr >> 1) == 0u ? inf_block_stored(s) : inf_block_trees(s, (bhdr >> 1) == 2u);
-        if (rc != CLEFT_OK) {
+        if (rc != SOURCE_OK) {
             return rc;
         }
         if (s->stop_at_cap && s->dst_len >= s->dst_cap) {
-            return CLEFT_OK;
+            return SOURCE_OK;
         }
     } while ((bhdr & 1u) == 0u);
 
     inf_align_byte(s);
     if (s->pos + 4 > s->src_len ||
-        cleft_get_be32(s->src + s->pos) != adler32_compute(s->dst, s->dst_len)) {
-        return CLEFT_ERR_FORMAT;
+        source_get_be32(s->src + s->pos) != adler32_compute(s->dst, s->dst_len)) {
+        return SOURCE_ERR_FORMAT;
     }
     if (consumed_out != NULL) {
         *consumed_out = s->pos + 4;
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
 static int inf_run_entry(
@@ -592,7 +592,7 @@ static int inf_run_entry(
 ) {
     inf_state s = {src, src_len, 0, 0, 0, *dst_io, 0, dst_cap, owned, stop_at_cap};
     int rc = inf_run_zlib(&s, consumed_out);
-    if (rc != CLEFT_OK) {
+    if (rc != SOURCE_OK) {
         if (owned) {
             free(s.dst);
         }
@@ -605,14 +605,14 @@ static int inf_run_entry(
     if (out_len != NULL) {
         *out_len = s.dst_len;
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
-int cleft_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+int source_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
     return inf_run_entry(src, src_len, &dst, dst_cap, false, false, NULL, NULL);
 }
 
-int cleft_zlib_inflate(
+int source_zlib_inflate(
     const uint8_t *src,
     size_t src_len,
     uint8_t **out_buf,
@@ -622,25 +622,25 @@ int cleft_zlib_inflate(
 ) {
     size_t cap = expected_len > 0 ? expected_len : 64;
     if (cap == SIZE_MAX) {
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     uint8_t *buf = malloc(cap + 1);
     if (buf == NULL) {
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     int rc = inf_run_entry(src, src_len, &buf, cap, true, false, out_len, consumed_out);
-    if (rc == CLEFT_OK) {
+    if (rc == SOURCE_OK) {
         *out_buf = buf;
     }
     return rc;
 }
 
-int cleft_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, size_t max_out, size_t *out_len) {
+int source_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, size_t max_out, size_t *out_len) {
     if (out_len != NULL) {
         *out_len = 0;
     }
     if (max_out > 0 && dst == NULL) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     return inf_run_entry(src, src_len, &dst, max_out, false, true, out_len, NULL);
 }

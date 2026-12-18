@@ -42,8 +42,8 @@ jobs:
         run: |
           make asan
           ./tests/test_unit
-          bash tests/test_parity.sh ./cleft
-          bash tests/test_gc.sh ./cleft
+          bash tests/test_parity.sh ./bin/src
+          bash tests/test_gc.sh ./bin/src
 
   linux-reflink:
     runs-on: ubuntu-latest
@@ -64,7 +64,7 @@ jobs:
         env:
           FILESYSTEM: ${{ matrix.filesystem }}
         run: |
-          cleft="$PWD/cleft"
+          src="$PWD/bin/src"
           parity="$PWD/tests/test_parity.sh"
           scratch="$(mktemp -d)"
           mountpoint="$scratch/mount"
@@ -88,8 +88,8 @@ jobs:
           sudo mount -o loop -t "$FILESYSTEM" "$image" "$mountpoint"
           sudo chown "$(id -u):$(id -g)" "$mountpoint"
           cd "$mountpoint"
-          unset CLEFT_ALLOW_COPY_FALLBACK
-          "$cleft" doctor --json | python3 -c '
+          unset SOURCE_ALLOW_COPY_FALLBACK
+          "$src" doctor --json | python3 -c '
           import json, sys
           d = json.load(sys.stdin)
           print(d)
@@ -101,16 +101,16 @@ jobs:
           git -C donor -c user.name="Test Author" -c user.email=test@example.invalid commit -qm fixture
           sleep 1
           touch donor/.git/index
-          (cd donor && "$cleft" add --json -d ../clone HEAD) | python3 -c '
+          (cd donor && "$src" add --json -d ../clone HEAD) | python3 -c '
           import json, sys
           d = json.load(sys.stdin)
           print(d)
-          assert d["backend"] == "cleft" and d["cloned_files"] == 1, d
+          assert d["backend"] == "source" and d["cloned_files"] == 1, d
           '
           cmp donor/payload clone/payload
           LC_ALL=C filefrag -sv clone/payload | tee "$scratch/extents"
           grep -Eq '(^|[ ,])shared([ ,]|$)' "$scratch/extents"
-          TMPDIR="$mountpoint" bash "$parity" "$cleft"
+          TMPDIR="$mountpoint" bash "$parity" "$src"
           cd "$scratch"
 
   macos:
@@ -124,8 +124,8 @@ jobs:
           test "$(uname -m)" = arm64
           make
           make size
-          ./cleft doctor
-          ./cleft doctor --json | python3 -c '
+          ./bin/src doctor
+          ./bin/src doctor --json | python3 -c '
           import json, sys
           d = json.load(sys.stdin)
           assert d["filesystem"] == "apfs" and d["cow_supported"], d
@@ -137,5 +137,5 @@ jobs:
         run: |
           make asan
           ./tests/test_unit
-          bash tests/test_parity.sh ./cleft
-          bash tests/test_gc.sh ./cleft
+          bash tests/test_parity.sh ./bin/src
+          bash tests/test_gc.sh ./bin/src

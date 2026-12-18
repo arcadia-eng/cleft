@@ -1,23 +1,35 @@
-.TH CLEFT 1 "" "cleft" "User Commands"
-.SH NAME
-cleft, git\-cleft \- create Git worktrees with copy-on-write files
-.SH SYNOPSIS
-.B cleft
-.RB [ \-C " " \fIdirectory\fR "]..."
+.TH SRC 1 "" "Arcadia Source" "User Commands"
+.SH "Name"
+src, git\-src \- create Git worktrees with copy-on-write files
+.SH "Synopsis"
+.B src
+.RB [ \-C " " \fIdirectory\fR "]"
 .I command
-.RI [ argument ...]
+.RI [ arguments ]
 .br
-.B git cleft
-.RI [ option ...]
+.B git src
+.RI [ options ]
 .I command
-.RI [ argument ...]
-.SH DESCRIPTION
-.B cleft add
+.RI [ arguments ]
+.br
+.B arcadia source
+.RI [ options ]
+.I command
+.RI [ arguments ]
+.SH "Description"
+The standalone command for Arcadia Source is
+.B src
+because Bash and zsh have a built-in command named
+.BR source .
+You can also run
+.BR "arcadia source" .
+.PP
+.B src add
 creates a linked Git worktree. Where possible it clones clean files from
 the source worktree without copying their data blocks. Editing a file in
 one worktree does not change the file in another.
 Git must be on the executable search path.
-.SH GLOBAL OPTIONS
+.SH "Global options"
 .TP
 .BI \-C " directory"
 Change directory before running the command. Repeat to resolve each
@@ -28,7 +40,7 @@ Print command help.
 .TP
 .BR \-V ", " \-\-version ", " version
 Print the version.
-.SH COMMANDS
+.SH "Commands"
 .TP
 .BI "add " "[options] path [commit-ish]"
 Create a worktree at the given path. Branch selection follows
@@ -49,7 +61,7 @@ Move the worktree.
 .BI "remove " "[options] worktree"
 Remove the worktree and its registration.
 .TP
-.BI "repair " "[options] [path ...]"
+.BI "repair " "[options] [paths]"
 Restore worktree administrative links.
 .TP
 .BI "prune " "[options]"
@@ -84,7 +96,7 @@ Never touches the main worktree.
 .TP
 .B attic \fR<\fBlist\fR|\fBrestore\fR|\fBdrop\fR> [\fIargs\fR] [\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
 List, restore, or drop worktree snapshots created by
-.BR "cleft gc \-\-attic" .
+.BR "src gc \-\-attic" .
 .TP
 .B doctor \fR[\fB\-\-json\fR] [\fB\-h\fR|\fB\-\-help\fR]
 Probe the worktree filesystem, or the current directory outside a worktree.
@@ -94,7 +106,7 @@ List, lock, unlock, move, remove, and repair pass their arguments
 to Git. See
 .BR git-worktree (1)
 for their options and version requirements.
-.SH ADD OPTIONS
+.SH "Add options"
 .TP
 .B \-\-require\-cow
 Require the copy-on-write path instead of falling back to Git.
@@ -107,7 +119,7 @@ content hash before reuse.
 Enable or disable the include file, overriding the configuration.
 .TP
 .B \-\-index\-version=2|3|4
-Select the format of the index written by cleft.
+Select the format of the index written by Source.
 .TP
 .B \-\-json
 Write a machine-readable result. Also accepted by include, dedupe, gc, attic and doctor.
@@ -145,13 +157,13 @@ Use relative or absolute worktree administrative links.
 .TP
 .B \-\-
 End option parsing before the path.
-.SH DEDUPE OPTIONS
+.SH "Dedupe options"
 .TP
 .B \-\-apply
 Deduplicate candidate files in place instead of running a dry run.
-On Linux XFS and Btrfs, cleft uses
+On Linux XFS and Btrfs, Source uses
 .BR FIDEDUPERANGE .
-On macOS APFS, cleft runs an atomic
+On macOS APFS, Source runs an atomic
 .B clonefileat
 and rename, then updates the Git index stat metadata.
 .TP
@@ -188,7 +200,7 @@ external reflinks or snapshots hold references.
 On macOS APFS, avoid running
 .B \-\-apply
 concurrently with editors writing to those worktrees.
-.SH GC OPTIONS
+.SH "GC options"
 .TP
 .BR \-\-dry\-run ", " \-n
 Classify eligible linked worktrees and print planned actions without
@@ -218,7 +230,7 @@ form. Defaults to
 .TP
 .B \-\-attic
 Archive dirty or unmerged stale worktrees into
-.I <common_dir>/cleft-attic/<YYYYMMDDTHHMMSSZ>-<slug>/
+.I <common_dir>/source-attic/<YYYYMMDDTHHMMSSZ>-<slug>/
 before removing them with
 .BR "git worktree remove \-\-force" .
 Snapshots are staged in a temporary directory, verified against
@@ -294,8 +306,8 @@ or
 .IR .git.lock ;
 .IR git_lock_file ),
 worktrees with live PID or session lock files
-.RI ( cleft.pid ,
-.IR .cleft.lock ,
+.RI ( source.pid ,
+.IR .source.lock ,
 .IR .act.lock ,
 .IR .act/lock ,
 .IR .act/pid ,
@@ -331,14 +343,14 @@ In-progress Git states
 or
 .IR BISECT_LOG )
 count as dirty.
-Cleft keeps worktrees without a commit to restore and worktrees that
+Source keeps worktrees without a commit to restore and worktrees that
 contain another registered checkout.
 Attic snapshots do not include ignored files.
-.SH ATTIC SUBCOMMANDS
+.SH "Attic subcommands"
 .TP
 .B list \fR[\fB\-\-json\fR]
 List snapshots in
-.I <common_dir>/cleft-attic/
+.I <common_dir>/source-attic/
 sorted newest-first. JSON output includes
 .BR ok ,
 .BR attic_dir ,
@@ -375,30 +387,30 @@ and delete the snapshot directory. JSON output includes
 .BR id ,
 and
 .BR dropped .
-.SH FILES AND CONFIGURATION
-.B .cleftinclude
+.SH "Files and configuration"
+.B .sourceinclude
 in the source worktree lists paths or patterns, one per line, for local
 files such as ignored build caches. Blank lines and lines beginning with
-a hash are ignored. If this file cannot be read, cleft tries
+a hash are ignored. If this file cannot be read, Source tries
 .BR .worktreeinclude .
 By default add applies the file if present. Only matching Git-ignored
 paths are eligible; matches must stay within the worktree.
 Use
 .B \-\-no\-include
 for one addition, or
-.B git config cleft.autoInclude false
+.B git config source.autoInclude false
 to disable automatic includes.
 .B \-\-include
 overrides the configuration for one addition.
-.SH FILESYSTEMS
+.SH "Filesystems"
 The source and destination need compatible clone support on the same
 filesystem: APFS on macOS, or a reflink-capable filesystem such as
-Btrfs or XFS with reflinks enabled on Linux. By default, cleft delegates
+Btrfs or XFS with reflinks enabled on Linux. By default, Source delegates
 unsupported worktree additions to Git.
 On these filesystems,
-.B cleft dedupe \-\-apply
+.B src dedupe \-\-apply
 can also deduplicate identical tracked files across existing worktrees.
-.SH ENVIRONMENT
+.SH "Environment"
 .TP
 .B PATH
 Used to locate Git.
@@ -406,13 +418,13 @@ Used to locate Git.
 .BR HOME ", " XDG_CONFIG_HOME
 Used to locate user Git configuration.
 .TP
-.B CLEFT_ALLOW_COPY_FALLBACK
+.B SOURCE_ALLOW_COPY_FALLBACK
 Setting this to 1 enables a copy-based path for testing without reflinks.
-.SH EXIT STATUS
+.SH "Exit status"
 Zero indicates success. Nonzero indicates an error. Usage errors may
 return 1, 128, or 129; fatal repository errors return 128. Delegated commands
 return Git's status. Failure to execute Git may return 127.
-.SH SEE ALSO
+.SH "See also"
 .BR git (1),
 .BR git-config (1),
 .BR git-worktree (1)

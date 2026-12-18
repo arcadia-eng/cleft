@@ -1,28 +1,28 @@
-# Cleft documentation
+# Arcadia Source documentation
 
-Create Git worktrees that share unchanged disk blocks on macOS and Linux. Give each agent its own files, index and branch.
+Create Git worktrees that share unchanged disk blocks on macOS and Linux. Give each agent its own files, index and branch. The examples use the standalone command `src`. You can also run `arcadia source`.
 
 ## Essentials
 
-* [Getting started](getting-started.md) installs Cleft and walks through a checkout, fetch, edit and branch switch.
-* [Why Cleft](why-cleft.md) explains which work Git repeats when several agents use one repository.
-* [Architecture](architecture.md) maps the two binaries to the C23 source and shows where Cleft calls Git.
+* [Getting started](getting-started.md) installs Source and walks through a checkout, fetch, edit and branch switch.
+* [Why Source](why-source.md) explains which work Git repeats when several agents use one repository.
+* [Architecture](architecture.md) maps the two binaries to the C23 source and shows where Source calls Git.
 
 ## Core capabilities
 
-* [Worktrees](worktrees.md) explains how Cleft selects donor files, checks their contents and registers a checkout.
+* [Worktrees](worktrees.md) explains how Source selects donor files, checks their contents and registers a checkout.
 * [Includes and overlays](include-and-overlays.md) copies selected ignored files into a new or existing worktree.
 * [Deduplication and cleanup](dedupe-and-gc.md) shares blocks across existing checkouts and restores work from the attic.
 * [Fast fetch](fast-fetch.md) checks a remote branch tip before Git downloads objects.
 * [Shared fetches](shared-multi-agent-sync.md) explains when concurrent requests can use one result.
 * [Live status and diff](live-status-and-diff.md) tracks edits between commands and limits which paths Git compares.
-* [Copy-on-write switch](cow-switch.md) describes how Cleft replaces files when you change branches.
+* [Copy-on-write switch](cow-switch.md) describes how Source replaces files when you change branches.
 
 ## Guides and operations
 
 * [Git interoperability](git-interoperability.md) explains which files Git shares and when Git takes over a command.
 * [Configuration](configuration.md) covers Git settings, environment variables and command overrides.
-* [Hooks and wrappers](hooks-and-wrappers.md) connects tools that create worktrees to Cleft.
+* [Hooks and wrappers](hooks-and-wrappers.md) connects tools that create worktrees to Source.
 * [Multi-agent workflows](multi-agent-workflows.md) assigns branches, coordinates fetches and retires checkouts.
 * [Benchmarks](benchmarks.md) explains how to compare checkout time and disk use on the same revision.
 * [Troubleshooting](troubleshooting.md) helps diagnose fallback, locks and missing worktrees.

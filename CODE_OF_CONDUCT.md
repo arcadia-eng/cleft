@@ -1,6 +1,6 @@
 # Code of conduct
 
-Everyone is welcome to participate in Cleft's project spaces. Treat others
+Everyone is welcome to participate in Source's project spaces. Treat others
 with respect, discuss the work rather than the person, and give and receive
 constructive feedback.
 

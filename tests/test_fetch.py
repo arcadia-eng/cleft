@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 
-cleft = Path(sys.argv[1]).resolve()
+src = Path(sys.argv[1]).resolve()
 advertisements = 0
 requests = 0
 broken = False
@@ -56,7 +56,7 @@ class Upload(http.server.BaseHTTPRequestHandler):
 
 
 def fetch(repo):
-    output = subprocess.check_output([cleft, "-C", repo, "fetch", "--json", "-q", "origin", "main"], timeout=20)
+    output = subprocess.check_output([src, "-C", repo, "fetch", "--json", "-q", "origin", "main"], timeout=20)
     return json.loads(output)
 
 
@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     check(repo)
     head = repo / ".git" / "FETCH_HEAD"
     head.write_text("preserve")
-    subprocess.check_call([cleft, "-C", repo, "fetch", "--no-write-fetch-head", "--no-tags",
+    subprocess.check_call([src, "-C", repo, "fetch", "--no-write-fetch-head", "--no-tags",
                            "origin", "refs/heads/main"], timeout=20)
     assert head.read_text() == "preserve" and advertisements == 1 and requests == 2
     git(source, "commit", "--allow-empty", "-qm", "advance")
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
         threading.Timer(1, gate.set).start()
         waiters = sorted(end for shared, end in (f.result() for f in futures) if shared)
     assert len(waiters) == 9 and requests == 1
-    published = max(p.stat().st_mtime_ns for p in (repo / ".git/cleft/fetch").glob("*.result"))
+    published = max(p.stat().st_mtime_ns for p in (repo / ".git/source/fetch").glob("*.result"))
     starts = sum(json.loads(entry)["event"] == "start" for entry in trace.read_text().splitlines())
     print(f"Warm check: {warm['elapsed_ns'] / 1e6:.2f} ms; Git starts across warm check and batch: {starts}; "
           f"waiter ms from result mtime: {[(end - published) / 1e6 for end in waiters]}")
@@ -170,7 +170,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     git(trees[0], "config", "--worktree", "--unset", "remote.origin.tagOpt")
     assert fetch(trees[0])["outcome"] == "unchanged"
     broken = True
-    args = [cleft, "-C", repo, "fetch", "-q", "origin", "main"]
+    args = [src, "-C", repo, "fetch", "-q", "origin", "main"]
     assert subprocess.run(args, timeout=20).returncode == 1
     assert head.read_bytes() == b""
     broken = False

@@ -16,25 +16,25 @@
 #if defined(__linux__) && defined(__aarch64__) && !defined(__ARM_FEATURE_CRYPTO)
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
-#define CLEFT_ARM_RUNTIME 1
-#define CLEFT_SHA_TARGET __attribute__((target("+sha2")))
+#define SOURCE_ARM_RUNTIME 1
+#define SOURCE_SHA_TARGET __attribute__((target("+sha2")))
 #else
-#define CLEFT_ARM_RUNTIME 0
-#define CLEFT_SHA_TARGET
+#define SOURCE_ARM_RUNTIME 0
+#define SOURCE_SHA_TARGET
 #endif
 
-#if CLEFT_ARM_RUNTIME || (defined(__ARM_FEATURE_CRYPTO) && (defined(__aarch64__) || defined(_M_ARM64)))
+#if SOURCE_ARM_RUNTIME || (defined(__ARM_FEATURE_CRYPTO) && (defined(__aarch64__) || defined(_M_ARM64)))
 #include <arm_neon.h>
-#define CLEFT_HAS_ARM_CRYPTO 1
+#define SOURCE_HAS_ARM_CRYPTO 1
 #else
-#define CLEFT_HAS_ARM_CRYPTO 0
+#define SOURCE_HAS_ARM_CRYPTO 0
 #endif
 
 #if defined(__SHA__) && defined(__SSSE3__) && (defined(__x86_64__) || defined(__i386__))
 #include <immintrin.h>
-#define CLEFT_HAS_X86_SHA 1
+#define SOURCE_HAS_X86_SHA 1
 #else
-#define CLEFT_HAS_X86_SHA 0
+#define SOURCE_HAS_X86_SHA 0
 #endif
 
 static inline uint32_t rotl32(uint32_t x, unsigned n) {
@@ -124,7 +124,7 @@ static void sha1_compress_scalar(
     uint32_t w_local[80];
     uint32_t *w = trace != NULL ? trace->w : w_local;
     for (int i = 0; i < 16; i++) {
-        w[i] = cleft_get_be32(block + (size_t)i * 4);
+        w[i] = source_get_be32(block + (size_t)i * 4);
     }
     for (int i = 16; i < 80; i++) {
         w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -226,10 +226,10 @@ enum {
     SHA1_DC_II_2 = 3 * SHA1_DC_K_COUNT
 };
 
-uint64_t cleft_sha1_dc_mask(const uint32_t w[80]);
-const uint32_t *cleft_sha1_dc_schedule(int candidate, int *step);
+uint64_t source_sha1_dc_mask(const uint32_t w[80]);
+const uint32_t *source_sha1_dc_schedule(int candidate, int *step);
 
-uint64_t cleft_sha1_dc_mask(const uint32_t w[80]) {
+uint64_t source_sha1_dc_mask(const uint32_t w[80]) {
     uint32_t x[25];
     for (int t = 57; t < 77; t++) {
         x[t - 57] = w[t] ^ (w[t + 1] >> 5);
@@ -269,7 +269,7 @@ static const uint32_t *sha1_dc_schedule(int candidate, int *step) {
     return sha1_dm_ii_2 + (51 - k);
 }
 
-const uint32_t *cleft_sha1_dc_schedule(int candidate, int *step) {
+const uint32_t *source_sha1_dc_schedule(int candidate, int *step) {
     sha1_ensure_schedules();
     return sha1_dc_schedule(candidate, step);
 }
@@ -278,7 +278,7 @@ static bool sha1_dc_check_block(
     const uint32_t ihv_out[5],
     const sha1_dc_trace *trace
 ) {
-    uint64_t mask = cleft_sha1_dc_mask(trace->w);
+    uint64_t mask = source_sha1_dc_mask(trace->w);
     while (mask != 0) {
         int candidate = __builtin_ctzll(mask);
         mask &= mask - 1;
@@ -293,7 +293,7 @@ static bool sha1_dc_check_block(
     return false;
 }
 
-bool cleft_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]);
+bool source_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]);
 
 static bool sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]) {
     sha1_dc_trace trace;
@@ -301,13 +301,13 @@ static bool sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]) {
     return sha1_dc_check_block(state, &trace);
 }
 
-bool cleft_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]) {
+bool source_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]) {
     sha1_ensure_schedules();
     return sha1_dc_scalar(state, block);
 }
 
-#if CLEFT_HAS_ARM_CRYPTO
-static CLEFT_SHA_TARGET inline __attribute__((always_inline)) void sha1_rounds_arm(
+#if SOURCE_HAS_ARM_CRYPTO
+static SOURCE_SHA_TARGET inline __attribute__((always_inline)) void sha1_rounds_arm(
     uint32_t state[5], const uint8_t block[64], sha1_dc_trace *trace
 ) {
     uint32x4_t abcd = vld1q_u32(state);
@@ -354,16 +354,16 @@ static CLEFT_SHA_TARGET inline __attribute__((always_inline)) void sha1_rounds_a
     state[4] = e0;
 }
 
-static CLEFT_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t block[64]) {
+static SOURCE_SHA_TARGET void sha1_compress_arm(uint32_t state[5], const uint8_t block[64]) {
     sha1_rounds_arm(state, block, NULL);
 }
 
-static CLEFT_SHA_TARGET bool sha1_dc_arm(uint32_t state[5], const uint8_t block[64]) {
+static SOURCE_SHA_TARGET bool sha1_dc_arm(uint32_t state[5], const uint8_t block[64]) {
     sha1_dc_trace trace;
     sha1_rounds_arm(state, block, &trace);
     return sha1_dc_check_block(state, &trace);
 }
-#elif CLEFT_HAS_X86_SHA
+#elif SOURCE_HAS_X86_SHA
 static void sha1_compress_x86(uint32_t state[5], const uint8_t block[64]) {
     const __m128i shuf = _mm_set_epi64x(0x0001020304050607LL, 0x08090a0b0c0d0e0fLL);
     __m128i abcd = _mm_loadu_si128((const __m128i *)state);
@@ -514,17 +514,17 @@ static void sha1_compress_x86(uint32_t state[5], const uint8_t block[64]) {
 }
 #endif
 
-#if CLEFT_ARM_RUNTIME || (!CLEFT_HAS_ARM_CRYPTO && !CLEFT_HAS_X86_SHA)
+#if SOURCE_ARM_RUNTIME || (!SOURCE_HAS_ARM_CRYPTO && !SOURCE_HAS_X86_SHA)
 static void sha1_compress_plain(uint32_t state[5], const uint8_t block[64]) {
     sha1_compress_scalar(state, block, NULL);
 }
 #endif
 
-#if !CLEFT_HAS_ARM_CRYPTO || CLEFT_ARM_RUNTIME
+#if !SOURCE_HAS_ARM_CRYPTO || SOURCE_ARM_RUNTIME
 static void sha256_compress_scalar(uint32_t state[8], const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
-        w[i] = cleft_get_be32(block + (size_t)i * 4);
+        w[i] = source_get_be32(block + (size_t)i * 4);
     }
     for (int i = 16; i < 64; i++) {
         uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
@@ -571,8 +571,8 @@ static void sha256_compress_scalar(uint32_t state[8], const uint8_t block[64]) {
 
 #endif
 
-#if CLEFT_HAS_ARM_CRYPTO
-static CLEFT_SHA_TARGET void sha256_compress_arm(uint32_t state[8], const uint8_t block[64]) {
+#if SOURCE_HAS_ARM_CRYPTO
+static SOURCE_SHA_TARGET void sha256_compress_arm(uint32_t state[8], const uint8_t block[64]) {
     uint32x4_t s0 = vld1q_u32(state);
     uint32x4_t s1 = vld1q_u32(state + 4);
     uint32x4_t s0_save = s0;
@@ -602,29 +602,29 @@ static CLEFT_SHA_TARGET void sha256_compress_arm(uint32_t state[8], const uint8_
 }
 #endif
 
-#if CLEFT_ARM_RUNTIME
+#if SOURCE_ARM_RUNTIME
 typedef void (*compress_fn)(uint32_t *, const uint8_t *);
 
-static compress_fn select_compressor(cleft_hash_alg alg) {
+static compress_fn select_compressor(source_hash_alg alg) {
     unsigned long caps = getauxval(AT_HWCAP);
-    if (alg == CLEFT_HASH_SHA256) {
+    if (alg == SOURCE_HASH_SHA256) {
         return (caps & HWCAP_SHA2) != 0 ? sha256_compress_arm : sha256_compress_scalar;
     }
     return (caps & HWCAP_SHA1) != 0 ? sha1_compress_arm : sha1_compress_plain;
 }
 #endif
 
-static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
-#if CLEFT_ARM_RUNTIME
+static void hash_blocks(source_hash_ctx *ctx, const uint8_t *p, size_t count) {
+#if SOURCE_ARM_RUNTIME
     compress_fn compress = select_compressor(ctx->alg);
 #endif
     while (count != 0) {
         if (ctx->detect_collision) {
-#if CLEFT_ARM_RUNTIME
+#if SOURCE_ARM_RUNTIME
             bool found = compress == sha1_compress_arm
                 ? sha1_dc_arm(ctx->state, p)
                 : sha1_dc_scalar(ctx->state, p);
-#elif CLEFT_HAS_ARM_CRYPTO
+#elif SOURCE_HAS_ARM_CRYPTO
             bool found = sha1_dc_arm(ctx->state, p);
 #else
             bool found = sha1_dc_scalar(ctx->state, p);
@@ -633,22 +633,22 @@ static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
                 ctx->collision_found = true;
             }
         } else {
-#if CLEFT_ARM_RUNTIME
+#if SOURCE_ARM_RUNTIME
             compress(ctx->state, p);
-#elif CLEFT_HAS_ARM_CRYPTO
-            if (ctx->alg == CLEFT_HASH_SHA256) {
+#elif SOURCE_HAS_ARM_CRYPTO
+            if (ctx->alg == SOURCE_HASH_SHA256) {
                 sha256_compress_arm(ctx->state, p);
             } else {
                 sha1_compress_arm(ctx->state, p);
             }
-#elif CLEFT_HAS_X86_SHA
-            if (ctx->alg == CLEFT_HASH_SHA256) {
+#elif SOURCE_HAS_X86_SHA
+            if (ctx->alg == SOURCE_HASH_SHA256) {
                 sha256_compress_scalar(ctx->state, p);
             } else {
                 sha1_compress_x86(ctx->state, p);
             }
 #else
-            if (ctx->alg == CLEFT_HASH_SHA256) {
+            if (ctx->alg == SOURCE_HASH_SHA256) {
                 sha256_compress_scalar(ctx->state, p);
             } else {
                 sha1_compress_plain(ctx->state, p);
@@ -660,7 +660,7 @@ static void hash_blocks(cleft_hash_ctx *ctx, const uint8_t *p, size_t count) {
     }
 }
 
-void cleft_hash_init(cleft_hash_ctx *ctx, cleft_hash_alg alg, bool detect_collision) {
+void source_hash_init(source_hash_ctx *ctx, source_hash_alg alg, bool detect_collision) {
     static const uint32_t k_iv[13] = {
         0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u,
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -668,15 +668,15 @@ void cleft_hash_init(cleft_hash_ctx *ctx, cleft_hash_alg alg, bool detect_collis
     };
     memset(ctx, 0, sizeof(*ctx));
     ctx->alg = alg;
-    ctx->detect_collision = detect_collision && alg == CLEFT_HASH_SHA1;
+    ctx->detect_collision = detect_collision && alg == SOURCE_HASH_SHA1;
     if (ctx->detect_collision) {
         sha1_ensure_schedules();
     }
-    bool s256 = alg == CLEFT_HASH_SHA256;
+    bool s256 = alg == SOURCE_HASH_SHA256;
     memcpy(ctx->state, k_iv + (s256 ? 5 : 0), (s256 ? 8u : 5u) * sizeof(uint32_t));
 }
 
-void cleft_hash_update(cleft_hash_ctx *ctx, const void *data, size_t len) {
+void source_hash_update(source_hash_ctx *ctx, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     ctx->total_len += (uint64_t)len;
     while (len > 0) {
@@ -702,7 +702,7 @@ void cleft_hash_update(cleft_hash_ctx *ctx, const void *data, size_t len) {
     }
 }
 
-int cleft_hash_final(cleft_hash_ctx *ctx, cleft_oid *out) {
+int source_hash_final(source_hash_ctx *ctx, source_oid *out) {
     uint64_t total_bits = ctx->total_len * 8u;
     ctx->buf[ctx->buf_len++] = 0x80u;
     if (ctx->buf_len > 56) {
@@ -715,23 +715,23 @@ int cleft_hash_final(cleft_hash_ctx *ctx, cleft_oid *out) {
     if (ctx->buf_len < 56) {
         memset(ctx->buf + ctx->buf_len, 0, 56 - ctx->buf_len);
     }
-    cleft_put_be64(ctx->buf + 56, total_bits);
+    source_put_be64(ctx->buf + 56, total_bits);
     hash_blocks(ctx, ctx->buf, 1);
 
     memset(out, 0, sizeof(*out));
-    size_t words = ctx->alg == CLEFT_HASH_SHA256 ? 8 : 5;
+    size_t words = ctx->alg == SOURCE_HASH_SHA256 ? 8 : 5;
     out->len = (uint8_t)(words * 4);
     for (size_t i = 0; i < words; i++) {
-        cleft_put_be32(out->bytes + i * 4, ctx->state[i]);
+        source_put_be32(out->bytes + i * 4, ctx->state[i]);
     }
-    return ctx->collision_found ? CLEFT_ERR_FORMAT : CLEFT_OK;
+    return ctx->collision_found ? SOURCE_ERR_FORMAT : SOURCE_OK;
 }
 
-static __attribute__((noinline)) int hash_init_git_hdr(cleft_hash_ctx *ctx, cleft_hash_alg alg, const char *type, uint64_t size, bool detect_collision) {
-    cleft_hash_init(ctx, alg, detect_collision);
+static __attribute__((noinline)) int hash_init_git_hdr(source_hash_ctx *ctx, source_hash_alg alg, const char *type, uint64_t size, bool detect_collision) {
+    source_hash_init(ctx, alg, detect_collision);
     int hlen = snprintf((char *)ctx->buf, sizeof(ctx->buf), "%s %llu", type, (unsigned long long)size);
     if (hlen < 0 || (size_t)hlen >= sizeof(ctx->buf)) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     ctx->buf_len = (size_t)hlen + 1;
     ctx->total_len = ctx->buf_len;
@@ -739,33 +739,33 @@ static __attribute__((noinline)) int hash_init_git_hdr(cleft_hash_ctx *ctx, clef
         hash_blocks(ctx, ctx->buf, 1);
         ctx->buf_len = 0;
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
-int cleft_hash_git_object(cleft_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, cleft_oid *out) {
-    cleft_hash_ctx ctx;
+int source_hash_git_object(source_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, source_oid *out) {
+    source_hash_ctx ctx;
     if (type != NULL) {
         int rc = hash_init_git_hdr(&ctx, alg, type, (uint64_t)len, detect_collision);
-        if (rc != CLEFT_OK) {
+        if (rc != SOURCE_OK) {
             return rc;
         }
     } else {
-        cleft_hash_init(&ctx, alg, false);
+        source_hash_init(&ctx, alg, false);
     }
     if (len > 0) {
-        cleft_hash_update(&ctx, data, len);
+        source_hash_update(&ctx, data, len);
     }
-    return cleft_hash_final(&ctx, out);
+    return source_hash_final(&ctx, out);
 }
 
-int cleft_hash_buffer(cleft_hash_alg alg, const void *data, size_t len, cleft_oid *out) {
-    return cleft_hash_git_object(alg, NULL, data, len, false, out);
+int source_hash_buffer(source_hash_alg alg, const void *data, size_t len, source_oid *out) {
+    return source_hash_git_object(alg, NULL, data, len, false, out);
 }
 
-int cleft_hash_file_as_blob(cleft_hash_alg alg, int fd, uint64_t size, bool detect_collision, cleft_oid *out) {
-    cleft_hash_ctx ctx;
+int source_hash_file_as_blob(source_hash_alg alg, int fd, uint64_t size, bool detect_collision, source_oid *out) {
+    source_hash_ctx ctx;
     int rc = hash_init_git_hdr(&ctx, alg, "blob", size, detect_collision);
-    if (rc != CLEFT_OK) {
+    if (rc != SOURCE_OK) {
         return rc;
     }
     uint8_t buf[65536];
@@ -776,16 +776,16 @@ int cleft_hash_file_as_blob(cleft_hash_alg alg, int fd, uint64_t size, bool dete
             if (errno == EINTR) {
                 continue;
             }
-            return CLEFT_ERR_IO;
+            return SOURCE_ERR_IO;
         }
         if (r == 0) {
             break;
         }
-        cleft_hash_update(&ctx, buf, (size_t)r);
+        source_hash_update(&ctx, buf, (size_t)r);
         seen += (uint64_t)r;
     }
     if (seen != size) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
-    return cleft_hash_final(&ctx, out);
+    return source_hash_final(&ctx, out);
 }

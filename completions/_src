@@ -1,4 +1,4 @@
-#compdef cleft git-cleft
+#compdef src git-src
 
 local i=2
 while (( i < CURRENT )) && [[ $words[i] == -C ]]; do

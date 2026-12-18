@@ -1,5 +1,5 @@
-#ifndef CLEFT_H
-#define CLEFT_H
+#ifndef SOURCE_H
+#define SOURCE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -7,58 +7,58 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define CLEFT_VERSION "0.2.2"
-#define CLEFT_OID_MAX_RAWSZ 32
-#define CLEFT_OID_MAX_HEXSZ 64
-#define CLEFT_OID_SHA1_RAWSZ 20
-#define CLEFT_OID_SHA256_RAWSZ 32
-#define CLEFT_PATH_MAX 4096
+#define SOURCE_VERSION "0.2.2"
+#define SOURCE_OID_MAX_RAWSZ 32
+#define SOURCE_OID_MAX_HEXSZ 64
+#define SOURCE_OID_SHA1_RAWSZ 20
+#define SOURCE_OID_SHA256_RAWSZ 32
+#define SOURCE_PATH_MAX 4096
 
 typedef enum {
-    CLEFT_HASH_SHA1 = 1,
-    CLEFT_HASH_SHA256 = 2
-} cleft_hash_alg;
+    SOURCE_HASH_SHA1 = 1,
+    SOURCE_HASH_SHA256 = 2
+} source_hash_alg;
 
 typedef struct {
-    uint8_t bytes[CLEFT_OID_MAX_RAWSZ];
+    uint8_t bytes[SOURCE_OID_MAX_RAWSZ];
     uint8_t len;
-} cleft_oid;
+} source_oid;
 
 typedef enum {
-    CLEFT_OK = 0,
-    CLEFT_ERR_GENERIC = -1,
-    CLEFT_ERR_NOMEM = -2,
-    CLEFT_ERR_IO = -3,
-    CLEFT_ERR_FORMAT = -4,
-    CLEFT_ERR_NOTFOUND = -5,
-    CLEFT_ERR_UNSUPPORTED = -6,
-    CLEFT_ERR_EXISTS = -7,
-    CLEFT_ERR_FALLBACK = -8,
-    CLEFT_ERR_SIGNAL = -9
-} cleft_err;
+    SOURCE_OK = 0,
+    SOURCE_ERR_GENERIC = -1,
+    SOURCE_ERR_NOMEM = -2,
+    SOURCE_ERR_IO = -3,
+    SOURCE_ERR_FORMAT = -4,
+    SOURCE_ERR_NOTFOUND = -5,
+    SOURCE_ERR_UNSUPPORTED = -6,
+    SOURCE_ERR_EXISTS = -7,
+    SOURCE_ERR_FALLBACK = -8,
+    SOURCE_ERR_SIGNAL = -9
+} source_err;
 
 typedef enum {
-    CLEFT_VERIFY_STAT = 0,
-    CLEFT_VERIFY_HASH = 1
-} cleft_verify_mode;
+    SOURCE_VERIFY_STAT = 0,
+    SOURCE_VERIFY_HASH = 1
+} source_verify_mode;
 
 typedef struct {
     char *data;
     size_t len;
     size_t cap;
-} cleft_buf;
+} source_buf;
 
-typedef struct cleft_arena_block {
-    struct cleft_arena_block *next;
+typedef struct source_arena_block {
+    struct source_arena_block *next;
     size_t used;
     size_t cap;
     uint8_t data[];
-} cleft_arena_block;
+} source_arena_block;
 
 typedef struct {
-    cleft_arena_block *head;
+    source_arena_block *head;
     size_t default_block_size;
-} cleft_arena;
+} source_arena;
 
 typedef struct {
     int index_version;
@@ -82,11 +82,11 @@ typedef struct {
     bool has_config_hooks;
     bool has_content_filter;
     bool has_promisor;
-    cleft_hash_alg hash_alg;
-    char hooks_path[CLEFT_PATH_MAX];
-    char attributes_file[CLEFT_PATH_MAX];
-    char excludes_file[CLEFT_PATH_MAX];
-} cleft_config;
+    source_hash_alg hash_alg;
+    char hooks_path[SOURCE_PATH_MAX];
+    char attributes_file[SOURCE_PATH_MAX];
+    char excludes_file[SOURCE_PATH_MAX];
+} source_config;
 
 typedef struct {
     const char *dest_path;
@@ -108,10 +108,10 @@ typedef struct {
     bool require_cow;
     bool json_output;
     int index_version_override;
-    cleft_verify_mode verify_mode;
+    source_verify_mode verify_mode;
     int orig_argc;
     char **orig_argv;
-} cleft_add_opts;
+} source_add_opts;
 
 typedef struct {
     uint64_t cloned_files;
@@ -132,14 +132,14 @@ typedef struct {
     double ms_index;
     double ms_total;
     char fallback_reason[256];
-} cleft_stats;
+} source_stats;
 
-static inline size_t cleft_oid_rawsz(cleft_hash_alg alg) {
-    return alg == CLEFT_HASH_SHA256 ? CLEFT_OID_SHA256_RAWSZ : CLEFT_OID_SHA1_RAWSZ;
+static inline size_t source_oid_rawsz(source_hash_alg alg) {
+    return alg == SOURCE_HASH_SHA256 ? SOURCE_OID_SHA256_RAWSZ : SOURCE_OID_SHA1_RAWSZ;
 }
 
-static inline size_t cleft_oid_hexsz(cleft_hash_alg alg) {
-    return cleft_oid_rawsz(alg) * 2;
+static inline size_t source_oid_hexsz(source_hash_alg alg) {
+    return source_oid_rawsz(alg) * 2;
 }
 
 #endif

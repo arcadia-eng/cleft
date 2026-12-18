@@ -50,7 +50,7 @@ static const char *linux_fs_name(unsigned long magic) {
 }
 
 static bool allow_copy_fallback_env(void) {
-    const char *v = getenv("CLEFT_ALLOW_COPY_FALLBACK");
+    const char *v = getenv("SOURCE_ALLOW_COPY_FALLBACK");
     return v != NULL && strcmp(v, "1") == 0;
 }
 
@@ -68,7 +68,7 @@ static int copy_fd_all(int sfd, int dfd, off_t total_size) {
             if (errno == EXDEV || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL) {
                 uint8_t buf[65536];
                 if (lseek(sfd, off_in, SEEK_SET) < 0 || lseek(dfd, off_out, SEEK_SET) < 0) {
-                    return CLEFT_ERR_IO;
+                    return SOURCE_ERR_IO;
                 }
                 while (rem > 0) {
                     size_t want = (size_t)(rem > (off_t)sizeof(buf) ? (off_t)sizeof(buf) : rem);
@@ -77,26 +77,26 @@ static int copy_fd_all(int sfd, int dfd, off_t total_size) {
                         if (errno == EINTR) {
                             continue;
                         }
-                        return CLEFT_ERR_IO;
+                        return SOURCE_ERR_IO;
                     }
                     if (r == 0) {
-                        return CLEFT_ERR_IO;
+                        return SOURCE_ERR_IO;
                     }
-                    if (cleft_write_all(dfd, buf, (size_t)r) != CLEFT_OK) {
-                        return CLEFT_ERR_IO;
+                    if (source_write_all(dfd, buf, (size_t)r) != SOURCE_OK) {
+                        return SOURCE_ERR_IO;
                     }
                     rem -= r;
                 }
-                return CLEFT_OK;
+                return SOURCE_OK;
             }
-            return CLEFT_ERR_IO;
+            return SOURCE_ERR_IO;
         }
         if (n == 0) {
-            return CLEFT_ERR_IO;
+            return SOURCE_ERR_IO;
         }
         rem -= n;
     }
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
 static bool probe_fiemap_shared(int fd) {
@@ -174,7 +174,7 @@ static int open_beneath_dir(int root_fd, const char *rel_dir, bool *use_openat2)
     return cur;
 }
 
-static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool diagnostics, cleft_cow_probe_result *out) {
+static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool diagnostics, source_cow_probe_result *out) {
     memset(out, 0, sizeof(*out));
     out->case_sensitive = true;
     if (diagnostics) {
@@ -195,39 +195,39 @@ static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool 
     struct stat st_dest;
     if (stat(donor_dir, &st_donor) != 0 || stat(dest_parent_dir, &st_dest) != 0) {
         snprintf(out->detail, sizeof(out->detail), "stat failed");
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     if (st_donor.st_dev != st_dest.st_dev) {
         snprintf(out->detail, sizeof(out->detail), "cross-device (EXDEV)");
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
 
-    char src_tmp[CLEFT_PATH_MAX];
-    char dst_tmp[CLEFT_PATH_MAX];
+    char src_tmp[SOURCE_PATH_MAX];
+    char dst_tmp[SOURCE_PATH_MAX];
     long pid = (long)getpid();
-    int n1 = snprintf(src_tmp, sizeof(src_tmp), "%s/.cleft-probe-src-%ld", donor_dir, pid);
-    int n2 = snprintf(dst_tmp, sizeof(dst_tmp), "%s/.cleft-probe-dst-%ld", dest_parent_dir, pid);
+    int n1 = snprintf(src_tmp, sizeof(src_tmp), "%s/.source-probe-src-%ld", donor_dir, pid);
+    int n2 = snprintf(dst_tmp, sizeof(dst_tmp), "%s/.source-probe-dst-%ld", dest_parent_dir, pid);
     if (n1 < 0 || (size_t)n1 >= sizeof(src_tmp) || n2 < 0 || (size_t)n2 >= sizeof(dst_tmp)) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     int sfd = open(src_tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (sfd < 0) {
         snprintf(out->detail, sizeof(out->detail), "cannot create probe file in donor");
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     uint8_t block[16384];
     memset(block, 0x5a, sizeof(block));
-    if (cleft_write_all(sfd, block, sizeof(block)) != CLEFT_OK) {
+    if (source_write_all(sfd, block, sizeof(block)) != SOURCE_OK) {
         close(sfd);
         unlink(src_tmp);
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     int dfd = open(dst_tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (dfd < 0) {
         close(sfd);
         unlink(src_tmp);
         snprintf(out->detail, sizeof(out->detail), "cannot create probe file in destination");
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     int irc = ioctl(dfd, FICLONE, sfd);
     int saved_err = errno;
@@ -247,89 +247,89 @@ static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool 
     close(sfd);
     unlink(dst_tmp);
     unlink(src_tmp);
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
-int cleft_cow_probe(const char *donor_dir, const char *dest_parent_dir, cleft_cow_probe_result *out) {
+int source_cow_probe(const char *donor_dir, const char *dest_parent_dir, source_cow_probe_result *out) {
     return probe_linux(donor_dir, dest_parent_dir, true, out);
 }
 
-int cleft_cow_probe_add(const char *donor_dir, const char *dest_parent_dir, cleft_cow_probe_result *out) {
+int source_cow_probe_add(const char *donor_dir, const char *dest_parent_dir, source_cow_probe_result *out) {
     return probe_linux(donor_dir, dest_parent_dir, false, out);
 }
 
 static int clone_regular_at(int src_parent, const char *src_path, int dst_parent, const char *dst_path, const mode_t *mode) {
     int sfd = openat(src_parent, src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (sfd < 0) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
     struct stat st;
     if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(sfd);
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
     int dfd = openat(dst_parent, dst_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                      mode != NULL ? *mode : st.st_mode & 0777u);
     if (dfd < 0) {
         close(sfd);
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
-    int rc = CLEFT_OK;
+    int rc = SOURCE_OK;
     if (st.st_size > 0 && ioctl(dfd, FICLONE, sfd) != 0) {
         rc = copy_fd_all(sfd, dfd, st.st_size);
     }
     close(dfd);
     close(sfd);
-    if (rc != CLEFT_OK && mode != NULL) {
+    if (rc != SOURCE_OK && mode != NULL) {
         unlinkat(dst_parent, dst_path, 0);
     }
     return rc;
 }
 
-int cleft_cow_clone_file_simple(const char *src_path, const char *dst_path, mode_t mode) {
+int source_cow_clone_file_simple(const char *src_path, const char *dst_path, mode_t mode) {
     return clone_regular_at(AT_FDCWD, src_path, AT_FDCWD, dst_path, &mode);
 }
 
 static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, const char *dst_name) {
     struct stat st;
     if (fstatat(src_parent, src_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
     if (S_ISLNK(st.st_mode)) {
-        char target[CLEFT_PATH_MAX];
+        char target[SOURCE_PATH_MAX];
         ssize_t n = readlinkat(src_parent, src_name, target, sizeof(target) - 1);
         if (n < 0) {
-            return CLEFT_ERR_IO;
+            return SOURCE_ERR_IO;
         }
         target[n] = '\0';
-        return symlinkat(target, dst_parent, dst_name) == 0 ? CLEFT_OK : CLEFT_ERR_IO;
+        return symlinkat(target, dst_parent, dst_name) == 0 ? SOURCE_OK : SOURCE_ERR_IO;
     }
     if (S_ISREG(st.st_mode)) {
         return clone_regular_at(src_parent, src_name, dst_parent, dst_name, NULL);
     }
     if (!S_ISDIR(st.st_mode)) {
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     if (mkdirat(dst_parent, dst_name, st.st_mode & 0777u) != 0 && errno != EEXIST) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
-    DIR *d = cleft_opendir_at(src_parent, src_name);
+    DIR *d = source_opendir_at(src_parent, src_name);
     if (d == NULL) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
     int ddir = openat(dst_parent, dst_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (ddir < 0) {
         closedir(d);
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
     struct dirent *ent;
-    int rc = CLEFT_OK;
+    int rc = SOURCE_OK;
     while ((ent = readdir(d)) != NULL) {
-        if (cleft_is_dot_dir(ent->d_name)) {
+        if (source_is_dot_dir(ent->d_name)) {
             continue;
         }
         rc = clone_tree_rec(dirfd(d), ent->d_name, ddir, ent->d_name);
-        if (rc != CLEFT_OK) {
+        if (rc != SOURCE_OK) {
             break;
         }
     }
@@ -338,10 +338,10 @@ static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, 
     return rc;
 }
 
-int cleft_cow_clone_tree_simple(const char *src_path, const char *dst_path) {
-    char dst_parent[CLEFT_PATH_MAX];
-    if (cleft_path_dirname(dst_path, dst_parent, sizeof(dst_parent)) == CLEFT_OK) {
-        (void)cleft_mkdir_p(dst_parent, 0777);
+int source_cow_clone_tree_simple(const char *src_path, const char *dst_path) {
+    char dst_parent[SOURCE_PATH_MAX];
+    if (source_path_dirname(dst_path, dst_parent, sizeof(dst_parent)) == SOURCE_OK) {
+        (void)source_mkdir_p(dst_parent, 0777);
     }
     return clone_tree_rec(AT_FDCWD, src_path, AT_FDCWD, dst_path);
 }
@@ -402,7 +402,7 @@ static int dirfd_lru_get(dirfd_lru *c, int root_id, int root_fd, const char *rel
             victim = i;
         }
     }
-    char dir_z[CLEFT_PATH_MAX];
+    char dir_z[SOURCE_PATH_MAX];
     if (dir_len >= sizeof(dir_z)) {
         return -1;
     }
@@ -435,7 +435,7 @@ static int dir_item_cmp(const void *va, const void *vb) {
     if (a->depth != b->depth) {
         return a->depth < b->depth ? -1 : 1;
     }
-    return cleft_plan_sort_cmp_paths(a->path, a->len, b->path, b->len);
+    return source_plan_sort_cmp_paths(a->path, a->len, b->path, b->len);
 }
 
 typedef struct {
@@ -472,7 +472,7 @@ static void *mkdir_worker(void *arg) {
             base = slash + 1;
         }
         if (pfd < 0 || (mkdirat(pfd, base, 0777) != 0 && errno != EEXIST)) {
-            __atomic_store_n(&ctx->err, CLEFT_ERR_IO, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctx->err, SOURCE_ERR_IO, __ATOMIC_RELEASE);
             break;
         }
     }
@@ -480,22 +480,22 @@ static void *mkdir_worker(void *arg) {
     return NULL;
 }
 
-static int create_dirs_bfs(int dst_root_fd, const cleft_plan *plan, int nthreads, int lru_cap) {
+static int create_dirs_bfs(int dst_root_fd, const source_plan *plan, int nthreads, int lru_cap) {
     size_t cap = 0;
     size_t cnt = 0;
     dir_item *items = NULL;
-    cleft_arena arena;
-    cleft_arena_init(&arena, 65536);
+    source_arena arena;
+    source_arena_init(&arena, 65536);
 
     const char *last_dir = NULL;
     size_t last_dir_len = 0;
 
     for (size_t i = 0; i < plan->count; i++) {
-        const cleft_target_entry *te = &plan->entries[i];
-        if (te->action == CLEFT_ACT_SKIP_SPARSE) {
+        const source_target_entry *te = &plan->entries[i];
+        if (te->action == SOURCE_ACT_SKIP_SPARSE) {
             continue;
         }
-        size_t target_dlen = te->action == CLEFT_ACT_GITLINK ? te->path_len : te->dir_len;
+        size_t target_dlen = te->action == SOURCE_ACT_GITLINK ? te->path_len : te->dir_len;
         if (target_dlen == 0) {
             continue;
         }
@@ -511,16 +511,16 @@ static int create_dirs_bfs(int dst_root_fd, const cleft_plan *plan, int nthreads
             while (pos < target_dlen && te->path[pos] != '/') {
                 pos++;
             }
-            if (!cleft_vec_grow((void **)&items, &cap, cnt + 1, sizeof(*items), 256)) {
+            if (!source_vec_grow((void **)&items, &cap, cnt + 1, sizeof(*items), 256)) {
                 free(items);
-                cleft_arena_free(&arena);
-                return CLEFT_ERR_NOMEM;
+                source_arena_free(&arena);
+                return SOURCE_ERR_NOMEM;
             }
-            char *s = cleft_arena_strndup(&arena, te->path, pos);
+            char *s = source_arena_strndup(&arena, te->path, pos);
             if (s == NULL) {
                 free(items);
-                cleft_arena_free(&arena);
-                return CLEFT_ERR_NOMEM;
+                source_arena_free(&arena);
+                return SOURCE_ERR_NOMEM;
             }
             items[cnt++] = (dir_item){s, pos, ++depth};
             if (pos < target_dlen) {
@@ -531,8 +531,8 @@ static int create_dirs_bfs(int dst_root_fd, const cleft_plan *plan, int nthreads
 
     if (cnt == 0) {
         free(items);
-        cleft_arena_free(&arena);
-        return CLEFT_OK;
+        source_arena_free(&arena);
+        return SOURCE_OK;
     }
 
     qsort(items, cnt, sizeof(dir_item), dir_item_cmp);
@@ -544,9 +544,9 @@ static int create_dirs_bfs(int dst_root_fd, const cleft_plan *plan, int nthreads
         }
     }
 
-    int rc = CLEFT_OK;
+    int rc = SOURCE_OK;
     size_t idx = 0;
-    while (idx < uniq && rc == CLEFT_OK) {
+    while (idx < uniq && rc == SOURCE_OK) {
         int depth = items[idx].depth;
         size_t end = idx + 1;
         while (end < uniq && items[end].depth == depth) {
@@ -559,7 +559,7 @@ static int create_dirs_bfs(int dst_root_fd, const cleft_plan *plan, int nthreads
         mctx.dirs = items;
         mctx.end = end;
         mctx.next_idx = idx;
-        mctx.err = CLEFT_OK;
+        mctx.err = SOURCE_OK;
         if (level_n < 48 || nthreads <= 1) {
             mkdir_worker(&mctx);
         } else {
@@ -583,7 +583,7 @@ static int create_dirs_bfs(int dst_root_fd, const cleft_plan *plan, int nthreads
     }
 
     free(items);
-    cleft_arena_free(&arena);
+    source_arena_free(&arena);
     return rc;
 }
 
@@ -593,14 +593,14 @@ typedef struct {
 } work_chunk;
 
 typedef struct {
-    const cleft_config *cfg;
-    const cleft_add_opts *opts;
-    cleft_odb *odb;
+    const source_config *cfg;
+    const source_add_opts *opts;
+    source_odb *odb;
     size_t donor_count;
     int *donor_root_fds;
     int dst_root_fd;
     int lru_cap;
-    cleft_plan *plan;
+    source_plan *plan;
     const size_t *dedup_master;
     const work_chunk *chunks;
     size_t chunk_count;
@@ -611,7 +611,7 @@ typedef struct {
 
 typedef struct {
     linux_pool_ctx *pool;
-    cleft_stats local_stats;
+    source_stats local_stats;
 } linux_worker_arg;
 
 static bool stat_same_toctou(const struct stat *a, const struct stat *b) {
@@ -624,37 +624,37 @@ static bool stat_same_toctou(const struct stat *a, const struct stat *b) {
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
-static int materialize_blob_at(cleft_odb *odb, int dst_dirfd, const char *base, cleft_target_entry *te, cleft_stats *st) {
+static int materialize_blob_at(source_odb *odb, int dst_dirfd, const char *base, source_target_entry *te, source_stats *st) {
     int rc = write_odb_entry_at(odb, dst_dirfd, base, te, false);
-    if (rc == CLEFT_OK) {
+    if (rc == SOURCE_OK) {
         te->materialized = true;
         st->materialized_files++;
     }
     return rc;
 }
 
-static int verify_cloned_fd(int fd, uint64_t size, cleft_hash_alg alg, const cleft_oid *want_oid) {
+static int verify_cloned_fd(int fd, uint64_t size, source_hash_alg alg, const source_oid *want_oid) {
     if (lseek(fd, 0, SEEK_SET) != 0) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
-    cleft_oid got;
-    int rc = cleft_hash_file_as_blob(alg, fd, size, true, &got);
-    if (rc != CLEFT_OK) {
+    source_oid got;
+    int rc = source_hash_file_as_blob(alg, fd, size, true, &got);
+    if (rc != SOURCE_OK) {
         return rc;
     }
-    return cleft_oid_eq(&got, want_oid) ? CLEFT_OK : CLEFT_ERR_FORMAT;
+    return source_oid_eq(&got, want_oid) ? SOURCE_OK : SOURCE_ERR_FORMAT;
 }
 
 static int materialize_symlink_at(
-    const cleft_config *cfg,
-    cleft_odb *odb,
+    const source_config *cfg,
+    source_odb *odb,
     int dst_dirfd,
     const char *base,
-    cleft_target_entry *te,
-    cleft_stats *st
+    source_target_entry *te,
+    source_stats *st
 ) {
     int rc = write_odb_entry_at(odb, dst_dirfd, base, te, cfg->symlinks);
-    if (rc == CLEFT_OK) {
+    if (rc == SOURCE_OK) {
         st->symlink_files++;
     }
     return rc;
@@ -663,42 +663,42 @@ static int materialize_symlink_at(
 static int process_linux_entry(
     linux_pool_ctx *pool,
     dirfd_lru *lru,
-    cleft_target_entry *te,
-    cleft_stats *st
+    source_target_entry *te,
+    source_stats *st
 ) {
     const char *base = te->dir_len > 0 ? te->path + te->dir_len + 1 : te->path;
     int dst_dirfd = dirfd_lru_get(lru, 0, pool->dst_root_fd, te->path, te->dir_len);
     if (dst_dirfd < 0) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
 
-    if (te->action == CLEFT_ACT_GITLINK) {
+    if (te->action == SOURCE_ACT_GITLINK) {
         if (fstatat(dst_dirfd, base, &te->out_stat, AT_SYMLINK_NOFOLLOW) == 0) {
             te->out_stat.st_size = 0;
             te->has_stat = true;
         }
         st->gitlink_entries++;
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
 
-    if (te->action == CLEFT_ACT_SYMLINK) {
+    if (te->action == SOURCE_ACT_SYMLINK) {
         return materialize_symlink_at(pool->cfg, pool->odb, dst_dirfd, base, te, st);
     }
 
-    if (te->action == CLEFT_ACT_CLONE_PATH || te->action == CLEFT_ACT_CLONE_OID) {
-        const cleft_index_entry *de = te->donor_entry;
+    if (te->action == SOURCE_ACT_CLONE_PATH || te->action == SOURCE_ACT_CLONE_OID) {
+        const source_index_entry *de = te->donor_entry;
         mode_t mode = te->mode == 0100755u ? 0777 : 0666;
-        if (de != NULL && de->file_size == 0 && cleft_oid_is_empty_blob(&te->oid)) {
+        if (de != NULL && de->file_size == 0 && source_oid_is_empty_blob(&te->oid)) {
             int dfd = openat(dst_dirfd, base, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
             if (dfd < 0) {
-                return CLEFT_ERR_IO;
+                return SOURCE_ERR_IO;
             }
             if (fstat(dfd, &te->out_stat) == 0) {
                 te->has_stat = true;
             }
             close(dfd);
             st->zero_byte_files++;
-            return CLEFT_OK;
+            return SOURCE_OK;
         }
         if (de != NULL && te->donor_wt_idx < pool->donor_count && pool->donor_root_fds[te->donor_wt_idx] >= 0) {
             size_t d_dirlen = 0;
@@ -715,8 +715,8 @@ static int process_linux_entry(
                 if (sfd >= 0) {
                     struct stat st_before;
                     if (fstat(sfd, &st_before) == 0 &&
-                        cleft_index_entry_matches_stat(de, &st_before, pool->cfg->trust_ctime, pool->cfg->file_mode)) {
-                        bool verify = pool->opts->verify_mode == CLEFT_VERIFY_HASH || te->verify_donor;
+                        source_index_entry_matches_stat(de, &st_before, pool->cfg->trust_ctime, pool->cfg->file_mode)) {
+                        bool verify = pool->opts->verify_mode == SOURCE_VERIFY_HASH || te->verify_donor;
                         int dflags = (verify ? O_RDWR : O_WRONLY) |
                                      O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
                         int dfd = openat(dst_dirfd, base, dflags, mode);
@@ -726,7 +726,7 @@ static int process_linux_entry(
                                 cloned_ok = true;
                             } else if ((errno == EOPNOTSUPP || errno == EINVAL) &&
                                        (st_before.st_size <= 16384 || allow_copy_fallback_env())) {
-                                if (copy_fd_all(sfd, dfd, st_before.st_size) == CLEFT_OK) {
+                                if (copy_fd_all(sfd, dfd, st_before.st_size) == SOURCE_OK) {
                                     cloned_ok = true;
                                 }
                             }
@@ -735,7 +735,7 @@ static int process_linux_entry(
                                 if (fstat(sfd, &st_after) == 0 && stat_same_toctou(&st_before, &st_after)) {
                                     bool hash_ok = true;
                                     if (verify) {
-                                        hash_ok = verify_cloned_fd(dfd, (uint64_t)st_before.st_size, pool->cfg->hash_alg, &te->oid) == CLEFT_OK;
+                                        hash_ok = verify_cloned_fd(dfd, (uint64_t)st_before.st_size, pool->cfg->hash_alg, &te->oid) == SOURCE_OK;
                                     }
                                     if (hash_ok) {
                                         struct timespec ts[2];
@@ -748,10 +748,10 @@ static int process_linux_entry(
                                         close(dfd);
                                         close(sfd);
                                         st->cloned_files++;
-                                        if (te->action == CLEFT_ACT_CLONE_OID) {
+                                        if (te->action == SOURCE_ACT_CLONE_OID) {
                                             st->oid_donor_matches++;
                                         }
-                                        return CLEFT_OK;
+                                        return SOURCE_OK;
                                     }
                                 }
                             }
@@ -776,10 +776,10 @@ static void *linux_pool_worker(void *arg) {
 
     for (;;) {
         if (pool->cancel_flag != NULL && *pool->cancel_flag != 0) {
-            __atomic_store_n(&pool->err, CLEFT_ERR_SIGNAL, __ATOMIC_RELEASE);
+            __atomic_store_n(&pool->err, SOURCE_ERR_SIGNAL, __ATOMIC_RELEASE);
             break;
         }
-        if (__atomic_load_n(&pool->err, __ATOMIC_ACQUIRE) != CLEFT_OK) {
+        if (__atomic_load_n(&pool->err, __ATOMIC_ACQUIRE) != SOURCE_OK) {
             break;
         }
         size_t ci = __atomic_fetch_add(&pool->next_chunk, 1, __ATOMIC_RELAXED);
@@ -788,12 +788,12 @@ static void *linux_pool_worker(void *arg) {
         }
         const work_chunk *ch = &pool->chunks[ci];
         for (size_t i = ch->start; i < ch->end; i++) {
-            cleft_target_entry *te = &pool->plan->entries[i];
-            if (te->action == CLEFT_ACT_SKIP_SPARSE) {
+            source_target_entry *te = &pool->plan->entries[i];
+            if (te->action == SOURCE_ACT_SKIP_SPARSE) {
                 wa->local_stats.skipped_sparse_files++;
                 continue;
             }
-            if (te->action == CLEFT_ACT_ATTR_CHECKOUT) {
+            if (te->action == SOURCE_ACT_ATTR_CHECKOUT) {
                 wa->local_stats.attr_fallback_files++;
                 continue;
             }
@@ -804,7 +804,7 @@ static void *linux_pool_worker(void *arg) {
                 continue;
             }
             int rc = process_linux_entry(pool, &lru, te, &wa->local_stats);
-            if (rc != CLEFT_OK) {
+            if (rc != SOURCE_OK) {
                 __atomic_store_n(&pool->err, rc, __ATOMIC_RELEASE);
                 break;
             }
@@ -815,17 +815,17 @@ static void *linux_pool_worker(void *arg) {
     return NULL;
 }
 
-static int build_dedup_masters(const cleft_plan *plan, size_t **out, size_t *dedup_count_out) {
+static int build_dedup_masters(const source_plan *plan, size_t **out, size_t *dedup_count_out) {
     *out = NULL;
     *dedup_count_out = 0;
     size_t mat_count = 0;
     for (size_t i = 0; i < plan->count; i++) {
-        if (plan->entries[i].action == CLEFT_ACT_MATERIALIZE && !plan->entries[i].case_collision) {
+        if (plan->entries[i].action == SOURCE_ACT_MATERIALIZE && !plan->entries[i].case_collision) {
             mat_count++;
         }
     }
     if (mat_count < 2) {
-        return CLEFT_OK;
+        return SOURCE_OK;
     }
     size_t cap = 128;
     while (cap < mat_count * 2) {
@@ -836,51 +836,51 @@ static int build_dedup_masters(const cleft_plan *plan, size_t **out, size_t *ded
     if (masters == NULL || tab == NULL) {
         free(masters);
         free(tab);
-        return CLEFT_ERR_NOMEM;
+        return SOURCE_ERR_NOMEM;
     }
     size_t mask = cap - 1;
     for (size_t i = 0; i < plan->count; i++) {
-        const cleft_target_entry *te = &plan->entries[i];
+        const source_target_entry *te = &plan->entries[i];
         masters[i] = SIZE_MAX;
-        if (te->action == CLEFT_ACT_MATERIALIZE && !te->case_collision) {
+        if (te->action == SOURCE_ACT_MATERIALIZE && !te->case_collision) {
             masters[i] = dedup_source(plan, i, tab, mask);
             *dedup_count_out += masters[i] != SIZE_MAX;
         }
     }
     free(tab);
     *out = masters;
-    return CLEFT_OK;
+    return SOURCE_OK;
 }
 
-int cleft_cow_materialize(
-    const cleft_config *cfg,
-    const cleft_add_opts *opts,
-    cleft_odb *odb,
-    const cleft_donor_wt *donors,
+int source_cow_materialize(
+    const source_config *cfg,
+    const source_add_opts *opts,
+    source_odb *odb,
+    const source_donor_wt *donors,
     size_t donor_count,
     const char *dest_root,
-    cleft_plan *plan,
-    cleft_stats *stats,
+    source_plan *plan,
+    source_stats *stats,
     volatile sig_atomic_t *cancel_flag
 ) {
     if (donor_count > MAX_DONORS) {
-        return CLEFT_ERR_FORMAT;
+        return SOURCE_ERR_FORMAT;
     }
     if (plan->has_case_collisions) {
         for (size_t i = 0; i < plan->count; i++) {
-            const cleft_target_entry *te = &plan->entries[i];
-            if (te->case_collision && te->action == CLEFT_ACT_ATTR_CHECKOUT) {
-                return CLEFT_ERR_FALLBACK;
+            const source_target_entry *te = &plan->entries[i];
+            if (te->case_collision && te->action == SOURCE_ACT_ATTR_CHECKOUT) {
+                return SOURCE_ERR_FALLBACK;
             }
         }
     }
 
     int dst_root_fd = open(dest_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dst_root_fd < 0) {
-        return CLEFT_ERR_IO;
+        return SOURCE_ERR_IO;
     }
 
-    int nthreads = cleft_cpu_count() * 2;
+    int nthreads = source_cpu_count() * 2;
     if (nthreads < 4) {
         nthreads = 4;
     }
@@ -916,7 +916,7 @@ int cleft_cow_materialize(
     }
 
     int rc = create_dirs_bfs(dst_root_fd, plan, nthreads, lru_cap);
-    if (rc != CLEFT_OK) {
+    if (rc != SOURCE_OK) {
         close(dst_root_fd);
         return rc;
     }
@@ -924,7 +924,7 @@ int cleft_cow_materialize(
     size_t dedup_count;
     size_t *dedup_master;
     rc = build_dedup_masters(plan, &dedup_master, &dedup_count);
-    if (rc != CLEFT_OK) {
+    if (rc != SOURCE_OK) {
         close(dst_root_fd);
         return rc;
     }
@@ -946,14 +946,14 @@ int cleft_cow_materialize(
                (dlen == 0 || memcmp(plan->entries[idx].path, dpath, dlen) == 0)) {
             idx++;
         }
-        if (!cleft_vec_grow((void **)&chunks, &chunk_cap, chunk_cnt + 1, sizeof(*chunks), 256)) {
-            rc = CLEFT_ERR_NOMEM;
+        if (!source_vec_grow((void **)&chunks, &chunk_cap, chunk_cnt + 1, sizeof(*chunks), 256)) {
+            rc = SOURCE_ERR_NOMEM;
             break;
         }
         chunks[chunk_cnt++] = (work_chunk){start, idx};
     }
 
-    if (rc == CLEFT_OK && chunk_cnt > 0) {
+    if (rc == SOURCE_OK && chunk_cnt > 0) {
         linux_pool_ctx pool;
         memset(&pool, 0, sizeof(pool));
         pool.cfg = cfg;
@@ -969,7 +969,7 @@ int cleft_cow_materialize(
         pool.chunk_count = chunk_cnt;
         pool.next_chunk = 0;
         pool.cancel_flag = cancel_flag;
-        pool.err = CLEFT_OK;
+        pool.err = SOURCE_OK;
 
         int nw = nthreads;
         if ((size_t)nw > chunk_cnt) {
@@ -1003,15 +1003,15 @@ int cleft_cow_materialize(
         rc = pool.err;
     }
 
-    if (rc == CLEFT_OK && dedup_count > 0) {
+    if (rc == SOURCE_OK && dedup_count > 0) {
         dirfd_lru lru;
         dirfd_lru_init(&lru, single_lru_cap);
         for (size_t i = 0; i < plan->count; i++) {
             if (dedup_master[i] == SIZE_MAX) {
                 continue;
             }
-            cleft_target_entry *te = &plan->entries[i];
-            const cleft_target_entry *me = &plan->entries[dedup_master[i]];
+            source_target_entry *te = &plan->entries[i];
+            const source_target_entry *me = &plan->entries[dedup_master[i]];
             const char *mbase = me->dir_len > 0 ? me->path + me->dir_len + 1 : me->path;
             const char *tbase = te->dir_len > 0 ? te->path + te->dir_len + 1 : te->path;
             int mdir = dirfd_lru_get(&lru, 0, dst_root_fd, me->path, me->dir_len);
@@ -1023,8 +1023,8 @@ int cleft_cow_materialize(
                     mode_t mode = te->mode == 0100755u ? 0777 : 0666;
                     int dfd = openat(tdir, tbase, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
                     if (dfd >= 0) {
-                        if ((me->has_stat && me->out_stat.st_size == 0 && cleft_oid_is_empty_blob(&te->oid)) || ioctl(dfd, FICLONE, sfd) == 0 ||
-                            (allow_copy_fallback_env() && copy_fd_all(sfd, dfd, me->out_stat.st_size) == CLEFT_OK)) {
+                        if ((me->has_stat && me->out_stat.st_size == 0 && source_oid_is_empty_blob(&te->oid)) || ioctl(dfd, FICLONE, sfd) == 0 ||
+                            (allow_copy_fallback_env() && copy_fd_all(sfd, dfd, me->out_stat.st_size) == SOURCE_OK)) {
                             if (fstat(dfd, &te->out_stat) == 0) {
                                 te->has_stat = true;
                                 ok = true;
@@ -1040,8 +1040,8 @@ int cleft_cow_materialize(
                 }
             }
             if (!ok) {
-                if (tdir < 0 || materialize_blob_at(odb, tdir, tbase, te, stats) != CLEFT_OK) {
-                    rc = CLEFT_ERR_IO;
+                if (tdir < 0 || materialize_blob_at(odb, tdir, tbase, te, stats) != SOURCE_OK) {
+                    rc = SOURCE_ERR_IO;
                     break;
                 }
             }
@@ -1049,25 +1049,25 @@ int cleft_cow_materialize(
         dirfd_lru_free(&lru);
     }
 
-    if (rc == CLEFT_OK && plan->has_case_collisions) {
+    if (rc == SOURCE_OK && plan->has_case_collisions) {
         dirfd_lru lru;
         dirfd_lru_init(&lru, single_lru_cap);
         for (size_t i = 0; i < plan->count; i++) {
-            cleft_target_entry *te = &plan->entries[i];
-            if (!te->case_collision || te->action == CLEFT_ACT_SKIP_SPARSE || te->action == CLEFT_ACT_ATTR_CHECKOUT) {
+            source_target_entry *te = &plan->entries[i];
+            if (!te->case_collision || te->action == SOURCE_ACT_SKIP_SPARSE || te->action == SOURCE_ACT_ATTR_CHECKOUT) {
                 continue;
             }
             const char *base = te->dir_len > 0 ? te->path + te->dir_len + 1 : te->path;
             int tdir = dirfd_lru_get(&lru, 0, dst_root_fd, te->path, te->dir_len);
             if (tdir < 0) {
-                rc = CLEFT_ERR_IO;
+                rc = SOURCE_ERR_IO;
                 break;
             }
-            if (te->action == CLEFT_ACT_GITLINK) {
+            if (te->action == SOURCE_ACT_GITLINK) {
                 if (mkdirat(tdir, base, 0777) != 0 && errno != EEXIST) {
                     (void)unlinkat(tdir, base, 0);
                     if (mkdirat(tdir, base, 0777) != 0 && errno != EEXIST) {
-                        rc = CLEFT_ERR_IO;
+                        rc = SOURCE_ERR_IO;
                         break;
                     }
                 }
@@ -1076,16 +1076,16 @@ int cleft_cow_materialize(
                     te->has_stat = true;
                 }
                 stats->gitlink_entries++;
-            } else if (te->action == CLEFT_ACT_SYMLINK) {
+            } else if (te->action == SOURCE_ACT_SYMLINK) {
                 (void)unlinkat(tdir, base, 0);
                 rc = materialize_symlink_at(cfg, odb, tdir, base, te, stats);
-                if (rc != CLEFT_OK) {
+                if (rc != SOURCE_OK) {
                     break;
                 }
             } else {
                 (void)unlinkat(tdir, base, 0);
                 rc = materialize_blob_at(odb, tdir, base, te, stats);
-                if (rc != CLEFT_OK) {
+                if (rc != SOURCE_OK) {
                     break;
                 }
             }
@@ -1101,5 +1101,5 @@ int cleft_cow_materialize(
 }
 
 #else
-typedef int cleft_cow_linux_unused;
+typedef int source_cow_linux_unused;
 #endif

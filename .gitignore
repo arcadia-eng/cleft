@@ -1,7 +1,6 @@
 *.o
 *.dSYM/
-/cleft
+/bin/
 /tests/test_unit
 /dist/
 .DS_Store
-/cleft-sync

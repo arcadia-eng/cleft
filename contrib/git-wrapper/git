@@ -33,15 +33,15 @@ find_git() {
 }
 
 real_git=$(find_git) || {
-    printf '%s\n' 'cleft wrapper: no next git executable on PATH' >&2
+    printf '%s\n' 'Arcadia Source wrapper: no other git executable on PATH' >&2
     exit 127
 }
 
 if [ "${1-}" = worktree ] && [ "${2-}" = add ] &&
-    [ "${CLEFT_GIT_WRAPPER_ACTIVE-}" != 1 ] && command -v cleft >/dev/null 2>&1; then
+    [ "${SOURCE_GIT_WRAPPER_ACTIVE-}" != 1 ] && command -v src >/dev/null 2>&1; then
     shift 2
-    CLEFT_GIT_WRAPPER_ACTIVE=1
-    export CLEFT_GIT_WRAPPER_ACTIVE
-    exec cleft add "$@"
+    SOURCE_GIT_WRAPPER_ACTIVE=1
+    export SOURCE_GIT_WRAPPER_ACTIVE
+    exec src add "$@"
 fi
 exec "$real_git" "$@"

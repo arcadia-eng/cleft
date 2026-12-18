@@ -31,8 +31,8 @@ else ifeq ($(UNAME_S),Darwin)
   COLD_OPT_FLAGS := -Oz
 endif
 
-ifneq ($(strip $(CLEFT_USE_SYS_ZLIB)),)
-  EXTRA_CFLAGS += -DCLEFT_USE_SYS_ZLIB
+ifneq ($(strip $(SOURCE_USE_SYS_ZLIB)),)
+  EXTRA_CFLAGS += -DSOURCE_USE_SYS_ZLIB
   LDLIBS += -lz
 endif
 
@@ -56,33 +56,38 @@ SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
-TARGET := cleft
+SYNC_OBJS := src/sync.o src/switch.o src/status.o src/monitor_$(DIST_OS).o
+
+TARGET := bin/src
+SYNC_TARGET := bin/src-sync
 UNIT_BIN := tests/test_unit
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) $(SYNC_OBJS) cleft-sync $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
+  $(OBJS) $(SYNC_OBJS) $(SYNC_TARGET) $(TARGET): OBJ_OPT_FLAGS = $(COLD_OPT_FLAGS)
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
 
 CFLAGS = $(WARN_FLAGS) $(OBJ_OPT_FLAGS) $(GC_CFLAGS) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
 
-.PHONY: all clean test test-unit test-parity bench debug asan size install uninstall dist
+.PHONY: all clean test test-unit test-parity test-gc bench debug asan size install uninstall dist
 
 all: $(TARGET)
 
-SYNC_OBJS := src/sync.o src/switch.o src/status.o src/monitor_$(DIST_OS).o
-src/sync.o: CFLAGS += -include src/status.h -Dmain=cleft_fetch_main
-cleft-sync: $(SYNC_OBJS) $(CORE_OBJS)
+bin:
+	mkdir -p bin
+
+src/sync.o: CFLAGS += -include src/status.h -Dmain=source_fetch_main
+$(SYNC_TARGET): $(SYNC_OBJS) $(CORE_OBJS) | bin
 	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(if $(filter Darwin,$(UNAME_S)),-framework CoreServices)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
 
-$(TARGET): $(OBJS) | cleft-sync
+$(TARGET): $(OBJS) | $(SYNC_TARGET) bin
 	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
@@ -114,54 +119,50 @@ test-gc: $(TARGET)
 test: test-unit test-parity test-gc
 
 bench: $(TARGET)
-	python3 bench/bench.py --cleft ./$(TARGET)
+	python3 bench/bench.py --src ./$(TARGET)
 
 size: $(TARGET)
-	@for bin in $(TARGET) cleft-sync; do \
+	@for bin in $(TARGET) $(SYNC_TARGET); do \
 	  bytes=$$(wc -c < $$bin); echo "$$bin: $$bytes bytes"; \
 	  test "$$bytes" -lt "$(SIZE_LIMIT)" || exit 1; done
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 0755 cleft-sync "$(DESTDIR)$(PREFIX)/bin/cleft-sync"
-	install -m 0755 $(TARGET) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
-ifeq ($(STRIP_BINARY),yes)
-	$(STRIP) $(STRIP_FLAGS) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
-endif
-	ln -sf $(TARGET) "$(DESTDIR)$(PREFIX)/bin/git-$(TARGET)"
+	install -m 0755 $(TARGET) $(SYNC_TARGET) "$(DESTDIR)$(PREFIX)/bin/"
+	ln -sf src "$(DESTDIR)$(PREFIX)/bin/git-src"
 	install -d "$(DESTDIR)$(PREFIX)/share/man/man1"
-	install -m 0644 man/cleft.1 "$(DESTDIR)$(PREFIX)/share/man/man1/cleft.1"
-	ln -sf cleft.1 "$(DESTDIR)$(PREFIX)/share/man/man1/git-cleft.1"
+	install -m 0644 man/src.1 "$(DESTDIR)$(PREFIX)/share/man/man1/src.1"
+	ln -sf src.1 "$(DESTDIR)$(PREFIX)/share/man/man1/git-src.1"
 	install -d "$(DESTDIR)$(PREFIX)/share/bash-completion/completions"
-	install -m 0644 completions/cleft.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/cleft"
-	ln -sf cleft "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-cleft"
+	install -m 0644 completions/src.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src"
+	ln -sf src "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
 	install -d "$(DESTDIR)$(PREFIX)/share/zsh/site-functions"
-	install -m 0644 completions/_cleft "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_cleft"
+	install -m 0644 completions/_src "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_src"
 	install -d "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d"
-	install -m 0644 completions/cleft.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/cleft.fish"
-	ln -sf cleft.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-cleft.fish"
+	install -m 0644 completions/src.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/src.fish"
+	ln -sf src.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/cleft-sync"
-	rm -f "$(DESTDIR)$(PREFIX)/bin/$(TARGET)" "$(DESTDIR)$(PREFIX)/bin/git-$(TARGET)"
-	rm -f "$(DESTDIR)$(PREFIX)/share/man/man1/cleft.1" "$(DESTDIR)$(PREFIX)/share/man/man1/git-cleft.1"
-	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/cleft" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-cleft"
-	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_cleft"
-	rm -f "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/cleft.fish" "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-cleft.fish"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/src" "$(DESTDIR)$(PREFIX)/bin/git-src"
+	rm -f "$(DESTDIR)$(PREFIX)/share/man/man1/src.1" "$(DESTDIR)$(PREFIX)/share/man/man1/git-src.1"
+	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
+	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_src"
+	rm -f "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/src.fish" "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
 
 dist:
 	$(MAKE) clean
-	$(MAKE) OPT_FLAGS=-O2 ARCH_FLAGS= EXTRA_CFLAGS= LDFLAGS= CLEFT_USE_SYS_ZLIB= STRIP_BINARY=yes size
+	$(MAKE) OPT_FLAGS=-O2 ARCH_FLAGS= EXTRA_CFLAGS= LDFLAGS= SOURCE_USE_SYS_ZLIB= STRIP_BINARY=yes size
 	@set -e; \
 	version=$$(./$(TARGET) --version); \
-	archive=$(TARGET)-$${version#$(TARGET) }-$(DIST_OS)-$(UNAME_M).tar.gz; \
+	archive=source-$${version#src }-$(DIST_OS)-$(UNAME_M).tar.gz; \
 	mkdir -p dist; \
-	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" $(TARGET) cleft-sync LICENSE README.md man/cleft.1 completions/; \
+	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" LICENSE README.md man/src.1 completions/ -C bin src src-sync; \
 	cd dist; \
 	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$$archive"; \
 	else shasum -a 256 "$$archive"; fi > SHA256SUMS; \
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f $(SYNC_OBJS) cleft-sync $(OBJS) $(TARGET) $(UNIT_BIN)
-	rm -rf *.dSYM src/*.dSYM tests/test_unit.dSYM dist/
+	rm -f $(SYNC_OBJS) $(SYNC_TARGET) $(OBJS) $(TARGET) $(UNIT_BIN)
+	rm -rf bin/*.dSYM src/*.dSYM tests/test_unit.dSYM dist/
