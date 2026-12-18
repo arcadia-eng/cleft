@@ -56,7 +56,7 @@ Run the example in a repository with at least one commit. It creates a worktree 
 - `cleft gc --dry-run` shows which linked worktrees are eligible for cleanup. The default age is 24 hours.
 - `cleft gc --attic` saves eligible worktrees with local changes or unmerged commits before removal. It does not save ignored files. Restore a snapshot with `cleft attic restore <id>`.
 
-See the [usage guide](docs/cleft-docs.md) for common options, include rules and JSON output.
+See the [usage guide](docs/README.md) for common options, include rules and JSON output.
 
 ## Benchmarks
 
