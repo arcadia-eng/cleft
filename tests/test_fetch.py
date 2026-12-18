@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 cleft = Path(sys.argv[1]).resolve()
 advertisements = 0
@@ -48,7 +49,7 @@ class Upload(http.server.BaseHTTPRequestHandler):
 
     def pack(self, option, data=b""):
         return subprocess.check_output(["git", "upload-pack", option, source], input=data,
-            env=dict(os.environ, GIT_PROTOCOL=self.headers.get("Git-Protocol", "")))
+            env=dict(server_env, GIT_PROTOCOL=self.headers.get("Git-Protocol", "")))
 
     def log_message(self, *args):
         pass
@@ -79,6 +80,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     git(tmp, "clone", "-q", source, repo)
     url = f"http://127.0.0.1:{server.server_port}/source.git"
     git(repo, "remote", "set-url", "origin", url)
+    server_env = os.environ.copy()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     git(repo, "config", "fetch.prune", "true")
     assert fetch(repo)["outcome"] == "unchanged"
@@ -97,13 +99,30 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     trees = [Path(tmp, str(i)) for i in range(10)]
     for tree in trees:
         git(repo, "worktree", "add", "-q", "--detach", tree)
+    trace = Path(tmp, "trace")
+    os.environ["GIT_TRACE2_EVENT"] = str(trace)
+    assert fetch(repo)["outcome"] == "unchanged"
+    assert trace.stat().st_size
+    trace.write_bytes(b"")
+    warm = fetch(repo)
+    assert warm["outcome"] == "unchanged"
     requests = 0
     gate.clear()
+
+    def timed_fetch(tree):
+        result = fetch(tree)
+        return result["shared"], time.time_ns()
+
     with concurrent.futures.ThreadPoolExecutor(10) as pool:
-        futures = [pool.submit(fetch, tree) for tree in trees]
+        futures = [pool.submit(timed_fetch, tree) for tree in trees]
         threading.Timer(1, gate.set).start()
-        assert sum(f.result()["shared"] for f in futures) == 9
-    assert requests == 1
+        waiters = sorted(end for shared, end in (f.result() for f in futures) if shared)
+    assert len(waiters) == 9 and requests == 1
+    published = max(p.stat().st_mtime_ns for p in (repo / ".git/cleft/fetch").glob("*.result"))
+    starts = sum(json.loads(entry)["event"] == "start" for entry in trace.read_text().splitlines())
+    print(f"Warm check: {warm['elapsed_ns'] / 1e6:.2f} ms; Git starts across warm check and batch: {starts}; "
+          f"waiter ms from result mtime: {[(end - published) / 1e6 for end in waiters]}")
+    del os.environ["GIT_TRACE2_EVENT"]
     for tree in trees:
         check(tree)
     ssh = Path(tmp, "ssh")
