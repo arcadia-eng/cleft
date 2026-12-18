@@ -172,12 +172,16 @@ static int connect_helper(void) {
         signal(SIGPIPE, SIG_DFL);
         if (host) {
             setenv("GIT_PROTOCOL", "version=2", 1);
-            const char *args[] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes",
-                                  "-oControlMaster=auto", "-oControlPersist=120", control,
-                                  "-oSendEnv=GIT_PROTOCOL", port, "--", host, command, NULL};
-            if (!port)
-                memmove(args + 8, args + 9, 4 * sizeof(*args));
-            execvp("ssh", (char *const *)args);
+            char *args[] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes",
+                            "-oControlMaster=auto", "-oControlPersist=120", control,
+                            "-oSendEnv=GIT_PROTOCOL", NULL, NULL, NULL, NULL, NULL};
+            size_t i = 8;
+            if (port)
+                args[i++] = port;
+            args[i++] = "--";
+            args[i++] = host;
+            args[i] = command;
+            execvp("ssh", args);
         } else
             execlp("git", "git", "-c", "protocol.version=2",
                    !strncmp(url, "https:", 6) ? "remote-https" : "remote-http", remote, url, (char *)NULL);
@@ -204,6 +208,9 @@ static int connect_helper(void) {
         if (*line)
             return DELEGATE;
     }
+    return 0;
+}
+static int advertisement(void) {
     int n = read_packet(stream, true);
     if (n < 0)
         return n;
@@ -227,6 +234,8 @@ static bool valid_oid(const char *s) {
 static int lookup(const Query *q, char *oid) {
     if (stream < 0) {
         int rc = connect_helper();
+        if (!rc && !host)
+            rc = advertisement();
         if (rc)
             return rc;
     }
@@ -249,6 +258,11 @@ static int lookup(const Query *q, char *oid) {
     }
     if (!send_text(stream, "0000"))
         return -1;
+    if (host) {
+        int rc = advertisement();
+        if (rc)
+            return rc;
+    }
     bool ambiguous = false;
     *oid = 0;
     int n;
@@ -290,6 +304,16 @@ static void disconnect_helper(void) {
         waitpid(child, NULL, 0);
         child = 0;
     }
+}
+static int check_tip(const Query *q, char *oid) {
+    for (int i = 0; i < 2; i++) {
+        int rc = lookup(q, oid);
+        if (host || rc != UNCHANGED)
+            disconnect_helper();
+        if (rc != -1)
+            return rc < 0 ? ERROR : rc;
+    }
+    return ERROR;
 }
 static bool same_user(int fd) {
 #ifdef __linux__
@@ -337,15 +361,7 @@ static void serve(int listener, const char *dir, const char *path) {
         Query q;
         if (receive(fd, &q, sizeof(q)) && !q.branch[sizeof(q.branch) - 1] && !strpbrk(q.branch, "\r\n")) {
             char reply[66] = {0};
-            for (int i = 0; i < 2; i++) {
-                int rc = lookup(&q, reply + 1);
-                if (rc != UNCHANGED)
-                    disconnect_helper();
-                if (rc == -1)
-                    continue;
-                reply[0] = (char)(rc < 0 ? ERROR : rc);
-                break;
-            }
+            reply[0] = (char)check_tip(&q, reply + 1);
             cleft_write_all(fd, reply, sizeof(reply));
         }
         close(fd);
@@ -373,7 +389,10 @@ static int broker(const char *key, char *oid) {
     char *dir = runtime_dir();
     if (!dir)
         return ERROR;
-    control = str("-oControlPath=%s/ssh-%.32s", dir, key);
+    if (host) {
+        control = str("-oControlPath=%s/ssh-%.32s", dir, key);
+        return check_tip(&query, oid);
+    }
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%.24s", dir, key) >= (int)sizeof(addr.sun_path))
         return ERROR;
@@ -533,8 +552,6 @@ static Result previous(void) {
     return r;
 }
 static int finish(Result r, bool shared) {
-    if (lock_fd >= 0)
-        close(lock_fd);
     if (r.outcome == DELEGATE)
         return delegate();
     int rc = r.status;
@@ -559,6 +576,8 @@ static int finish(Result r, bool shared) {
     }
     if (rc && !no_write && cleft_write_file_atomic(head, "", 0, 0666))
         perror(head);
+    if (lock_fd >= 0)
+        close(lock_fd);
     if (rc && !json)
         fputs("cleft fetch failed\n", stderr);
     if (json)
@@ -576,6 +595,7 @@ typedef struct {
 static Snapshot snapshot;
 static size_t used;
 static bool cacheable = true;
+static char *worktree_config;
 
 static void remember(const char *path) {
     if (!cacheable || !path)
@@ -650,7 +670,12 @@ static bool stamp(cleft_hash_ctx *ctx, const char *path) {
 static bool seal(cleft_hash_ctx ctx, char *out) {
     if (!cacheable || snapshot.paths[sizeof(snapshot.paths) - 1])
         return false;
-    cleft_hash_update(&ctx, snapshot.auth, sizeof(snapshot) - sizeof(snapshot.seal));
+    if (snapshot.scoped)
+        hash_text(&ctx, repo.git_dir);
+    if (!stamp(&ctx, worktree_config))
+        return false;
+    cleft_hash_update(&ctx, (const uint8_t *)&snapshot + sizeof(snapshot.seal),
+                      sizeof(snapshot) - sizeof(snapshot.seal));
     for (const char *p = snapshot.paths; *p; p += strlen(p) + 1)
         if (!stamp(&ctx, p))
             return false;
@@ -769,30 +794,29 @@ static bool auth_context(char *out) {
         if (strncmp(*e, "PWD=", 4) && strncmp(*e, "OLDPWD=", 7) && strncmp(*e, "_=", 2))
             hash_text(&env, *e);
     const char *home = getenv("HOME");
-    if (home) {
-        stamp(&env, str("%s/.ssh/config", home));
-        stamp(&env, str("%s/.ssh/known_hosts", home));
-    }
+    if (home && (!stamp(&env, str("%s/.ssh/config", home)) ||
+                 !stamp(&env, str("%s/.ssh/known_hosts", home))))
+        return false;
     const char *agent = getenv("SSH_AUTH_SOCK");
-    if (agent)
-        stamp(&env, agent);
+    if (agent && !stamp(&env, agent))
+        return false;
     cleft_hash_ctx ctx = env;
+    for (char **e = environ; *e; e++)
+        hash_text(&ctx, *e);
     hash_text(&ctx, repo.common_dir);
     hash_text(&ctx, remote);
     hash_text(&ctx, no_tags ? "no-tags" : "tags");
     char *dir = runtime_dir();
     if (!dir)
         return false;
-    const char *worktree = str("%s/config.worktree", repo.git_dir);
+    worktree_config = str("%s/config.worktree", repo.git_dir);
     struct stat st;
-    bool separate = !stat(worktree, &st) || errno != ENOENT;
+    bool separate = !stat(worktree_config, &st) || errno != ENOENT;
     char id[65], tree[65];
     digest(id, str("%s/%s/%d", repo.common_dir, remote, no_tags));
     digest(tree, repo.git_dir);
     char *local = str("%s/%s.%s.cfg", dir, id, tree);
     char *shared = separate ? local : str("%s/%s.cfg", dir, id);
-    if (separate && !stamp(&ctx, worktree))
-        cacheable = false;
     if (!cached(shared, ctx) && (separate || !cached(local, ctx))) {
         int guard = open(str("%s/%s.cfg.lock", dir, id), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (guard < 0 || flock(guard, LOCK_EX))
