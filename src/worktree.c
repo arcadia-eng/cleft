@@ -881,14 +881,16 @@ _Static_assert(offsetof(cleft_stats, ms_total) - offsetof(cleft_stats, ms_prefli
 
 static CLEFT_WT_COLD const char *read_checkout_head(const char *dest_abs, char *hex) {
     static const char *const argv[] = {
-        "--no-lazy-fetch", "--git-dir=.git", "rev-parse", "--verify", "-q", "HEAD^{commit}", NULL
+        "--no-lazy-fetch", "--git-dir=.git", "for-each-ref", "--include-root-refs",
+        "--format=%(objecttype) %(objectname)", "HEAD", NULL
     };
     cleft_buf out = {0};
     cleft_oid oid;
     const char *algorithm = NULL;
-    if (cleft_run_git_trimmed(dest_abs, argv, true, &out)) {
-        cleft_hash_alg alg = out.len == CLEFT_OID_MAX_HEXSZ ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
-        if (cleft_oid_from_hex(out.data, out.len, alg, &oid) == CLEFT_OK && !cleft_oid_is_zero(&oid)) {
+    if (cleft_run_git_trimmed(dest_abs, argv, true, &out) && strncmp(out.data, "commit ", 7) == 0) {
+        size_t len = out.len - 7;
+        cleft_hash_alg alg = len == CLEFT_OID_MAX_HEXSZ ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
+        if (cleft_oid_from_hex(out.data + 7, len, alg, &oid) == CLEFT_OK && !cleft_oid_is_zero(&oid)) {
             cleft_oid_to_hex(&oid, hex);
             algorithm = alg == CLEFT_HASH_SHA256 ? "sha256" : "sha1";
         }

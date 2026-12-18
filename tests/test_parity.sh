@@ -1520,6 +1520,13 @@ d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["commit"] == sys.argv[2] and d["branch"] is None and d["detached"] is True, d
 assert d["checkout"] == {"head": sys.argv[2], "algorithm": "sha1"}, d
 PY
+cat > "$REPO_HK/.git/hooks/post-checkout" <<'EOF'
+#!/bin/sh
+git update-ref refs/tags/HEAD HEAD && git symbolic-ref HEAD refs/heads/unborn
+EOF
+chmod +x "$REPO_HK/.git/hooks/post-checkout"
+"$CLEFT_BIN" -C "$REPO_HK" add --json -d "$TMP_ROOT/wt_hk_unborn" HEAD |
+    python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ok"] and "checkout" not in d, d'
 pass "48 post-checkout env isolation, --json hook contract, and delegated --json with GIT_DIR"
 
 # 49. Per-worktree ORIG_HEAD, refs/heads/ detach, @ in branch name, and includeIf.gitdir+onbranch
