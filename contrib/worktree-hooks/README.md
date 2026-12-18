@@ -1,13 +1,5 @@
 # Worktree hooks
 
-The `WorktreeCreate` hook runs `src add`. The `WorktreeRemove` hook runs `git worktree remove`. Both hooks require `jq`.
+[Install both hooks](../../docs/hooks-and-wrappers.md#install-the-agent-hooks) with `jq`, Git and Source on `PATH`. Use one handler per event in [your settings](settings.example.json). Exclude `.source-worktrees/` from Git.
 
-## Setup
-
-Copy `worktree-create.sh` and `worktree-remove.sh` into your hook directory, make them executable, and point your agent settings at them following [settings.example.json](settings.example.json).
-
-## Operational notes
-
-- Add `.source-worktrees/` to `.gitignore` or `.git/info/exclude` so worktrees created inside the repository stay untracked.
-- Do not mix two `WorktreeCreate` or `WorktreeRemove` hook handlers on the same repository.
-- Always remove hook-created worktrees with `src remove` or `git worktree remove` rather than deleting directories by hand.
+`WorktreeCreate` runs `src add` with detached HEAD. Save commits on a branch before removal. Use `WorktreeRemove`, `src remove` or `git worktree remove`. Never delete the checkout by hand.

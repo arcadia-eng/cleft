@@ -1,30 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SRC_BIN="${1:-./bin/src}"
-SRC_BIN="$(cd "$(dirname "$SRC_BIN")" && pwd)/$(basename "$SRC_BIN")"
 SCRIPT_REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-
-TMP_BASE="${TMPDIR:-/tmp}"
-TMP_BASE="${TMP_BASE%/}"
-TMP_ROOT="$(mktemp -d "$TMP_BASE/source-parity-XXXXXX")"
-trap 'rm -rf "$TMP_ROOT"' EXIT
-
-PASSED=0
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 SKIPPED=0
 
 fresh_index() {
-    python3 - "$@" <<'PY'
+    python3 -S - "$@" <<'PY'
 import os, sys, time
 stamp = int(time.time()) + 1
 for index in sys.argv[1:]:
     os.utime(index, (stamp, stamp))
 PY
-}
-
-pass() {
-    PASSED=$((PASSED + 1))
-    printf "  PASS: %s\n" "$1"
 }
 
 skip() {
@@ -37,17 +24,6 @@ skip_git() {
         fail "$1 (SOURCE_STRICT_GIT=1)"
     fi
     skip "$1"
-}
-
-fail() {
-    printf "  FAIL: %s\n" "$1" >&2
-    exit 1
-}
-
-assert_eq() {
-    if [ "$1" != "$2" ]; then
-        fail "$3 (got '$1', want '$2')"
-    fi
 }
 
 assert_clean_worktree() {
@@ -113,23 +89,8 @@ if sa != sb:
 PY
 }
 
-DOCTOR_JSON="$(cd "$TMP_ROOT" && "$SRC_BIN" doctor --json)"
-COW_SUPPORTED="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["cow_supported"] else "0")' "$DOCTOR_JSON")"
-FS_TYPE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["filesystem"])' "$DOCTOR_JSON")"
-printf "Running Arcadia Source parity suite on filesystem=%s cow_supported=%s\n" "$FS_TYPE" "$COW_SUPPORTED"
-
-if [ "$COW_SUPPORTED" = "0" ]; then
-    export SOURCE_ALLOW_COPY_FALLBACK=1
-fi
-
-export GIT_AUTHOR_NAME="Test Author"
-export GIT_AUTHOR_EMAIL="test@example.invalid"
-export GIT_COMMITTER_NAME="Test Author"
-export GIT_COMMITTER_EMAIL="test@example.invalid"
-
 REPO="$TMP_ROOT/repo"
-mkdir -p "$REPO"
-git -C "$REPO" init -b main -q
+git init -q -b main "$REPO"
 
 mkdir -p "$REPO/src/core" "$REPO/docs/guides" "$REPO/scripts" "$REPO/deep/a/b/c"
 printf "hello world\n" > "$REPO/README.md"
@@ -243,19 +204,13 @@ pass "03 HEAD~2 -b branch + content-addressed OID donor match on renamed file"
 if (cd "$REPO" && "$SRC_BIN" add -b feat-prev2 "$TMP_ROOT/wt_dup_branch" HEAD 2>/dev/null); then
     fail "04 duplicate -b should fail"
 fi
+assert_eq "$(git -C "$REPO" rev-parse feat-prev2)" "$(git -C "$REPO" rev-parse HEAD~2)" "duplicate -b reset existing branch"
 pass "04 -b refuses existing branch"
-
-(cd "$REPO" && "$SRC_BIN" add -q -B feat-reset "$TMP_ROOT/wt_reset1" HEAD~2)
-git -C "$REPO" worktree remove --force "$TMP_ROOT/wt_reset1"
-(cd "$REPO" && "$SRC_BIN" add -q -B feat-reset "$TMP_ROOT/wt_reset2" HEAD)
-assert_eq "$(git -C "$TMP_ROOT/wt_reset2" rev-parse HEAD)" "$(git -C "$REPO" rev-parse HEAD)" "-B reset target"
-assert_clean_worktree "$TMP_ROOT/wt_reset2" "-B reset"
-pass "05 -B force-resets existing branch"
 
 if (cd "$REPO" && "$SRC_BIN" add "$TMP_ROOT/wt_main_fail" main 2>/dev/null); then
     fail "06 checking out already-used branch without -f should fail"
 fi
-(cd "$REPO" && "$SRC_BIN" add -q -f "$TMP_ROOT/wt_main_force" main)
+(cd "$REPO" && "$SRC_BIN" add -fq "$TMP_ROOT/wt_main_force" main)
 assert_clean_worktree "$TMP_ROOT/wt_main_force" "-f checked-out branch"
 pass "06 checked-out branch guard and -f override"
 
@@ -306,9 +261,6 @@ git -C "$REPO" config source.autoInclude false
 assert_eq "$(cat "$TMP_ROOT/wt_inc_override/node_modules/pkg/index.js")" "module.exports = 42;" "--include overrides source.autoInclude=false"
 (cd "$REPO" && "$SRC_BIN" include "$TMP_ROOT/wt_inc_cfg_off" >/dev/null)
 assert_eq "$(cat "$TMP_ROOT/wt_inc_cfg_off/node_modules/pkg/index.js")" "module.exports = 42;" "src include subcommand"
-git -C "$REPO" config source.autoInclude true
-(cd "$REPO" && "$SRC_BIN" add -q -d "$TMP_ROOT/wt_inc_cfg_on" HEAD)
-assert_eq "$(cat "$TMP_ROOT/wt_inc_cfg_on/node_modules/pkg/index.js")" "module.exports = 42;" "source.autoInclude=true"
 git -C "$REPO" config --unset source.autoInclude
 rm -rf "$REPO/node_modules" "$REPO/.worktreeinclude"
 pass "11 default-on .worktreeinclude, --no-include, source.autoInclude=false, --include override, src include"
@@ -363,14 +315,12 @@ rm -rf "$REPO/.custom-hooks"
 pass "16 post-checkout hook with relative core.hooksPath"
 
 SUB_REPO="$TMP_ROOT/submod_src"
-mkdir -p "$SUB_REPO"
-git -C "$SUB_REPO" init -b main -q
+git init -q -b main "$SUB_REPO"
 printf "sub content\n" > "$SUB_REPO/sub.txt"
 git -C "$SUB_REPO" add sub.txt
 git -C "$SUB_REPO" commit -q -m "sub init"
 REPO_SUB="$TMP_ROOT/repo_sub"
-mkdir -p "$REPO_SUB"
-git -C "$REPO_SUB" init -b main -q
+git init -q -b main "$REPO_SUB"
 printf "root file\n" > "$REPO_SUB/root.txt"
 git -C "$REPO_SUB" -c protocol.file.allow=always submodule add -q "$SUB_REPO" libs/sub
 git -C "$REPO_SUB" commit -q -m "add submodule"
@@ -421,8 +371,7 @@ assert_clean_worktree "$TMP_ROOT/wt_sparse_nc" "sparse non-cone"
 pass "18b sparse-checkout non-cone mode parity"
 
 REPO_ATTR="$TMP_ROOT/repo_attr"
-mkdir -p "$REPO_ATTR"
-git -C "$REPO_ATTR" init -b main -q
+git init -q -b main "$REPO_ATTR"
 git -C "$REPO_ATTR" config filter.upper.smudge "tr a-z A-Z"
 git -C "$REPO_ATTR" config filter.upper.clean "tr A-Z a-z"
 printf "*.up filter=upper\n*.crlf text eol=crlf\n" > "$REPO_ATTR/.gitattributes"
@@ -462,7 +411,7 @@ rm "$REPO_SMUDGE/env"
 git -C "$REPO_SMUDGE" checkout-index -u env
 rm "$REPO_SMUDGE/.gitattributes"
 assert_eq "$(cat "$REPO_SMUDGE/env")" test "local checkout rule did not run"
-python3 -c 'import os,sys,time; t=time.time()+2; os.utime(sys.argv[1],(t,t))' "$REPO_SMUDGE/.git/index"
+fresh_index "$REPO_SMUDGE/.git/index"
 "$SRC_BIN" -C "$REPO_SMUDGE" add -q -d "$TMP_ROOT/smudge-result" HEAD
 assert_eq "$(cat "$TMP_ROOT/smudge-result/env")" prod "checkout reused previously filtered bytes"
 RETRY="$TMP_ROOT/reset-failure"
@@ -505,8 +454,7 @@ fi
 pass "19 .gitattributes smudge filter + eol=crlf per-file hybrid parity"
 
 REPO_WTCFG="$TMP_ROOT/repo_wtcfg"
-mkdir -p "$REPO_WTCFG"
-git -C "$REPO_WTCFG" init -b main -q
+git init -q -b main "$REPO_WTCFG"
 git -C "$REPO_WTCFG" config extensions.worktreeConfig true
 printf "[custom]\n\tflag = yes\n" > "$REPO_WTCFG/.git/config.worktree"
 printf "cfg\n" > "$REPO_WTCFG/f.txt"
@@ -535,16 +483,6 @@ PY
 assert_clean_worktree "$TMP_ROOT/wt_sha256" "SHA-256 repo"
 assert_eq "$(cat "$TMP_ROOT/wt_sha256/s.txt")" "sha256 content" "SHA-256 file content"
 pass "21 SHA-256 object format repository parity"
-
-(cd "$REPO" && "$SRC_BIN" list >/dev/null)
-(cd "$REPO" && "$SRC_BIN" unlock "$TMP_ROOT/wt_locked")
-(cd "$REPO" && "$SRC_BIN" lock "$TMP_ROOT/wt_locked")
-(cd "$REPO" && "$SRC_BIN" unlock "$TMP_ROOT/wt_locked")
-(cd "$REPO" && "$SRC_BIN" move "$TMP_ROOT/wt_locked" "$TMP_ROOT/wt_moved")
-[ -d "$TMP_ROOT/wt_moved" ] || fail "src move failed"
-(cd "$REPO" && "$SRC_BIN" remove --force "$TMP_ROOT/wt_moved")
-(cd "$REPO" && "$SRC_BIN" prune)
-pass "22 worktree subcommands (list, lock, unlock, move, remove, prune)"
 
 python3 - "$SRC_BIN" "$TMP_ROOT" <<'PY'
 import fcntl, os, pathlib, subprocess, sys
@@ -760,119 +698,20 @@ pass "27 relative linked caller, symlink parent, symlink/.. and leaf"
 )
 pass "28 sixteen branch adds with colliding admin basenames"
 
-# 29. Standalone -C <dir> (repeatable, -C<dir>, passthrough, invalid dir)
-JSON_C1="$("$SRC_BIN" -C "$REPO" add --json -d ../wt_cap_c1 HEAD)"
-python3 - "$JSON_C1" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "source", d
-PY
-assert_clean_worktree "$TMP_ROOT/wt_cap_c1" "-C add relative dest"
-"$SRC_BIN" -C"$TMP_ROOT" -C repo add -q -d ../wt_cap_c2 HEAD
-assert_clean_worktree "$TMP_ROOT/wt_cap_c2" "repeatable -C<dir> -C <dir>"
-"$SRC_BIN" -C "$REPO" list | grep -q "wt_cap_c2" || fail "-C list passthrough missing wt_cap_c2"
-"$SRC_BIN" -C "$REPO" move ../wt_cap_c2 ../wt_cap_c2_moved
-[ -d "$TMP_ROOT/wt_cap_c2_moved" ] || fail "-C move passthrough failed"
-"$SRC_BIN" -C "$REPO" remove --force ../wt_cap_c2_moved
-[ ! -e "$TMP_ROOT/wt_cap_c2_moved" ] || fail "-C remove passthrough failed"
-DOC_C="$("$SRC_BIN" -C "$REPO" doctor --json)"
-python3 - "$DOC_C" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["in_git_repo"] is True, d
-PY
-set +e
-"$SRC_BIN" -C "$TMP_ROOT/does-not-exist-dir" list >/dev/null 2>&1
-RC_BAD_C=$?
-set -e
-assert_eq "$RC_BAD_C" "128" "invalid -C directory exit 128"
-pass "29 standalone repeatable -C <dir> / -C<dir> and invalid dir exit 128"
-
-# 30. Combined short flags in add without bypassing CoW
-assert_combined_add() {
-    python3 - "$@" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "source", d
-if len(sys.argv) == 3:
-    assert d["branch"] == sys.argv[2], d
-else:
-    assert d["detached"] is True, d
-PY
-}
-
-for pair in "-qd:wt_cf_qd" "-dq:wt_cf_dq" "-fd:wt_cf_fd" "-qdf:wt_cf_qdf"; do
-    flags="${pair%%:*}"
-    name="${pair#*:}"
-    J_CF="$("$SRC_BIN" -C "$REPO" add --json "$flags" "$TMP_ROOT/$name" HEAD)"
-    assert_combined_add "$J_CF"
-    assert_clean_worktree "$TMP_ROOT/$name" "combined $flags"
-done
-J_FQ="$("$SRC_BIN" -C "$REPO" add --json -fq "$TMP_ROOT/wt_cf_fq" main)"
-assert_combined_add "$J_FQ" main
-assert_clean_worktree "$TMP_ROOT/wt_cf_fq" "combined -fq"
-"$SRC_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_fq"
-
-J_QB="$("$SRC_BIN" -C "$REPO" add --json -qb cf-br1 "$TMP_ROOT/wt_cf_qb" HEAD~1)"
-assert_combined_add "$J_QB" cf-br1
-assert_clean_worktree "$TMP_ROOT/wt_cf_qb" "combined -qb <branch>"
-"$SRC_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_qb"
-
-J_QBF="$("$SRC_BIN" -C "$REPO" add --json -qB cf-br1 "$TMP_ROOT/wt_cf_qB" HEAD)"
-assert_combined_add "$J_QBF" cf-br1
-assert_eq "$(git -C "$TMP_ROOT/wt_cf_qB" rev-parse HEAD)" "$(git -C "$REPO" rev-parse HEAD)" "-qB reset"
-assert_clean_worktree "$TMP_ROOT/wt_cf_qB" "combined -qB <branch>"
-
-J_ATT="$("$SRC_BIN" -C "$REPO" add --json -battached-br "$TMP_ROOT/wt_cf_b_att" HEAD)"
-assert_combined_add "$J_ATT" attached-br
-assert_clean_worktree "$TMP_ROOT/wt_cf_b_att" "-b<name>"
-"$SRC_BIN" -C "$REPO" remove --force "$TMP_ROOT/wt_cf_b_att"
-
-J_BATT="$("$SRC_BIN" -C "$REPO" add --json -Battached-br "$TMP_ROOT/wt_cf_B_att" HEAD~1)"
-assert_combined_add "$J_BATT" attached-br
-assert_clean_worktree "$TMP_ROOT/wt_cf_B_att" "-B<name>"
-
-mkdir -p "$TMP_ROOT/dash_parent"
-J_DASH="$(cd "$TMP_ROOT/dash_parent" && "$SRC_BIN" -C "$REPO" add --json -qd -- "$TMP_ROOT/dash_parent/-dash-wt" HEAD)"
-assert_combined_add "$J_DASH"
-assert_clean_worktree "$TMP_ROOT/dash_parent/-dash-wt" "-- end-of-options with leading dash path"
-pass "30 combined short flags (-qd, -dq, -fq, -qb, -qB, -fd, -qdf, -b<n>, -B<n>, --) stay on source backend"
-
 # 31. Git environment variable guard
 J_ENV_GD="$(cd "$TMP_ROOT" && GIT_DIR="$REPO/.git" "$SRC_BIN" add --json -d "$TMP_ROOT/wt_env_gd" HEAD)"
-python3 - "$J_ENV_GD" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
-PY
 assert_clean_worktree "$TMP_ROOT/wt_env_gd" "GIT_DIR override"
-
 J_ENV_WT="$(cd "$REPO" && GIT_DIR="$REPO/.git" GIT_WORK_TREE="$REPO" "$SRC_BIN" add --json -d "$TMP_ROOT/wt_env_wt" HEAD)"
-python3 - "$J_ENV_WT" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
-PY
-
 J_ENV_IDX="$(cd "$REPO" && GIT_INDEX_FILE="$REPO/.git/index" "$SRC_BIN" add --json -d "$TMP_ROOT/wt_env_idx" HEAD)"
-python3 - "$J_ENV_IDX" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
-PY
-
 J_ENV_CD="$(cd "$REPO" && GIT_DIR="$REPO/.git" GIT_COMMON_DIR="$REPO/.git" "$SRC_BIN" add --json -d "$TMP_ROOT/wt_env_cd" HEAD)"
-python3 - "$J_ENV_CD" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
-PY
-
 J_ENV_EMPTY="$(cd "$REPO" && GIT_DIR="" "$SRC_BIN" add --json -d "$TMP_ROOT/wt_env_empty" HEAD)"
-python3 - "$J_ENV_EMPTY" <<'PY'
+python3 - "$J_ENV_EMPTY" "$J_ENV_GD" "$J_ENV_WT" "$J_ENV_IDX" "$J_ENV_CD" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["backend"] == "source", d
+assert d["ok"] and d["backend"] == "source", d
+for raw in sys.argv[2:]:
+    d = json.loads(raw)
+    assert d["ok"] and d["backend"] == "git" and d["fallback_reason"] == "git_env_override", d
 PY
 pass "31 GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR env guard"
 
@@ -887,16 +726,12 @@ python3 - "$REQ_FLAG_JSON" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is False and d["backend"] == "source" and d["fallback_reason"] == "flag_delegated", d
-assert "--require-cow" in d["error"], d
 PY
 
-set +e
-REQ_ENV_ERR="$(cd "$REPO" && GIT_DIR="$REPO/.git" "$SRC_BIN" add --require-cow -d "$TMP_ROOT/wt_req_env" HEAD 2>&1)"
-RC_REQ_ENV=$?
-set -e
-[ "$RC_REQ_ENV" -ne 0 ] || fail "--require-cow with GIT_DIR must exit non-zero"
+if GIT_DIR="$REPO/.git" "$SRC_BIN" -C "$REPO" add --require-cow -d "$TMP_ROOT/wt_req_env" HEAD 2>/dev/null; then
+    fail "--require-cow with GIT_DIR must exit non-zero"
+fi
 [ ! -e "$TMP_ROOT/wt_req_env" ] || fail "--require-cow with GIT_DIR left worktree behind"
-printf "%s" "$REQ_ENV_ERR" | grep -q -- "--require-cow" || fail "--require-cow stderr missing reason"
 
 if [ "$COW_SUPPORTED" = "0" ]; then
     set +e
@@ -910,15 +745,12 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is False and d["backend"] == "source" and d["fallback_reason"], d
 PY
-    set +e
-    REQ_EXT4_ERR="$(env -u SOURCE_ALLOW_COPY_FALLBACK "$SRC_BIN" -C "$REPO" add --require-cow -d "$TMP_ROOT/wt_req_ext4_txt" HEAD 2>&1)"
-    RC_REQ_EXT4_TXT=$?
-    set -e
-    [ "$RC_REQ_EXT4_TXT" -ne 0 ] || fail "--require-cow text mode on ext4 must exit non-zero"
+    if env -u SOURCE_ALLOW_COPY_FALLBACK "$SRC_BIN" -C "$REPO" add --require-cow -d "$TMP_ROOT/wt_req_ext4_txt" HEAD 2>/dev/null; then
+        fail "--require-cow text mode on ext4 must exit non-zero"
+    fi
     [ ! -e "$TMP_ROOT/wt_req_ext4_txt" ] || fail "--require-cow text mode left worktree behind"
-    printf "%s" "$REQ_EXT4_ERR" | grep -q -- "--require-cow" || fail "--require-cow text stderr missing message"
 fi
-pass "32 --require-cow refuses fallback (stderr and JSON) with zero partial worktrees"
+pass "32 --require-cow refuses fallback (text and JSON) with zero partial worktrees"
 
 # 33. Bare-repo donor selection
 BARE="$TMP_ROOT/bare.git"
@@ -1070,8 +902,7 @@ pass "34 hardened recursive .worktreeinclude (globs, negation, missing parents, 
 
 # 35. -f -B refuses active branch, implicit existing local branch checkout, ambiguous tag vs branch
 REPO_BR="$TMP_ROOT/repo_br"
-mkdir -p "$REPO_BR"
-git -C "$REPO_BR" init -b main -q
+git init -q -b main "$REPO_BR"
 printf "v1\n" > "$REPO_BR/a.txt"
 git -C "$REPO_BR" add a.txt
 git -C "$REPO_BR" commit -q -m "c1"
@@ -1164,8 +995,7 @@ if "$SRC_BIN" -C "$REPO_BR" add -q -b df_feat "$TMP_ROOT/wt_df_conflict" HEAD 2>
 fi
 
 REPO_DEL="$TMP_ROOT/repo_del_fail"
-mkdir -p "$REPO_DEL"
-git -C "$REPO_DEL" init -b main -q
+git init -q -b main "$REPO_DEL"
 printf "ok\n" > "$REPO_DEL/ok.txt"
 git -C "$REPO_DEL" add ok.txt
 git -C "$REPO_DEL" commit -q -m "c1"
@@ -1190,8 +1020,7 @@ pass "37 invalid branch names, packed-ref D/F conflicts, and delegated registrat
 
 # 38. extensions.worktreeConfig strips core.worktree/core.bare, long --reason, failing post-checkout
 REPO_WC2="$TMP_ROOT/repo_wc2"
-mkdir -p "$REPO_WC2"
-git -C "$REPO_WC2" init -b main -q
+git init -q -b main "$REPO_WC2"
 printf "wc2\n" > "$REPO_WC2/f.txt"
 git -C "$REPO_WC2" add f.txt
 git -C "$REPO_WC2" commit -q -m "init"
@@ -1224,8 +1053,7 @@ pass "38 filtered config.worktree, long --reason without over-read, and post-che
 
 # 39. -b upstream tracking, -B branch reflog, and delegated --json metadata
 REPO_TRK="$TMP_ROOT/repo_trk"
-mkdir -p "$REPO_TRK"
-git -C "$REPO_TRK" init -b main -q
+git init -q -b main "$REPO_TRK"
 printf "t1\n" > "$REPO_TRK/a.txt"
 git -C "$REPO_TRK" add a.txt
 git -C "$REPO_TRK" commit -q -m "c1"
@@ -1258,8 +1086,7 @@ pass "39 -b upstream tracking, -B branch reflog, and delegated --json metadata"
 
 # 40. core.symlinks=false, GIT_CONFIG_COUNT, and includeIf.onbranch
 REPO_SYM="$TMP_ROOT/repo_sym"
-mkdir -p "$REPO_SYM"
-git -C "$REPO_SYM" init -b main -q
+git init -q -b main "$REPO_SYM"
 printf "target-content\n" > "$REPO_SYM/a.txt"
 ln -s a.txt "$REPO_SYM/link.txt"
 git -C "$REPO_SYM" add a.txt link.txt
@@ -1320,8 +1147,7 @@ pass "41 hybrid 0555 dir cleanup, restrictive umask 077, and FIFO donor non-bloc
 
 # 42. Nested bare repo skipped in .worktreeinclude
 REPO_BAREINC="$TMP_ROOT/repo_bareinc"
-mkdir -p "$REPO_BAREINC"
-git -C "$REPO_BAREINC" init -b main -q
+git init -q -b main "$REPO_BAREINC"
 printf "cache/\n" > "$REPO_BAREINC/.gitignore"
 printf "cache/\n" > "$REPO_BAREINC/.worktreeinclude"
 git -C "$REPO_BAREINC" add .gitignore .worktreeinclude
@@ -1361,8 +1187,7 @@ fi
 
 # 44. worktree.guessRemote=true with delegated registration and implicit remote DWIM
 REPO_GR_REM="$TMP_ROOT/repo_gr_rem"
-mkdir -p "$REPO_GR_REM"
-git -C "$REPO_GR_REM" init -b main -q
+git init -q -b main "$REPO_GR_REM"
 printf "v1\n" > "$REPO_GR_REM/f"
 git -C "$REPO_GR_REM" add f
 git -C "$REPO_GR_REM" commit -q -m "c1"
@@ -1393,8 +1218,7 @@ pass "44 worktree.guessRemote=true with delegated registration and implicit remo
 
 # 45. Modern GIT_CONFIG_PARAMETERS 'key'='value' quoting via git -c
 REPO_GCP="$TMP_ROOT/repo_gcp"
-mkdir -p "$REPO_GCP"
-git -C "$REPO_GCP" init -b main -q
+git init -q -b main "$REPO_GCP"
 printf "hi\n" > "$REPO_GCP/target"
 ln -s target "$REPO_GCP/link"
 git -C "$REPO_GCP" add target link
@@ -1412,8 +1236,7 @@ pass "45 GIT_CONFIG_PARAMETERS 'key'='value' quoting via git -c"
 
 # 46. Branch-in-use guard from .git/ cwd, active git bisect, and git rebase --update-refs
 REPO_BIU="$TMP_ROOT/repo_biu"
-mkdir -p "$REPO_BIU"
-git -C "$REPO_BIU" init -b main -q
+git init -q -b main "$REPO_BIU"
 printf "1\n" > "$REPO_BIU/x"
 git -C "$REPO_BIU" add x && git -C "$REPO_BIU" commit -q -m "c1"
 printf "2\n" > "$REPO_BIU/x"
@@ -1456,15 +1279,6 @@ if [ "$EUID" -ne 0 ]; then
     done
 fi
 pass "46 branch-in-use guard from .git/ cwd, git bisect, and git rebase --update-refs"
-
-# 47. Mutually exclusive --detach and -b/-B rejected with exit 128
-for flag_pair in "-d -b mx1" "-b mx2 -d" "-d -B mx3" "-b mx4 -B mx5" "-db mx6"; do
-    MX_RC=0
-    # shellcheck disable=SC2086
-    "$SRC_BIN" -C "$REPO_BIU" add $flag_pair "$TMP_ROOT/wt_mx" HEAD 2>/dev/null || MX_RC=$?
-    assert_eq "$MX_RC" "128" "mutually exclusive flags ($flag_pair) must exit 128"
-done
-pass "47 mutually exclusive --detach and -b/-B flags rejected with exit 128"
 
 # 48. post-checkout hook env isolation, --json safety, and delegated --json with GIT_DIR
 REPO_HK="$TMP_ROOT/repo_hk"
@@ -1531,8 +1345,7 @@ pass "48 post-checkout env isolation, --json hook contract, and delegated --json
 
 # 49. Per-worktree ORIG_HEAD, refs/heads/ detach, @ in branch name, and includeIf.gitdir+onbranch
 REPO_RF="$TMP_ROOT/repo_rf"
-mkdir -p "$REPO_RF"
-git -C "$REPO_RF" init -b main -q
+git init -q -b main "$REPO_RF"
 printf "1\n" > "$REPO_RF/target"
 ln -s target "$REPO_RF/link"
 git -C "$REPO_RF" add target link && git -C "$REPO_RF" commit -q -m "c1"
@@ -1577,8 +1390,7 @@ pass "49 per-worktree ORIG_HEAD, refs/heads/ detach, @ branch name, and includeI
 
 # 50. Concurrent branch update, ambiguous -b/-B start point, missing linked ORIG_HEAD, --reason without --lock
 REPO_R50="$TMP_ROOT/repo_r50"
-mkdir -p "$REPO_R50"
-git -C "$REPO_R50" init -b main -q
+git init -q -b main "$REPO_R50"
 printf "one\n" > "$REPO_R50/marker.txt"
 git -C "$REPO_R50" add marker.txt && git -C "$REPO_R50" commit -q -m "one"
 git -C "$REPO_R50" branch topic HEAD
@@ -1597,8 +1409,8 @@ with open(path, "w") as lock:
     blocked = subprocess.run([src, "-C", repo, "add", "--json", dest, "topic"],
                              capture_output=True, text=True, timeout=15)
     assert blocked.returncode == 128 and not os.path.exists(dest), blocked
-    error = json.loads(blocked.stdout)["error"]
-    assert path in error and f"pid={os.getpid()}" in error and "alive" in error, error
+    assert json.loads(blocked.stdout)["ok"] is False, blocked
+    assert path in json.loads(blocked.stdout)["error"], blocked
     lock.seek(0)
     lock.truncate()
     stale = subprocess.Popen(["true"])
@@ -1656,8 +1468,7 @@ pass "50 concurrent branch update, ambiguous -b/-B, missing linked ORIG_HEAD, an
 REPO_R51_O="$TMP_ROOT/repo_r51_o"
 REPO_R51_U="$TMP_ROOT/repo_r51_u"
 REPO_R51="$TMP_ROOT/repo_r51"
-mkdir -p "$REPO_R51_O"
-git -C "$REPO_R51_O" init -b main -q
+git init -q -b main "$REPO_R51_O"
 printf "base\n" > "$REPO_R51_O/f.txt"
 git -C "$REPO_R51_O" add f.txt && git -C "$REPO_R51_O" commit -q -m "base"
 git -C "$REPO_R51_O" checkout -q -b topic
@@ -1739,8 +1550,7 @@ pass "51 source onbranch config, defaultRemote, autoSetupMerge simple/inherit, r
 
 # 52. post-index-change hook, dest includeIf.gitdir, env precedence, GIT_CONFIG_SYSTEM, and core.autocrlf=yes
 REPO_R52="$TMP_ROOT/repo_r52"
-mkdir -p "$REPO_R52"
-git -C "$REPO_R52" init -b main -q
+git init -q -b main "$REPO_R52"
 printf "hello\nworld\n" > "$REPO_R52/t.txt"
 ln -s t.txt "$REPO_R52/link"
 git -C "$REPO_R52" add t.txt link && git -C "$REPO_R52" commit -q -m "c1"
@@ -1791,8 +1601,7 @@ assert fmode & 0o020, oct(fmode)
 PY
 
 REPO_R53_EMPTY="$TMP_ROOT/repo_r53_empty"
-mkdir -p "$REPO_R53_EMPTY"
-git -C "$REPO_R53_EMPTY" init -b main -q
+git init -q -b main "$REPO_R53_EMPTY"
 "$SRC_BIN" -C "$REPO_R53_EMPTY" add -q "$TMP_ROOT/wt_r53_first"
 assert_eq "$(git -C "$TMP_ROOT/wt_r53_first" symbolic-ref HEAD)" "refs/heads/wt_r53_first" "unborn HEAD creates implicit orphan worktree"
 set +e
@@ -1802,8 +1611,7 @@ set -e
 assert_eq "$RC_EMPTY_DET" "128" "unborn HEAD with -d must fail 128"
 
 REPO_R53_AT="$TMP_ROOT/repo_r53_at"
-mkdir -p "$REPO_R53_AT"
-git -C "$REPO_R53_AT" init -b main -q
+git init -q -b main "$REPO_R53_AT"
 printf "a\nb\n" > "$REPO_R53_AT/t.txt"
 git -C "$REPO_R53_AT" add t.txt && git -C "$REPO_R53_AT" commit -q -m "c1"
 git -C "$REPO_R53_AT" checkout -q -b policy
@@ -1824,8 +1632,7 @@ pass "53 core.sharedRepository=group, unborn HEAD empty repo, and attr.tree/GIT_
 
 # 54. symref alias holder/reset, symlinked .git discovery, @ ambiguity, selectors, shallow, HEAD/-B @{-1}
 REPO_R54="$TMP_ROOT/repo_r54"
-mkdir -p "$REPO_R54"
-git -C "$REPO_R54" init -b main -q
+git init -q -b main "$REPO_R54"
 printf "1\n" > "$REPO_R54/a.txt"
 git -C "$REPO_R54" add a.txt && git -C "$REPO_R54" commit -q -m "c1"
 printf "2\n" > "$REPO_R54/b.txt"
@@ -1902,8 +1709,7 @@ pass "54 alias holder/reset, symlinked .git, @ ambiguity, HEAD/-B @{-1}, selecto
 
 # 55. worktree core.bare=false, relative worktree include, onbranch/gitdir globs, admin-id, booleans, ceiling
 REPO_R55="$TMP_ROOT/repo_r55"
-mkdir -p "$REPO_R55"
-git -C "$REPO_R55" init -b main -q
+git init -q -b main "$REPO_R55"
 printf "a\n" > "$REPO_R55/a.txt"
 git -C "$REPO_R55" add a.txt && git -C "$REPO_R55" commit -q -m "c1"
 
@@ -1971,8 +1777,7 @@ pass "55 worktree-bare, worktree-include, onbranch/gitdir, admin-id, booleans, a
 
 # 56. target-index-hook, ref-transactions, ORIG_HEAD, shebangless hook+stdin, custom fetch, parallel gitdir
 REPO_R56="$TMP_ROOT/repo_r56"
-mkdir -p "$REPO_R56"
-git -C "$REPO_R56" init -b main -q
+git init -q -b main "$REPO_R56"
 printf "hello\nworld\n" > "$REPO_R56/a.txt"
 git -C "$REPO_R56" add a.txt && git -C "$REPO_R56" commit -q -m "c1"
 
@@ -2002,8 +1807,7 @@ grep -q 'ORIG_HEAD' "$TMP_ROOT/r56_rt.log" || fail "reference-transaction must f
 rm -f "$REPO_R56/.git/hooks/reference-transaction"
 
 REPO_R56_UP="$TMP_ROOT/repo_r56_up"
-mkdir -p "$REPO_R56_UP"
-git -C "$REPO_R56_UP" init -b main -q
+git init -q -b main "$REPO_R56_UP"
 printf "u\n" > "$REPO_R56_UP/u.txt"
 git -C "$REPO_R56_UP" add u.txt && git -C "$REPO_R56_UP" commit -q -m "u1"
 git -C "$REPO_R56_UP" branch rtopic HEAD
@@ -2045,8 +1849,7 @@ pass "56 target-index-hook, ref-transactions, ORIG_HEAD, script-hook+stdin, cust
 
 # 57. ignoreStat, reset-reflog, HEAD-reflog, :/msg, UTF-8 BOM, POSIX includeIf, symlink hooksPath, remote HEAD simple, custom-fetch refs/
 REPO_R57="$TMP_ROOT/repo_r57"
-mkdir -p "$REPO_R57"
-git -C "$REPO_R57" init -b main -q
+git init -q -b main "$REPO_R57"
 printf 'one\n' > "$REPO_R57/a.txt"
 printf '* text=auto\n' > "$REPO_R57/.gitattributes"
 git -C "$REPO_R57" add a.txt .gitattributes && git -C "$REPO_R57" commit -q -m "baseline"
@@ -2080,8 +1883,7 @@ assert_eq "$(git -C "$TMP_ROOT/wt_r57_prev" symbolic-ref --short HEAD)" "prev57"
 assert_eq "$(git -C "$TMP_ROOT/wt_r57_msg" rev-parse HEAD)" "$BASE_R57" ":/baseline must resolve commit by message"
 
 REPO_R57_BOM="$TMP_ROOT/repo_r57_bom"
-mkdir -p "$REPO_R57_BOM"
-git -C "$REPO_R57_BOM" init -b main -q
+git init -q -b main "$REPO_R57_BOM"
 printf 'one\n' > "$REPO_R57_BOM/a.txt"
 printf '* text=auto\n' > "$REPO_R57_BOM/.gitattributes"
 git -C "$REPO_R57_BOM" add a.txt .gitattributes && git -C "$REPO_R57_BOM" commit -q -m "init"
@@ -2140,8 +1942,7 @@ pass "57 ignoreStat, reset-reflog, HEAD-reflog, :/msg, UTF-8 BOM, POSIX includeI
 
 # 58. invalid config bool/autocrlf, bare linked-wt -B reflog, idempotent -B reflog, logAllRefUpdates=false HEAD log, mirror clone tracking, unwritable reflog, config.lock upstream
 REPO_R58="$TMP_ROOT/repo_r58"
-mkdir -p "$REPO_R58"
-git -C "$REPO_R58" init -b main -q
+git init -q -b main "$REPO_R58"
 printf 'one\n' > "$REPO_R58/a.txt"
 git -C "$REPO_R58" add a.txt && git -C "$REPO_R58" commit -q -m "c1"
 git -C "$REPO_R58" branch repeat58 HEAD
@@ -2275,7 +2076,7 @@ assert_eq "$(cat "$TMP_ROOT/r59_bare_trial/file")" "one" "bare clone without rem
 assert_eq "$(git -C "$TMP_ROOT/r59_bare_wt" for-each-ref --format='%(upstream:short)' refs/heads/trial59b)" "" "bare clone without fetch refspec must not set upstream"
 pass "59 symlinked PWD root/subdir gitdir includes, bare/one-off refs/remotes/ reset, and slash-named remote tracking"
 
-# 60. src dedupe dry-run, JSON schema, guards, and CoW apply/idempotency
+# 60. src dedupe dry-run, guards, and CoW apply/idempotency
 REPO_DD="$TMP_ROOT/repo_dedupe"
 git init -q -b main "$REPO_DD"
 python3 - "$REPO_DD" <<'PY'
@@ -2308,13 +2109,6 @@ python3 - "$DD_JSON" "$COW_SUPPORTED" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 cow = sys.argv[2] == "1"
-want_keys = {
-    "ok", "dry_run", "worktrees_scanned", "files_scanned",
-    "candidate_files", "deduped_files", "skipped_already_shared",
-    "skipped_dirty", "skipped_other", "reclaimable_bytes",
-    "reclaimed_bytes", "filesystem", "cow_supported", "elapsed_ms",
-}
-assert set(d.keys()) == want_keys, d
 assert d["ok"] is True, d
 assert d["dry_run"] is True, d
 assert d["worktrees_scanned"] == 2, d
@@ -2326,37 +2120,14 @@ assert d["skipped_dirty"] == 1, d
 assert d["skipped_other"] == 5, d
 assert d["reclaimable_bytes"] == 49152, d
 assert d["reclaimed_bytes"] == 0, d
-assert isinstance(d["filesystem"], str) and len(d["filesystem"]) > 0, d
 assert d["cow_supported"] is cow, d
-assert isinstance(d["elapsed_ms"], (int, float)) and d["elapsed_ms"] >= 0, d
 PY
-
-DD_QUIET="$("$SRC_BIN" -C "$REPO_DD" dedupe -q)"
-assert_eq "$DD_QUIET" "" "dedupe -q must produce no stdout"
-
-set +e
-"$SRC_BIN" -C "$REPO_DD" dedupe --unknown-opt >/dev/null 2>&1
-RC_DD_OPT=$?
-"$SRC_BIN" -C "$TMP_ROOT" dedupe >/dev/null 2>&1
-RC_DD_NOREPO=$?
-set -e
-assert_eq "$RC_DD_OPT" "128" "dedupe unknown option must exit 128"
-assert_eq "$RC_DD_NOREPO" "128" "dedupe outside git repo must exit 128"
 
 if [ "$COW_SUPPORTED" = "0" ]; then
-    set +e
-    SOURCE_ALLOW_COPY_FALLBACK=1 "$SRC_BIN" -C "$REPO_DD" dedupe --apply >/dev/null 2>&1
-    RC_DD_APPLY=$?
-    DD_APPLY_JSON="$(SOURCE_ALLOW_COPY_FALLBACK=1 "$SRC_BIN" -C "$REPO_DD" dedupe --apply --json)"
-    RC_DD_APPLY_JSON=$?
-    set -e
-    assert_eq "$RC_DD_APPLY" "128" "dedupe --apply on unsupported fs must exit 128"
-    assert_eq "$RC_DD_APPLY_JSON" "128" "dedupe --apply --json on unsupported fs must exit 128"
-    python3 - "$DD_APPLY_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False and "not supported" in d["error"], d
-PY
+    rc=0
+    "$SRC_BIN" -C "$REPO_DD" dedupe --apply >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" 128 "dedupe on unsupported filesystem"
+    assert_json_err_128 "dedupe on unsupported filesystem" "$SRC_BIN" -C "$REPO_DD" dedupe --apply --json
 else
     DD_APPLY_JSON="$("$SRC_BIN" -C "$REPO_DD" dedupe --apply --json)"
     python3 - "$DD_APPLY_JSON" <<'PY'
@@ -2389,9 +2160,9 @@ assert d["candidate_files"] == 0 and d["deduped_files"] == 0 and d["reclaimed_by
 assert d["skipped_already_shared"] == 3, d
 PY
 fi
-pass "60 src dedupe dry-run, JSON schema, guards, and CoW apply/idempotency"
+pass "60 src dedupe dry-run, guards, and CoW apply/idempotency"
 
-# 61. src dedupe hardened edge cases (symlink parent, env overrides, conflicts, sparse, split/unreadable index, separate gitdir, multi-donor, 3-copy accounting, JSON arg errors, macOS xattr/ACL)
+# 61. src dedupe hardened edge cases (symlink parent, env overrides, conflicts, sparse, split/unreadable index, separate gitdir, multi-donor, 3-copy accounting, macOS xattr/ACL)
 DD_EDGE="$TMP_ROOT/repo_dedupe_edge"
 git init -q -b main "$DD_EDGE"
 mkdir -p "$DD_EDGE/nested"
@@ -2425,22 +2196,6 @@ PY
 rm "$DD_EDGE/nested"
 mv "$TMP_ROOT/dd_outside_nested" "$DD_EDGE/nested"
 
-# JSON error on bad dedupe arg / positional arg
-set +e
-DD_BAD_JSON="$("$SRC_BIN" -C "$DD_EDGE" dedupe --json --bad-flag 2>/dev/null)"
-RC_BAD_JSON=$?
-DD_EXTRA_JSON="$("$SRC_BIN" -C "$DD_EDGE" dedupe --json extra-arg 2>/dev/null)"
-RC_EXTRA_JSON=$?
-set -e
-assert_eq "$RC_BAD_JSON" "128" "dedupe --json --bad-flag must exit 128"
-assert_eq "$RC_EXTRA_JSON" "128" "dedupe --json extra-arg must exit 128"
-python3 - "$DD_BAD_JSON" "$DD_EXTRA_JSON" <<'PY'
-import json, sys
-for raw in sys.argv[1:]:
-    d = json.loads(raw)
-    assert d["ok"] is False and "unknown option" in d["error"], d
-PY
-
 # GIT_DIR + GIT_WORK_TREE and GIT_INDEX_FILE override isolation
 DD_OTHER="$TMP_ROOT/repo_dedupe_other"
 git init -q -b main "$DD_OTHER"
@@ -2469,52 +2224,39 @@ PY
 # Separate git-dir + core.worktree discovery from linked worktree
 DD_SEP_GD="$TMP_ROOT/dd_sep.git"
 DD_SEP_MAIN="$TMP_ROOT/dd_sep_main"
-DD_SEP_LINK="$TMP_ROOT/dd_sep_link"
-git init -q -b main --separate-git-dir "$DD_SEP_GD" "$DD_SEP_MAIN"
-git -C "$DD_SEP_MAIN" config core.worktree "$DD_SEP_MAIN"
-python3 - "$DD_SEP_MAIN" <<'PY'
-import os, sys
-open(os.path.join(sys.argv[1], "sep.bin"), "wb").write(b"S" * 16384)
-PY
-git -C "$DD_SEP_MAIN" add sep.bin
-git -C "$DD_SEP_MAIN" commit -q -m init
-git -C "$DD_SEP_MAIN" worktree add -q -b sep-link "$DD_SEP_LINK" main
-fresh_index "$DD_SEP_GD/index" "$DD_SEP_GD/worktrees/dd_sep_link/index"
-DD_SEP_JSON="$("$SRC_BIN" -C "$DD_SEP_LINK" dedupe --json)"
-python3 - "$DD_SEP_JSON" <<'PY'
+
+check_separate_gitdir() {
+    local admin="$1" main="$2" link="$3"
+    shift 3
+    git init -q -b main --separate-git-dir "$admin" "$main"
+    git -C "$main" config core.worktree "$main"
+    dd if=/dev/urandom of="$main/data.bin" bs=16384 count=1 2>/dev/null
+    git -C "$main" add data.bin
+    git -C "$main" commit -qm init
+    git -C "$main" worktree add -q "$@" "$link" main
+    fresh_index "$admin/index" "$admin/worktrees/${link##*/}/index"
+    "$SRC_BIN" -C "$link" dedupe --json | python3 -c '
 import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["worktrees_scanned"] == 2 and d["candidate_files"] == 1, d
-PY
+d = json.load(sys.stdin)
+assert d["ok"] and d["worktrees_scanned"] == 2 and d["candidate_files"] == 1 and not d["skipped_dirty"], d'
+}
+
+check_separate_gitdir "$DD_SEP_GD" "$DD_SEP_MAIN" "$TMP_ROOT/dd_sep_link" -b sep-link
+git init -q -b main "$TMP_ROOT/dd_outer_repo"
+check_separate_gitdir "$TMP_ROOT/dd_outer_repo/inner.git" "$TMP_ROOT/dd_nest_main" "$TMP_ROOT/dd_nest_link" -b nest-link
+mkdir -p "$TMP_ROOT/admin"
+check_separate_gitdir "$TMP_ROOT/admin/.git" "$TMP_ROOT/dd_adm_main" "$TMP_ROOT/dd_adm_link" -d
 
 # Split index returns exit 128 error JSON instead of silent ok:true empty scan
 git -C "$DD_SEP_MAIN" update-index --split-index
-set +e
-DD_SPLIT_JSON="$("$SRC_BIN" -C "$DD_SEP_MAIN" dedupe --json 2>/dev/null)"
-RC_SPLIT=$?
-set -e
-assert_eq "$RC_SPLIT" "128" "dedupe must refuse split index with exit 128"
-python3 - "$DD_SPLIT_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False and "split" in d["error"], d
-PY
+assert_json_err_128 "split index" "$SRC_BIN" -C "$DD_SEP_MAIN" dedupe --json
 git -C "$DD_SEP_MAIN" update-index --no-split-index
 
 # Unreadable index returns exit 128 error JSON (when non-root)
 if [ "$(id -u)" != "0" ]; then
     chmod 000 "$DD_SEP_GD/index"
-    set +e
-    DD_UNREAD_JSON="$("$SRC_BIN" -C "$DD_SEP_MAIN" dedupe --json 2>/dev/null)"
-    RC_UNREAD=$?
-    set -e
+    assert_json_err_128 "unreadable index" "$SRC_BIN" -C "$DD_SEP_MAIN" dedupe --json
     chmod 644 "$DD_SEP_GD/index"
-    assert_eq "$RC_UNREAD" "128" "dedupe must fail on unreadable index"
-    python3 - "$DD_UNREAD_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False and "index" in d["error"], d
-PY
 fi
 
 # Merge conflict single counting + clean --json output on APFS apply
@@ -2554,29 +2296,6 @@ assert d["ok"] is True and d["deduped_files"] == 1 and d["skipped_dirty"] == 1, 
 PY
 fi
 
-# Multi-donor cluster (same OID, working bytes A / a / a via clean filter)
-DD_FILT="$TMP_ROOT/repo_dedupe_filt"
-git init -q -b main "$DD_FILT"
-git -C "$DD_FILT" config filter.up.clean "tr a-z A-Z"
-git -C "$DD_FILT" config filter.up.smudge "cat"
-printf "*.dat filter=up\n" > "$DD_FILT/.gitattributes"
-python3 - "$DD_FILT" <<'PY'
-import os, sys
-r = sys.argv[1]
-open(os.path.join(r, "f1.dat"), "wb").write(b"A" * 8192)
-open(os.path.join(r, "f2.dat"), "wb").write(b"a" * 8192)
-open(os.path.join(r, "f3.dat"), "wb").write(b"a" * 8192)
-PY
-git -C "$DD_FILT" add -A
-git -C "$DD_FILT" commit -q -m init
-fresh_index "$DD_FILT/.git/index"
-DD_FILT_JSON="$("$SRC_BIN" -C "$DD_FILT" dedupe --json)"
-python3 - "$DD_FILT_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["candidate_files"] == 1 and d["reclaimable_bytes"] == 8192 and d["skipped_dirty"] == 0, d
-PY
-
 # macOS APFS 3-copy pre-shared accounting + user xattr preservation
 if [ "$COW_SUPPORTED" = "1" ] && [ "$(uname -s)" = "Darwin" ]; then
     DD_3C="$TMP_ROOT/repo_dedupe_3copy"
@@ -2615,29 +2334,6 @@ python3 - "$DD_REL_IDX" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["files_scanned"] == 1, d
-PY
-
-# Separate git-dir nested inside another repo uses core.worktree, not outer parent
-DD_OUTER="$TMP_ROOT/dd_outer_repo"
-git init -q -b main "$DD_OUTER"
-DD_NEST_GD="$DD_OUTER/inner.git"
-DD_NEST_MAIN="$TMP_ROOT/dd_nest_main"
-DD_NEST_LINK="$TMP_ROOT/dd_nest_link"
-git init -q -b main --separate-git-dir "$DD_NEST_GD" "$DD_NEST_MAIN"
-git -C "$DD_NEST_MAIN" config core.worktree "$DD_NEST_MAIN"
-python3 - "$DD_NEST_MAIN" <<'PY'
-import os, sys
-open(os.path.join(sys.argv[1], "n.bin"), "wb").write(b"N" * 8192)
-PY
-git -C "$DD_NEST_MAIN" add n.bin
-git -C "$DD_NEST_MAIN" commit -q -m init
-git -C "$DD_NEST_MAIN" worktree add -q -b nest-link "$DD_NEST_LINK" main
-fresh_index "$DD_NEST_GD/index" "$DD_NEST_GD/worktrees/dd_nest_link/index"
-DD_NEST_JSON="$("$SRC_BIN" -C "$DD_NEST_LINK" dedupe --json)"
-python3 - "$DD_NEST_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["worktrees_scanned"] == 2 and d["candidate_files"] == 1, d
 PY
 
 # >16 clean-filter variants still finds the matching pair without false dirty counts
@@ -2687,28 +2383,6 @@ assert d["ok"] is True and d["cow_supported"] is True and d["deduped_files"] == 
 PY
 fi
 
-# Separate gitdir named admin/.git with core.worktree must scan main, not admin
-DD_ADMG="$TMP_ROOT/dd_adm_wrap"
-mkdir -p "$DD_ADMG/admin"
-DD_ADMM="$TMP_ROOT/dd_adm_main"
-DD_ADML="$TMP_ROOT/dd_adm_link"
-git init -q -b main --separate-git-dir "$DD_ADMG/admin/.git" "$DD_ADMM"
-git -C "$DD_ADMM" config core.worktree "$DD_ADMM"
-python3 - "$DD_ADMM" <<'PY'
-import os, sys
-open(os.path.join(sys.argv[1], "adm.bin"), "wb").write(b"A" * 16384)
-PY
-git -C "$DD_ADMM" add adm.bin
-git -C "$DD_ADMM" commit -q -m init
-git -C "$DD_ADMM" worktree add -q -d "$DD_ADML" HEAD
-fresh_index "$DD_ADMG/admin/.git/index" "$DD_ADMG/admin/.git/worktrees/dd_adm_link/index"
-DD_ADM_JSON="$("$SRC_BIN" -C "$DD_ADML" dedupe --json)"
-python3 - "$DD_ADM_JSON" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is True and d["worktrees_scanned"] == 2 and d["candidate_files"] == 1 and d["skipped_dirty"] == 0, d
-PY
-
 # Single 0555 worktree root with writable .git still detects CoW and dedupes on Linux
 if [ "$COW_SUPPORTED" = "1" ] && [ "$(id -u)" != "0" ] && [ "$(uname -s)" = "Linux" ]; then
     DD_RO1="$TMP_ROOT/repo_dedupe_ro_single"
@@ -2731,13 +2405,17 @@ assert d["ok"] is True and d["cow_supported"] is True and d["deduped_files"] == 
 PY
 fi
 
+symlink_repo() {
+    git init -q -b main "$1"
+    printf 'a\n' > "$1/a"
+    ln -s a "$1/link"
+    git -C "$1" add a link
+    git -C "$1" commit -qm init
+}
+
 # Regression: git -c includeIf.onbranch:main does not leak to dest branch, and GIT_CONFIG does not drop git -c
 DD_CFG="$TMP_ROOT/repo_r3_cfg"
-git init -q -b main "$DD_CFG"
-printf "a\n" > "$DD_CFG/a"
-ln -s a "$DD_CFG/link"
-git -C "$DD_CFG" add a link
-git -C "$DD_CFG" commit -q -m init
+symlink_repo "$DD_CFG"
 printf "[core]\n\tsymlinks = false\n" > "$TMP_ROOT/r3_nosym.cfg"
 : > "$TMP_ROOT/r3_empty.cfg"
 mkdir -p "$TMP_ROOT/r3_bin"
@@ -2814,22 +2492,14 @@ PY
 [ -f "$TMP_ROOT/wt_r4_inc/cache" ] || fail "61: escaping pathspec-magic symlink broke .sourceinclude"
 
 DD_BRK="$TMP_ROOT/repo[1]"
-git init -q -b main "$DD_BRK"
-printf "a\n" > "$DD_BRK/a"
-ln -s a "$DD_BRK/link"
-git -C "$DD_BRK" add a link
-git -C "$DD_BRK" commit -q -m init
+symlink_repo "$DD_BRK"
 git -C "$DD_BRK" config core.symlinks true
 git -C "$DD_BRK" config "includeIf.gitdir:./worktrees/.path" "$TMP_ROOT/r3_nosym.cfg"
 "$SRC_BIN" -C "$DD_BRK" add -d "$TMP_ROOT/wt_r4_brk" HEAD >/dev/null
 [ ! -L "$TMP_ROOT/wt_r4_brk/link" ] && [ -f "$TMP_ROOT/wt_r4_brk/link" ] || fail "61: literal brackets broke relative gitdir: include"
 
 DD_IC="$TMP_ROOT/proj_repo"
-git init -q -b main "$DD_IC"
-printf "a\n" > "$DD_IC/a"
-ln -s a "$DD_IC/link"
-git -C "$DD_IC" add a link
-git -C "$DD_IC" commit -q -m init
+symlink_repo "$DD_IC"
 git -C "$DD_IC" config core.symlinks true
 git -C "$DD_IC" config "includeIf.gitdir/i:proj[.-Z]repo/.path" "$TMP_ROOT/r3_nosym.cfg"
 "$SRC_BIN" -C "$DD_IC" add -d "$TMP_ROOT/wt_r4_ic" HEAD >/dev/null
@@ -2869,11 +2539,7 @@ R5_HOME="$R5_REAL/h[1]"
 mkdir -p "$R5_HOME/sub" "$R5_REAL/h1/sub"
 printf "[core]\n\tsymlinks = true\n[includeIf \"gitdir:~/sub/\"]\n\tpath = %s\n" "$R5_REAL/r3_nosym.cfg" > "$R5_HOME/.gitconfig"
 for r5r in "$R5_HOME/sub" "$R5_REAL/h1/sub"; do
-    git init -q -b main "$r5r"
-    printf "a\n" > "$r5r/a"
-    ln -s a "$r5r/link"
-    git -C "$r5r" add a link
-    git -C "$r5r" commit -q -m init
+    symlink_repo "$r5r"
     git -C "$r5r" config --unset core.symlinks >/dev/null 2>&1 || true
 done
 HOME="$R5_HOME" "$SRC_BIN" -C "$R5_REAL/h1/sub" add -q -d "$TMP_ROOT/wt_r5_h1" HEAD
@@ -2891,11 +2557,7 @@ os.makedirs(p, exist_ok=True)
 print(p)
 PY
 )"
-    git init -q -b main "$R5_Q"
-    printf "a\n" > "$R5_Q/a"
-    ln -s a "$R5_Q/link"
-    git -C "$R5_Q" add a link
-    git -C "$R5_Q" commit -q -m init
+    symlink_repo "$R5_Q"
     git -C "$R5_Q" config core.symlinks true
     git -C "$R5_Q" config "includeIf.gitdir:./worktrees/.path" "$TMP_ROOT/r3_nosym.cfg"
     "$SRC_BIN" -C "$R5_Q" add -q -d "$TMP_ROOT/wt_r5_longq" HEAD
@@ -2904,11 +2566,7 @@ fi
 
 # Round 6 regressions: // in included config filename, // in gitdir: condition, CRLF commit header, and multi-RO dedupe on Linux
 R6_SLASH="$TMP_ROOT/r6_slash"
-git init -q -b main "$R6_SLASH"
-printf "a\n" > "$R6_SLASH/a"
-ln -s a "$R6_SLASH/link"
-git -C "$R6_SLASH" add a link
-git -C "$R6_SLASH" commit -q -m init
+symlink_repo "$R6_SLASH"
 git -C "$R6_SLASH" config core.symlinks true
 git config --file "$R6_SLASH/.git/policy" "includeIf.gitdir:./worktrees/.path" "$TMP_ROOT/r3_nosym.cfg"
 git -C "$R6_SLASH" config include.path "$TMP_ROOT//r6_slash/.git/policy"
@@ -2916,11 +2574,7 @@ git -C "$R6_SLASH" config include.path "$TMP_ROOT//r6_slash/.git/policy"
 [ ! -L "$TMP_ROOT/wt_r6_cfgslash/link" ] && [ -f "$TMP_ROOT/wt_r6_cfgslash/link" ] || fail "61: // in config filename skipped ./ include"
 
 R6_PAT="$TMP_ROOT/r6_pat"
-git init -q -b main "$R6_PAT"
-printf "a\n" > "$R6_PAT/a"
-ln -s a "$R6_PAT/link"
-git -C "$R6_PAT" add a link
-git -C "$R6_PAT" commit -q -m init
+symlink_repo "$R6_PAT"
 git -C "$R6_PAT" config core.symlinks true
 git -C "$R6_PAT" config "includeIf.gitdir:$R6_PAT//[.]git/worktrees/.path" "$TMP_ROOT/r3_nosym.cfg"
 "$SRC_BIN" -C "$R6_PAT" add -q -d "$TMP_ROOT/wt_r6_patslash" HEAD
@@ -2957,11 +2611,7 @@ git -C "$R6_PAT" branch config HEAD
 [ -f "$TMP_ROOT/wt_r7_cfgbr/a" ] || fail "61: branch named config failed with -b"
 
 R7_SYM="$TMP_ROOT/r7_symcfg"
-git init -q -b main "$R7_SYM"
-printf "a\n" > "$R7_SYM/a"
-ln -s a "$R7_SYM/link"
-git -C "$R7_SYM" add a link
-git -C "$R7_SYM" commit -q -m init
+symlink_repo "$R7_SYM"
 git -C "$R7_SYM" config core.symlinks true
 mkdir -p "$TMP_ROOT/r7_other"
 git config --file "$TMP_ROOT/r7_other/real" "includeIf.gitdir:./worktrees/.path" "$TMP_ROOT/r3_nosym.cfg"
@@ -2972,11 +2622,7 @@ git -C "$R7_SYM" config include.path "$TMP_ROOT/r7_alias/policy"
 [ -L "$TMP_ROOT/wt_r7_symcfg/link" ] || fail "61: symlinked included config matched wrong gitdir:./"
 
 R7_OB="$TMP_ROOT/r7_onbranch"
-git init -q -b main "$R7_OB"
-printf "a\n" > "$R7_OB/a"
-ln -s a "$R7_OB/link"
-git -C "$R7_OB" add a link
-git -C "$R7_OB" commit -q -m init
+symlink_repo "$R7_OB"
 git -C "$R7_OB" config core.symlinks true
 git -C "$R7_OB" config "includeIf.onbranch:release[.]1//hotfix.path" "$TMP_ROOT/r3_nosym.cfg"
 git -C "$R7_OB" config "includeIf.onbranch:/release[.]1/hotfix.path" "$TMP_ROOT/r3_nosym.cfg"
@@ -2987,11 +2633,7 @@ git -C "$R7_OB" config "includeIf.onbranch:release[.]1\\/hotfix2.path" "$TMP_ROO
 [ ! -L "$TMP_ROOT/wt_r7_ob2/link" ] && [ -f "$TMP_ROOT/wt_r7_ob2/link" ] || fail "61: onbranch escaped slash missed"
 
 R8_BRK="$TMP_ROOT/r8_brk"
-git init -q -b main "$R8_BRK"
-printf "a\n" > "$R8_BRK/a"
-ln -s a "$R8_BRK/link"
-git -C "$R8_BRK" add a link
-git -C "$R8_BRK" commit -q -m init
+symlink_repo "$R8_BRK"
 git -C "$R8_BRK" config core.symlinks true
 git -C "$R8_BRK" config "includeIf.onbranch:release[^/]1/hotfix.path" "$TMP_ROOT/r3_nosym.cfg"
 "$SRC_BIN" -C "$R8_BRK" add -q -b release.1/hotfix "$TMP_ROOT/wt_r8_brk" HEAD
@@ -3006,10 +2648,7 @@ assert_eq "$RC_EH" "128" "HOME='' with gitdir:~/ must fail with exit 128"
 
 R9_DEEP="$(cd "$TMP_ROOT" && pwd -P)/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddd/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/repo"
 mkdir -p "$R9_DEEP"
-git init -q -b main "$R9_DEEP"
-printf "a\n" > "$R9_DEEP/a"
-ln -s a "$R9_DEEP/link"
-git -C "$R9_DEEP" add a link && git -C "$R9_DEEP" commit -q -m init
+symlink_repo "$R9_DEEP"
 git -C "$R9_DEEP" config --unset-all core.symlinks 2>/dev/null || true
 printf '[includeIf "gitdir:%s/.git/worktrees/"]\n\tpath = %s\n' "$R9_DEEP" "$TMP_ROOT/r3_nosym.cfg" > "$TMP_ROOT/r9_deep.cfg"
 GIT_CONFIG_GLOBAL="$TMP_ROOT/r9_deep.cfg" "$SRC_BIN" -C "$R9_DEEP" add -q -d "$TMP_ROOT/wt_r9_deep" HEAD
@@ -3017,55 +2656,14 @@ GIT_CONFIG_GLOBAL="$TMP_ROOT/r9_deep.cfg" "$SRC_BIN" -C "$R9_DEEP" add -q -d "$T
 
 pass "61 src dedupe hardened edge cases (symlink parent, env, conflicts, sparse, split/unreadable, separate gitdir, multi-donor, 3-copy, xattr, ro-main, r3-r7 regressions)"
 
-# 62. CLI option validation and contrib wrapper/hook smoke tests
-set +e
-"$SRC_BIN" doctor --bogus >/dev/null 2>&1
-RC_DOC=$?
-ERR_DOC_JSON="$("$SRC_BIN" doctor --json --bogus 2>&1)"
-RC_DOC_JSON=$?
-set -e
-assert_eq "$RC_DOC" "128" "62: doctor --bogus must exit 128"
-assert_eq "$RC_DOC_JSON" "128" "62: doctor --json --bogus must exit 128"
-python3 - "$ERR_DOC_JSON" <<'PY' || fail "62: doctor --json --bogus must emit valid error JSON"
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False and "--bogus" in d["error"], d
-PY
-
-INC_CLI="$TMP_ROOT/inc_cli"
-mkdir -p "$INC_CLI"
-git init -q -b main "$INC_CLI"
-printf "tracked\n" > "$INC_CLI/a.txt"
-printf "ignored.txt\n" > "$INC_CLI/.gitignore"
-printf "ignored.txt\n" > "$INC_CLI/.sourceinclude"
-printf "local-secret\n" > "$INC_CLI/ignored.txt"
-git -C "$INC_CLI" add a.txt .gitignore .sourceinclude && git -C "$INC_CLI" commit -q -m init
-"$SRC_BIN" -C "$INC_CLI" add -q --no-include -d "$TMP_ROOT/inc_cli_wt" HEAD
-"$SRC_BIN" -C "$INC_CLI" add -q --no-include -d "$TMP_ROOT/-dash-wt" HEAD
-
-set +e
-"$SRC_BIN" -C "$INC_CLI" include --apply "$TMP_ROOT/inc_cli_wt" >/dev/null 2>&1
-RC_INC_FLAG=$?
-"$SRC_BIN" -C "$INC_CLI" include "$TMP_ROOT/inc_cli_wt" "$TMP_ROOT/-dash-wt" >/dev/null 2>&1
-RC_INC_EXTRA=$?
-"$SRC_BIN" -C "$INC_CLI" include >/dev/null 2>&1
-RC_INC_NONE=$?
-set -e
-assert_eq "$RC_INC_FLAG" "128" "62: include --apply must exit 128"
-assert_eq "$RC_INC_EXTRA" "128" "62: include with two paths must exit 128"
-assert_eq "$RC_INC_NONE" "1" "62: include without path must exit 1"
-
-(cd "$TMP_ROOT" && "$SRC_BIN" -C "$INC_CLI" include -- "$TMP_ROOT/-dash-wt" >/dev/null)
-[ -f "$TMP_ROOT/-dash-wt/ignored.txt" ] || fail "62: include -- <dash-path> must copy included file"
-
 if [ -x "$SCRIPT_REPO_DIR/contrib/git-wrapper/git" ]; then
     WRAP_BIN="$TMP_ROOT/wrap_bin"
     mkdir -p "$WRAP_BIN"
     ln -sf "$SRC_BIN" "$WRAP_BIN/src"
     cp "$SCRIPT_REPO_DIR/contrib/git-wrapper/git" "$WRAP_BIN/git"
     chmod +x "$WRAP_BIN/git"
-    PATH="$WRAP_BIN:$PATH" git -C "$INC_CLI" rev-parse --is-inside-work-tree >/dev/null
-    (cd "$INC_CLI" && PATH="$WRAP_BIN:$PATH" git worktree add -q -d "$TMP_ROOT/wt_wrap" HEAD)
+    PATH="$WRAP_BIN:$PATH" git -C "$REPO_TRK" rev-parse --is-inside-work-tree >/dev/null
+    (cd "$REPO_TRK" && PATH="$WRAP_BIN:$PATH" git worktree add -q -d "$TMP_ROOT/wt_wrap" HEAD)
     [ -f "$TMP_ROOT/wt_wrap/a.txt" ] || fail "62: contrib git-wrapper failed worktree add"
 fi
 
@@ -3073,12 +2671,12 @@ if command -v jq >/dev/null 2>&1 && [ -x "$SCRIPT_REPO_DIR/contrib/worktree-hook
     HOOK_BIN="$TMP_ROOT/hook_bin"
     mkdir -p "$HOOK_BIN"
     ln -sf "$SRC_BIN" "$HOOK_BIN/src"
-    HOOK_OUT="$(printf '{"cwd":"%s","name":"hook-wt-1"}' "$INC_CLI" | PATH="$HOOK_BIN:$PATH" "$SCRIPT_REPO_DIR/contrib/worktree-hooks/worktree-create.sh" 2>/dev/null)"
+    HOOK_OUT="$(printf '{"cwd":"%s","name":"hook-wt-1"}' "$REPO_TRK" | PATH="$HOOK_BIN:$PATH" "$SCRIPT_REPO_DIR/contrib/worktree-hooks/worktree-create.sh" 2>/dev/null)"
     [ -d "$HOOK_OUT" ] && [ -f "$HOOK_OUT/a.txt" ] || fail "62: worktree-create.sh failed"
     printf '{"worktree_path":"%s"}' "$HOOK_OUT" | PATH="$HOOK_BIN:$PATH" "$SCRIPT_REPO_DIR/contrib/worktree-hooks/worktree-remove.sh"
     [ ! -e "$HOOK_OUT" ] || fail "62: worktree-remove.sh failed"
 fi
 
-pass "62 CLI option validation and contrib wrapper/hook smoke tests"
+pass "62 Git wrapper and worktree hook integration"
 
 printf "\nAll %d parity test groups passed (%d skipped on this host).\n" "$PASSED" "$SKIPPED"

@@ -133,13 +133,11 @@ Source reads `.sourceinclude` at the root of the original worktree. If it cannot
 *.local.db
 ```
 
-Write one pattern per line. Blank lines and lines starting with `#` have no effect. Use `\#` or `\!` for a literal first character.
+These [include rules](include-and-overlays.md#read-the-rules-in-order) select the root build cache except its private directory. They also select files ending in `.local.db` at any depth.
 
-A leading slash anchors a pattern at the root. A trailing slash selects directories. A name without a slash can match at any depth. Children inherit a directory match. A later `!` rule can exclude a match.
+Source checks each candidate with `git check-ignore`. It skips tracked paths, existing destinations and links that leave the worktree.
 
-The example selects the root build cache except its private directory. It also selects matching database files. Source asks `git check-ignore` to confirm that Git ignores each candidate. It skips tracked paths, existing destinations and links that leave the worktree.
-
-Review both files before you copy ignored data into an agent checkout. Plain `git worktree add` does not apply these rules. To apply them separately, run `src include ../topic` in the source checkout.
+Review both files before copying ignored data. Git skips the rules on delegated checkout. To [apply them later](include-and-overlays.md#apply-the-overlay-later), run `src include ../topic` in the source checkout.
 
 ## Runtime files
 
