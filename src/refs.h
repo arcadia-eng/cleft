@@ -21,7 +21,6 @@ int source_refs_commit_tree(source_odb *odb, const source_oid *commit_oid, sourc
 bool source_refs_is_valid_branch_name(const char *branch);
 bool source_refs_has_df_conflict(const char *common_dir, const char *full_ref);
 bool source_refs_branch_exists(const char *common_dir, const char *branch);
-bool source_refs_is_symref(const char *common_dir, const char *full_ref);
 int source_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *name);
 int source_refs_check_worktrees(
     const char *common_dir,

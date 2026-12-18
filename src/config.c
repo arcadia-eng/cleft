@@ -431,10 +431,8 @@ static SOURCE_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *c
         return;
     }
     char section[128] = {0};
-    source_buf sub;
-    source_buf_init(&sub);
-    source_buf val;
-    source_buf_init(&val);
+    source_buf sub = {0};
+    source_buf val = {0};
     size_t i = (len >= 3 && memcmp(raw, "\xef\xbb\xbf", 3) == 0) ? 3 : 0;
     while (i < len) {
         while (i < len && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) {
@@ -532,8 +530,7 @@ static SOURCE_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *c
 }
 
 static SOURCE_CFG_COLD void apply_config_parameters(const char *params, cfg_parse_ctx *ctx) {
-    source_buf tok;
-    source_buf_init(&tok);
+    source_buf tok = {0};
     const char *p = params;
     while (*p != '\0') {
         while (*p == ' ' || *p == '\t') {
@@ -578,19 +575,43 @@ static SOURCE_CFG_COLD void apply_config_parameters(const char *params, cfg_pars
     source_buf_free(&tok);
 }
 
+bool source_config_list(source_buf *list) {
+    const char *args[] = {"config", "--null", "--list", "--show-origin", NULL};
+    source_buf_reset(list);
+    return !source_run_git_capture(NULL, args, true, list);
+}
+
+char *source_config_next(const source_buf *list, size_t *pos, const char **origin, char **value, source_hash_ctx *auth) {
+    if (*pos >= list->len || list->data[list->len - 1])
+        return NULL;
+    if (origin) {
+        *origin = list->data + *pos;
+        *pos += strlen(*origin) + 1;
+        if (*pos >= list->len)
+            return NULL;
+    }
+    char *key = list->data + *pos;
+    size_t size = strlen(key) + 1;
+    *pos += size;
+    if (auth)
+        source_hash_update(auth, key, size);
+    *value = strchr(key, '\n');
+    if (*value)
+        *(*value)++ = 0;
+    return key;
+}
+
 static SOURCE_CFG_COLD void load_config_via_git(const char *worktree_dir, cfg_parse_ctx *ctx) {
-    source_buf out;
-    source_buf_init(&out);
+    source_buf out = {0};
     static const char *const argv_full[] = {"config", "--null", "--list", NULL};
     if (source_run_git_capture(worktree_dir, argv_full, false, &out) == 0) {
         reset_cfg_state(ctx->cfg, ctx->extra);
-        size_t pos = 0;
-        while (pos < out.len) {
-            const char *rec = out.data + pos;
-            size_t rlen = strlen(rec);
-            pos += rlen + 1;
-            const char *nl = memchr(rec, '\n', rlen);
-            apply_dotted_kv(ctx, rec, nl != NULL ? (size_t)(nl - rec) : rlen, nl != NULL ? nl + 1 : NULL);
+        for (size_t pos = 0; pos < out.len;) {
+            char *value;
+            char *key = source_config_next(&out, &pos, NULL, &value, NULL);
+            if (!key)
+                break;
+            apply_dotted_kv(ctx, key, strlen(key), value);
         }
     }
     source_buf_free(&out);
@@ -695,7 +716,7 @@ SOURCE_CFG_COLD int source_config_load_target(
     return SOURCE_OK;
 }
 
-SOURCE_CFG_COLD int source_config_load_ex(
+SOURCE_CFG_COLD int source_config_load(
     const char *git_dir,
     const char *common_dir,
     const char *worktree_dir,
@@ -704,8 +725,4 @@ SOURCE_CFG_COLD int source_config_load_ex(
     source_config_extra *extra
 ) {
     return source_config_load_target(git_dir, git_dir, common_dir, worktree_dir, target_branch, cfg, extra);
-}
-
-SOURCE_CFG_COLD int source_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, source_config *cfg) {
-    return source_config_load_ex(git_dir, common_dir, worktree_dir, NULL, cfg, NULL);
 }

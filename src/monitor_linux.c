@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "status.h"
+#include "sync.h"
 #include "util.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -18,15 +18,11 @@ static int watch_dir(const char *path) {
                               IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF);
     if (wd < 0)
         return -1;
-    if ((size_t)wd >= capacity) {
-        size_t n = (size_t)wd * 2 + 16;
-        char **next = reallocarray(dirs, n, sizeof(*dirs));
-        if (!next)
-            return -1;
-        memset(next + capacity, 0, (n - capacity) * sizeof(*dirs));
-        dirs = next;
-        capacity = n;
-    }
+    size_t old = capacity;
+    if (!source_vec_grow((void **)&dirs, &capacity, (size_t)wd + 1, sizeof(*dirs), 16))
+        return -1;
+    if (capacity > old)
+        memset(dirs + old, 0, (capacity - old) * sizeof(*dirs));
     if (dirs[wd] || !(dirs[wd] = strdup(path)))
         return -1;
     DIR *d = opendir(path);
@@ -40,7 +36,7 @@ static int watch_dir(const char *path) {
             rc = errno ? -1 : 0;
             break;
         }
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".git"))
+        if (source_is_dot_dir(e->d_name) || !strcmp(e->d_name, ".git"))
             continue;
         if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)
             continue;

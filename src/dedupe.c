@@ -1328,14 +1328,9 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
     struct stat st;
 
     bool has_index_override = false;
-    static const char *const k_ge[3] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"};
     const char *env_idx = source_getenv_nonempty("GIT_INDEX_FILE");
-    bool has_ge = env_idx != NULL;
-    for (int gi = 0; !has_ge && gi < 3; gi++) {
-        has_ge = getenv(k_ge[gi]) != NULL;
-    }
     bool repo_ok = false;
-    if (!has_ge) {
+    if (!env_idx && !source_repo_env()) {
         repo_ok = source_repo_discover(start_dir, repo) == SOURCE_OK;
     } else {
         static const char *const k_rev_argv[] = {"rev-parse", "--git-dir", "--git-common-dir", "--is-bare-repository", NULL};
@@ -1362,7 +1357,7 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
         goto finish;
     }
 
-    (void)source_config_load(repo->git_dir, repo->common_dir, repo->is_bare ? repo->git_dir : repo->top_level, &rs->base_cfg);
+    (void)source_config_load(repo->git_dir, repo->common_dir, repo->is_bare ? repo->git_dir : repo->top_level, NULL, &rs->base_cfg, NULL);
 
     size_t sort_start = 0;
     if (!has_index_override && !rs->base_cfg.is_bare) {
@@ -1499,7 +1494,7 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
 #endif
     for (size_t w = 0; fatal_msg == NULL && w < wt_count; w++) {
         dedupe_wt *wt = &wts[w];
-        (void)source_config_load(wt->git_dir, repo->common_dir, wt->root_dir, &rs->base_cfg);
+        (void)source_config_load(wt->git_dir, repo->common_dir, wt->root_dir, NULL, &rs->base_cfg, NULL);
         wt->trust_ctime = rs->base_cfg.trust_ctime;
         if (source_index_read(wt->index_path, rs->base_cfg.hash_alg, &wt->index) != SOURCE_OK) {
             if (lstat(wt->index_path, &st) != 0 && errno == ENOENT) {
@@ -1691,30 +1686,16 @@ static SOURCE_DEDUPE_COLD void format_bytes(uint64_t bytes, char *out) {
     snprintf(out, 32, "%llu.%llu %s", (unsigned long long)(tenths / 10ULL), (unsigned long long)(tenths % 10ULL), k_units[u]);
 }
 
-SOURCE_DEDUPE_COLD void source_dedupe_emit_error(bool json_output, const char *err_msg) {
-    if (json_output) {
-        source_buf j;
-        source_buf_init(&j);
-        source_json_append_kv(&j, "{\"ok\":false,\"error\":", err_msg);
-        (void)source_buf_append_str(&j, "}\n");
-        source_flush_buf_stdout(&j);
-    } else {
-        fprintf(stderr, "fatal: %s\n", err_msg);
-    }
-}
-
 SOURCE_DEDUPE_COLD int source_cmd_dedupe(const source_dedupe_opts *opts) {
     source_dedupe_report rep;
     char err_msg[256];
     int rc = source_dedupe_run(NULL, opts, &rep, err_msg, sizeof(err_msg));
     if (rc != 0) {
-        source_dedupe_emit_error(opts->json_output, err_msg);
-        return rc;
+        return source_error(opts->json_output, err_msg, rc);
     }
     if (opts->json_output) {
         static const char *const k_tf[2] = {"false", "true"};
-        source_buf j;
-        source_buf_init(&j);
+        source_buf j = {0};
         _Static_assert(offsetof(source_dedupe_report, reclaimed_bytes) - offsetof(source_dedupe_report, worktrees_scanned) == 8 * sizeof(uint64_t), "dedupe report u64 layout");
         static const char *const k_dk[9] = {
             "worktrees_scanned", "files_scanned", "candidate_files", "deduped_files",

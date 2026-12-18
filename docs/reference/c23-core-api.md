@@ -60,7 +60,6 @@ The doubles `ms_preflight`, `ms_plan`, `ms_register`, `ms_materialize`, `ms_inde
 An append can move the allocation. Read binary data by length.
 The signatures below show the fixed parameters of the variadic formatter.
 
-- `void source_buf_init(source_buf *b)` Initialize an empty buffer without allocating.
 - `void source_buf_free(source_buf *b)` Release the allocation and initialize the buffer again.
 - `void source_buf_reset(source_buf *b)` Clear the contents and keep the capacity.
 - `int source_buf_reserve(source_buf *b, size_t add)` Reserve room for additional bytes and a NUL.
@@ -73,11 +72,10 @@ The signatures below show the fixed parameters of the variadic formatter.
 Each `source_arena_block` links to `next` and tracks `used` and `cap` for its flexible `data` array.
 Free the whole arena rather than individual allocations.
 
-- `void source_arena_init(source_arena *a, size_t block_size)` Select the block size. Values below 4096 select 65536 bytes.
+Initialize an empty arena with a positive `default_block_size` in bytes.
 - `void source_arena_free(source_arena *a)` Release every block and clear the head.
-- `void *source_arena_alloc(source_arena *a, size_t size, size_t align)` Allocate space or return null. Use a power of two for alignment. Zero selects 8.
+- `void *source_arena_alloc(source_arena *a, size_t size, size_t align)` Request a positive byte count and a power of two for alignment. Allocation failure returns null.
 - `char *source_arena_strndup(source_arena *a, const char *s, size_t len)` Copy exactly `len` bytes into the arena and add a NUL.
-- `char *source_arena_strdup(source_arena *a, const char *s)` Copy a complete string into the arena.
 - `bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz, size_t init_cap)` Grow a heap array to at least `need` elements. Return false on overflow or allocation failure.
 - `char *source_strdup_n(const char *s, size_t len)` Allocate a terminated copy of `len` bytes. Release it with `free`.
 
@@ -106,6 +104,7 @@ Supply at least 2, 4 or 8 bytes for the corresponding integer operation.
 Pass a null-terminated argument array without the `git` executable to the returning Git helpers.
 A null working directory keeps the current directory. Use initialized buffers for capture.
 
+- `int source_error(bool json_output, const char *err_msg, int code)` Print a fatal error or a JSON error object and return the supplied exit code.
 - `int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len)` Run Git with optional input and output buffers. Return its status, 128 plus a signal number or -1 on a local failure.
 - `[[noreturn]] void source_exec_git_worktree(int argc, char **argv)` Replace the process with `git worktree` and the arguments after the program name. Exit 127 if execution fails.
 - `int source_run_git_capture(const char *cwd, const char *const *argv, bool silence_err, source_buf *out)` Capture stdout and optionally suppress stderr. Return the Git runner's status.
@@ -123,12 +122,12 @@ A null working directory keeps the current directory. Use initialized buffers fo
 - `int source_path_realpath(const char *path, char *out, size_t out_sz)` Resolve an existing path and check the output capacity.
 - `void source_canonicalize_path_best(const char *path, char *out, size_t out_sz)` Resolve the longest available prefix and retain the remaining path when possible.
 - `int source_path_make_abs(const char *path, char *out, size_t out_sz)` Prepend the current directory to relative input without requiring the destination to exist.
-- `int source_path_relpath(const char *from_dir, const char *to_path, char *out, size_t out_sz)` Express the target relative to the starting directory.
 - `bool source_path_is_within(const char *root_abs, const char *candidate_abs)` Test equality or containment at a slash boundary. Supply absolute paths.
 - `bool source_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target)` Check the normalized link target and its resolved path or existing ancestor against the real root.
 - `bool source_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only)` Match an anchored relative path or an unanchored basename. Enforce directory-only rules.
 - `bool source_gitignore_prefix_could_match(const char *pattern, const char *dir_rel, bool anchored)` Test whether an anchored pattern can match below a directory. Unanchored patterns always pass.
 - `bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz)` Expand `~` or `~/` with `HOME` and resolve relative names against the base. Set `require_home` to reject missing home information.
+- `bool source_repo_env(void)` Check whether the environment sets `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE`, including empty values.
 - `const char *source_getenv_nonempty(const char *name)` Borrow the environment value or return null for missing or empty values.
 - `int source_str_index(const char *s, const char *const *list, size_t n, bool icase)` Return the first matching array index or -1. Set `icase` to ignore ASCII case.
 - `bool source_path_join_rel(const char *base_dir, const char *rel, char *out, size_t out_sz)` Keep an absolute second path or join a relative one to the base.
@@ -150,7 +149,6 @@ Close directory streams with `closedir`. Release mapped files with `munmap` and 
 - `DIR *source_opendir_at(int parent_fd, const char *name)` Open a directory relative to a descriptor without following a final symlink.
 - `int source_empty_dir(DIR *d)` Recursively delete remaining entries in an open directory. Keep the directory and stream.
 - `int source_rm_rf(const char *path)` Remove the named file, link or directory tree.
-- `int source_write_file_locked(const char *path, const char *lock_path, const void *data, size_t len, mode_t mode)` Create the lock path exclusively, write and close it, then rename it over the destination.
 - `int source_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode)` Use the destination name with a `.lock` suffix for the exclusive write.
 - `int source_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode)` Use a process-specific temporary name and rename it over the destination.
 - `int source_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out)` Map a file privately for reading after a minimum size check. Optionally return its stat data.
@@ -196,6 +194,8 @@ Close directory streams with `closedir`. Release mapped files with `munmap` and 
 - `void source_hash_init(source_hash_ctx *ctx, source_hash_alg alg, bool detect_collision)` Start a digest and select optional SHA-1 collision checks.
 - `void source_hash_update(source_hash_ctx *ctx, const void *data, size_t len)` Feed another byte range into the digest.
 - `int source_hash_final(source_hash_ctx *ctx, source_oid *out)` Finish the digest into an object ID. A detected collision returns `SOURCE_ERR_FORMAT`.
+- `const char *source_hash_name(source_hash_alg alg)` Return `sha1` or `sha256` for the selected algorithm.
+- `int source_sha256_hex(const void *data, size_t len, char *out)` Hash the bytes and write 64 lowercase digits and a NUL on success.
 - `int source_hash_buffer(source_hash_alg alg, const void *data, size_t len, source_oid *out)` Hash raw bytes without a Git header or collision checks.
 - `int source_hash_git_object(source_hash_alg alg, const char *type, const void *data, size_t len, bool detect_collision, source_oid *out)` Hash a Git object with its type, decimal length, NUL and payload. A null type omits the header.
 - `int source_hash_file_as_blob(source_hash_alg alg, int fd, uint64_t size, bool detect_collision, source_oid *out)` Hash the open descriptor as a blob from its current position to EOF. Reject a byte count different from `size`. The caller closes the descriptor.
@@ -237,6 +237,7 @@ The values in order are `SOURCE_ASM_TRUE` at 0, `SOURCE_ASM_FALSE` at 1, `SOURCE
 
 - `void source_config_init(source_config *cfg)` Set the defaults above.
 - `bool source_config_parse_bool(const char *val, bool fallback)` Parse a Git boolean without unit suffixes. Use the fallback for invalid input.
-- `int source_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, source_config *cfg)` Load system, user, common and enabled worktree settings, then environment overrides.
-- `int source_config_load_ex(const char *git_dir, const char *common_dir, const char *worktree_dir, const char *target_branch, source_config *cfg, source_config_extra *extra)` Also evaluate the target branch and optionally collect extra settings.
+- `bool source_config_list(source_buf *list)` Replace the buffer with Git's NUL-delimited configuration and origins.
+- `char *source_config_next(const source_buf *list, size_t *pos, const char **origin, char **value, source_hash_ctx *auth)` Read one key and value in place. Pass `origin` for lists with origins. When supplied, `auth` hashes the complete record after the origin, before splitting.
+- `int source_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, const char *target_branch, source_config *cfg, source_config_extra *extra)` Load system, user, repository and worktree settings, then environment overrides. Supply a target branch and extra settings as needed.
 - `int source_config_load_target(const char *config_git_dir, const char *match_git_dir, const char *common_dir, const char *worktree_dir, const char *target_branch, source_config *cfg, source_config_extra *extra)` Read worktree configuration under `config_git_dir` but evaluate Git directory conditions against `match_git_dir`.

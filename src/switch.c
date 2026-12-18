@@ -3,7 +3,7 @@
 #else
 #define _DARWIN_C_SOURCE
 #endif
-#include "switch.h"
+#include "sync.h"
 #include "config.h"
 #include "cow.h"
 #include "hash.h"
@@ -82,11 +82,11 @@ static bool matches(const char *path, const source_index_entry *entry, source_ha
 }
 
 static bool supported(const source_index_entry *e) {
-    size_t n = e->path_len;
+    const char *leaf = strrchr(e->path, '/');
+    leaf = leaf ? leaf + 1 : e->path;
     return (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000) &&
            !(e->ext_flags & SOURCE_CE_EXT_SKIP_WORKTREE) &&
-           !(n >= 14 && (n == 14 || e->path[n - 15] == '/') && source_str_eq_ci(e->path + n - 14, ".gitattributes")) &&
-           !(n >= 11 && (n == 11 || e->path[n - 12] == '/') && source_str_eq_ci(e->path + n - 11, ".gitmodules"));
+           !source_str_eq_ci(leaf, ".gitattributes") && !source_str_eq_ci(leaf, ".gitmodules");
 }
 
 static bool parents_safe(const char *path, const source_index *idx, bool create) {
@@ -407,7 +407,7 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     locked_target = true;
     close(fd);
     source_oid current;
-    if (source_refs_is_symref(repo->common_dir, state->ref) ||
+    if (source_read_symref_joined(repo->common_dir, state->ref, NULL, 0) ||
         source_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, state->ref, &current) ||
         !source_oid_eq(&current, &state->target)) goto done;
     if (!stage_files(odb, diff, files, NULL)) goto done;
@@ -455,7 +455,7 @@ done:
 static bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
     char hook[SOURCE_PATH_MAX], attrs[SOURCE_PATH_MAX];
     source_config_extra extra;
-    if (source_config_load_ex(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, &extra) ||
+    if (source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, &extra) ||
         extra.has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
         cfg->has_reftable || cfg->has_promisor || cfg->has_fsmonitor || cfg->autocrlf || cfg->attributes_file[0] ||
         !cfg->symlinks || extra.has_invalid_config || extra.has_onbranch_include || extra.has_attr_tree ||
@@ -483,7 +483,7 @@ static int switch_locked(switch_state *state, source_odb *odb, const char *branc
     char sym[SOURCE_PATH_MAX], hex[65], message[2 * SOURCE_PATH_MAX + 64];
     source_hash_alg alg = odb->hash_alg;
     if (source_refs_read_head(repo->git_dir, repo->common_dir, alg, &state->head, sym, sizeof(sym)) ||
-        !strcmp(sym, ref) || source_refs_is_symref(repo->common_dir, ref) ||
+        !strcmp(sym, ref) || source_read_symref_joined(repo->common_dir, ref, NULL, 0) ||
         source_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, ref, &state->target) ||
         source_refs_commit_tree(odb, &state->head, &from, NULL, NULL) ||
         source_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return SOURCE_ERR_FALLBACK;
@@ -514,7 +514,7 @@ static int native_switch(const char *branch) {
     source_config cfg;
     char ref[SOURCE_PATH_MAX];
     switch_state state = {.repo = &repo, .ref = ref};
-    if (getenv("GIT_DIR") || getenv("GIT_WORK_TREE") || getenv("GIT_COMMON_DIR") || getenv("GIT_INDEX_FILE") ||
+    if (source_repo_env() || getenv("GIT_INDEX_FILE") ||
         getenv("GIT_OBJECT_DIRECTORY") || getenv("GIT_ATTR_SOURCE") || !source_refs_is_valid_branch_name(branch) ||
         source_path_join(ref, sizeof(ref), "refs/heads", branch) ||
         source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, &state) ||

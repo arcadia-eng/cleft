@@ -3,8 +3,8 @@
 #else
 #define _DARWIN_C_SOURCE
 #endif
-#include "hash.h"
-#include "switch.h"
+#include "config.h"
+#include "sync.h"
 #include "refs.h"
 #include "worktree.h"
 #include "util.h"
@@ -37,49 +37,16 @@ typedef struct {
 static Query query;
 static source_repo repo;
 static source_hash_alg alg;
-static char *remote, *url, *format, *tracking, *head, *result_path;
+static char *remote, *url, *tracking, *head, *result_path;
 static char **fetch_args;
 static bool no_write, no_tags, json;
 static char *host, *port, *command, *control;
 static int lock_fd = -1;
 static uint64_t start;
 
-typedef struct Allocation {
-    struct Allocation *next;
-    char *value;
-} Allocation;
-static Allocation *arena;
+static source_arena arena = {.default_block_size = 4096};
 static source_buf config_output;
 
-static void free_arena(void) {
-    source_buf_free(&config_output);
-    while (arena) {
-        Allocation *item = arena;
-        arena = item->next;
-        free(item->value);
-        free(item);
-    }
-}
-[[noreturn]] static void child_exit(int status) {
-    free_arena();
-    _exit(status);
-}
-[[noreturn]] static void fail(void) {
-    free_arena();
-    exit(1);
-}
-static char *own(char *s) {
-    if (!s)
-        fail();
-    Allocation *item = malloc(sizeof(*item));
-    if (!item) {
-        free(s);
-        fail();
-    }
-    *item = (Allocation){arena, s};
-    arena = item;
-    return s;
-}
 static uint64_t now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -89,17 +56,20 @@ static char *str(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static char *str(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    char *s;
-    int n = vasprintf(&s, fmt, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    return own(n < 0 ? NULL : s);
+    char *s = n < 0 ? NULL : source_arena_alloc(&arena, (size_t)n + 1, 1);
+    if (!s)
+        exit(1);
+    va_start(ap, fmt);
+    vsnprintf(s, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    return s;
 }
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a, b); }
 static void digest(char *out, const char *s) {
-    source_oid oid;
-    if (source_hash_buffer(SOURCE_HASH_SHA256, s, strlen(s), &oid))
-        fail();
-    source_oid_to_hex(&oid, out);
+    if (source_sha256_hex(s, strlen(s), out))
+        exit(1);
 }
 static bool receive(int fd, void *data, size_t size) {
     char *p = data;
@@ -185,7 +155,7 @@ static int connect_helper(void) {
         } else
             execlp("git", "git", "-c", "protocol.version=2",
                    !strncmp(url, "https:", 6) ? "remote-https" : "remote-http", remote, url, (char *)NULL);
-        child_exit(127);
+        _exit(127);
     }
     close(pair[1]);
     stream = pair[0];
@@ -216,19 +186,19 @@ static int advertisement(void) {
         return n;
     if (n != 4 + (int)strlen("version 2") || !eq(line, "version 2"))
         return DELEGATE;
-    bool refs = false, match = eq(format, "sha1");
+    bool refs = false, match = alg == SOURCE_HASH_SHA1;
     while ((n = read_packet(stream, false)) > 4) {
         if (eq(line, "ls-refs") || !strncmp(line, "ls-refs=", 8))
             refs = true;
         if (!strncmp(line, "object-format=", 14))
-            match = eq(line + 14, format);
+            match = eq(line + 14, source_hash_name(alg));
     }
     if (n)
         return n < 0 ? n : -2;
     return refs && match ? 0 : DELEGATE;
 }
 static bool valid_oid(const char *s) {
-    size_t len = eq(format, "sha256") ? 64 : 40;
+    size_t len = source_oid_hexsz(alg);
     return s && strlen(s) == len && strspn(s, "0123456789abcdef") == len && strspn(s, "0") != len;
 }
 static int lookup(const Query *q, char *oid) {
@@ -240,7 +210,7 @@ static int lookup(const Query *q, char *oid) {
             return rc;
     }
     char fmt[32], branch[1100], tag[1100], other[1100], prefix[1150];
-    snprintf(fmt, sizeof(fmt), "object-format=%s\n", format);
+    snprintf(fmt, sizeof(fmt), "object-format=%s\n", source_hash_name(alg));
     snprintf(branch, sizeof(branch), "refs/heads/%s", q->branch);
     snprintf(tag, sizeof(tag), "refs/tags/%s", q->branch);
     snprintf(other, sizeof(other), "refs/%s", q->branch);
@@ -315,30 +285,11 @@ static int check_tip(const Query *q, char *oid) {
     }
     return ERROR;
 }
-static bool same_user(int fd) {
-#ifdef __linux__
-    struct ucred peer;
-    socklen_t len = sizeof(peer);
-    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) && len == sizeof(peer) &&
-           peer.uid == geteuid();
-#else
-    uid_t uid;
-    gid_t gid;
-    return !getpeereid(fd, &uid, &gid) && uid == geteuid();
-#endif
-}
 static void serve(int listener, const char *dir, const char *path) {
-    setsid();
-    int nullfd = open("/dev/null", O_RDWR);
-    for (int i = 0; i < 3; i++)
-        dup2(nullfd, i);
-    close(nullfd);
-    fcntl(listener, F_SETFD, FD_CLOEXEC);
     struct pollfd p = {listener, POLLIN, 0};
-    int guard = open(dir, O_RDONLY | O_DIRECTORY);
+    int guard = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (guard < 0)
-        child_exit(1);
-    fcntl(guard, F_SETFD, FD_CLOEXEC);
+        _exit(1);
     int timeout = 120000;
     for (;;) {
         if (poll(&p, 1, timeout) <= 0) {
@@ -353,11 +304,10 @@ static void serve(int listener, const char *dir, const char *path) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0)
             break;
-        if (!same_user(fd)) {
+        if (!source_peer_ok(fd)) {
             close(fd);
             continue;
         }
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
         Query q;
         if (receive(fd, &q, sizeof(q)) && !q.branch[sizeof(q.branch) - 1] && !strpbrk(q.branch, "\r\n")) {
             char reply[66] = {0};
@@ -369,21 +319,16 @@ static void serve(int listener, const char *dir, const char *path) {
     }
     close(guard);
     disconnect_helper();
-    child_exit(0);
 }
 static char *runtime_dir(void) {
-    const char *base = getenv("XDG_RUNTIME_DIR");
-    if (!base || !*base)
+    const char *base = source_getenv_nonempty("XDG_RUNTIME_DIR");
+    if (!base)
         base = getenv("TMPDIR");
     if (!base || *base != '/' ||
         strlen(base) + 76 >= sizeof(((struct sockaddr_un *)0)->sun_path))
         base = "/tmp";
     char *dir = str("%s/source-%u", base, (unsigned)getuid());
-    struct stat st;
-    if ((mkdir(dir, 0700) && errno != EEXIST) || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
-        st.st_uid != getuid() || (st.st_mode & 077))
-        return NULL;
-    return dir;
+    return source_private_dir(dir, getuid()) ? dir : NULL;
 }
 static int broker(const char *key, char *oid) {
     char *dir = runtime_dir();
@@ -393,43 +338,9 @@ static int broker(const char *key, char *oid) {
         control = str("-oControlPath=%s/ssh-%.32s", dir, key);
         return check_tip(&query, oid);
     }
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%.24s", dir, key) >= (int)sizeof(addr.sun_path))
-        return ERROR;
-    int guard = open(dir, O_RDONLY | O_DIRECTORY);
-    if (guard < 0 || flock(guard, LOCK_EX))
-        return ERROR;
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = source_service_connect(dir, str("%.24s", key), serve);
     if (fd < 0)
         return ERROR;
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
-        if (errno != ENOENT && errno != ECONNREFUSED)
-            return ERROR;
-        unlink(addr.sun_path);
-        int listener = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) || listen(listener, 64))
-            return ERROR;
-        pid_t pid = fork();
-        if (!pid) {
-            if (dup2(listener, 3) < 0)
-                child_exit(1);
-#ifdef __linux__
-            if (close_range(4, ~0U, 0))
-                child_exit(1);
-#else
-            long limit = sysconf(_SC_OPEN_MAX);
-            if (limit < 0)
-                child_exit(1);
-            for (int i = 4; i < limit; i++)
-                close(i);
-#endif
-            serve(3, dir, addr.sun_path);
-        }
-        close(listener);
-        if (pid < 0 || connect(fd, (struct sockaddr *)&addr, sizeof(addr)))
-            return ERROR;
-    }
-    close(guard);
     char reply[66];
     bool ok = !source_write_all(fd, &query, sizeof(query)) && receive(fd, reply, sizeof(reply));
     close(fd);
@@ -459,7 +370,9 @@ static bool transport(const char *policy, bool custom_ssh) {
     const char *path = strchr(begin, uri ? '/' : ':');
     if (!path)
         return false;
-    host = own(strndup(begin, (size_t)(path - begin)));
+    host = source_arena_strndup(&arena, begin, (size_t)(path - begin));
+    if (!host)
+        return false;
     if (!uri)
         path++;
     char *colon = strchr(host, ':');
@@ -479,7 +392,6 @@ static bool transport(const char *policy, bool custom_ssh) {
 static int delegate(void) {
     signal(SIGPIPE, SIG_DFL);
     if (!json) {
-        free_arena();
         execvp("git", fetch_args);
         return 1;
     }
@@ -499,7 +411,7 @@ static bool present(char *oid, enum tracking_mode mode) {
         if (source_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, tracking, &id))
             return false;
         source_oid_to_hex(&id, tip);
-        if (!valid_oid(tip) || (mode == CHECK_TRACKING && !eq(tip, oid)))
+        if (source_oid_is_zero(&id) || (mode == CHECK_TRACKING && !eq(tip, oid)))
             return false;
         strcpy(oid, tip);
     } else if (source_oid_from_hex(oid, strlen(oid), alg, &id))
@@ -516,7 +428,7 @@ static bool fetched_oid(char *oid) {
     if (no_write)
         return present(oid, READ_TRACKING);
     uint8_t prefix[sizeof(query.branch) + 96];
-    size_t len = eq(format, "sha256") ? 64 : 40;
+    size_t len = source_oid_hexsz(alg);
     char *marker = str("\t\tbranch '%s' of ", query.branch);
     size_t size = len + strlen(marker);
     if (source_read_prefix(head, prefix, size) != (ssize_t)size ||
@@ -687,19 +599,14 @@ static bool configure(source_buf *config, source_hash_ctx ctx) {
     char *expected = str("refs/heads/*:refs/remotes/%s/*", remote);
     const char *policy = NULL, *ssh_policy = NULL, *tagopt = NULL;
     bool custom_ssh = false, mapped = false, recurse = false, submodules = false;
-    format = "sha1";
-    if (!config->len || config->data[config->len - 1])
-        return false;
-    for (char *origin = config->data, *next; origin < config->data + config->len; origin = next) {
-        char *key = origin + strlen(origin) + 1;
-        if (key >= config->data + config->len)
+    const char *format = "sha1";
+    for (size_t pos = 0; pos < config->len;) {
+        const char *origin;
+        char *value;
+        char *key = source_config_next(config, &pos, &origin, &value, &ctx);
+        if (!key)
             return false;
-        next = key + strlen(key) + 1;
-        hash_text(&ctx, key);
-        char *value = strchr(key, '\n');
-        if (value)
-            *value++ = 0;
-        else
+        if (!value)
             value = "true";
         dependency(origin, key, value);
         if (!strncmp(key, prefix, len)) {
@@ -737,8 +644,7 @@ static bool configure(source_buf *config, source_hash_ctx ctx) {
         (!eq(format, "sha1") && !eq(format, "sha256")))
         return false;
     alg = eq(format, "sha256") ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
-    format = alg == SOURCE_HASH_SHA256 ? "sha256" : "sha1";
-    url = own(strdup(url));
+    url = str("%s", url);
     return transport(ssh_policy ? ssh_policy : policy, custom_ssh) && hash_end(&ctx, snapshot.auth);
 }
 static bool cached(const char *path, source_hash_ctx ctx) {
@@ -748,14 +654,12 @@ static bool cached(const char *path, source_hash_ctx ctx) {
         !seal(ctx, check) || memcmp(snapshot.seal, check, sizeof(check)))
         return false;
     alg = snapshot.sha256 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
-    format = snapshot.sha256 ? "sha256" : "sha1";
     url = snapshot.address;
     return transport(NULL, false);
 }
 static bool load_config(const char *shared, const char *local, source_hash_ctx ctx, source_hash_ctx env) {
     snapshot = (Snapshot){0};
-    const char *args[] = {"config", "--null", "--list", "--show-origin", NULL};
-    if (source_run_git_capture(NULL, args, true, &config_output))
+    if (!source_config_list(&config_output))
         return false;
     source_oid first, last;
     if (source_hash_buffer(SOURCE_HASH_SHA256, config_output.data, config_output.len, &first) ||
@@ -778,8 +682,7 @@ static bool load_config(const char *shared, const char *local, source_hash_ctx c
     char check[65];
     if (!seal(ctx, snapshot.seal))
         return true;
-    source_buf_reset(&config_output);
-    if (source_run_git_capture(NULL, args, true, &config_output) ||
+    if (!source_config_list(&config_output) ||
         source_hash_buffer(SOURCE_HASH_SHA256, config_output.data, config_output.len, &last) ||
         !source_oid_eq(&first, &last) || !seal(ctx, check) || !eq(snapshot.seal, check))
         return false;
@@ -790,7 +693,7 @@ extern char **environ;
 static bool shell_entry(const char *entry) {
     return !strncmp(entry, "PWD=", 4) || !strncmp(entry, "OLDPWD=", 7) || !strncmp(entry, "_=", 2);
 }
-static bool auth_context(char *out) {
+static bool auth_context(void) {
     source_hash_ctx env;
     source_hash_init(&env, SOURCE_HASH_SHA256, false);
     for (char **e = environ; *e; e++)
@@ -837,14 +740,13 @@ static bool auth_context(char *out) {
         if (!ok)
             return false;
     }
-    memcpy(out, snapshot.auth, 65);
     return true;
 }
 static int coordinate(const char *common) {
-    char key[65], request[65], auth[65];
-    if (!auth_context(auth))
+    char key[65], request[65];
+    if (!auth_context())
         return delegate();
-    digest(key, str("%s\n%s\n%s\n%s\n%s", common, remote, url, format, auth));
+    digest(key, str("%s\n%s\n%s\n%s\n%s", common, remote, url, source_hash_name(alg), snapshot.auth));
     digest(request, str("%s:%d:%d:%d:%s", key, query.short_name, no_tags, no_write, query.branch));
     char *dir = str("%s/source/fetch", common);
     if (source_mkdir_p(dir, 0700))
@@ -875,28 +777,16 @@ static int coordinate(const char *common) {
 }
 static int run(int argc, char **argv) {
     start = now();
-    int i = 1;
-    while (i < argc && !strncmp(argv[i], "-C", 2)) {
-        char *dir = argv[i] + 2;
-        if (!*dir) {
-            if (++i == argc)
-                return 129;
-            dir = argv[i];
-        }
-        if (*dir && chdir(dir))
-            return 128;
-        i++;
-    }
-    if (i < argc && eq(argv[i], "switch"))
-        return source_cmd_switch(argc - i, argv + i);
-    if (i == argc || !eq(argv[i], "fetch"))
+    if (eq(argv[1], "switch"))
+        return source_cmd_switch(argc - 1, argv + 1);
+    if (!eq(argv[1], "fetch"))
         return 129;
-    fetch_args = argv + i - 1;
+    fetch_args = argv;
     fetch_args[0] = "git";
     int out = 2, count = 0;
     char *ref = NULL;
     bool unsupported = false, end = false;
-    while (++i < argc) {
+    for (int i = 2; i < argc; i++) {
         char *a = argv[i];
         if (!end && eq(a, "--json")) {
             json = true;
@@ -925,26 +815,25 @@ static int run(int argc, char **argv) {
     query.short_name = strncmp(ref, "refs/heads/", 11) != 0;
     if (!query.short_name)
         ref += 11;
-    else if (!strncmp(ref, "refs/", 5) || eq(ref, "HEAD") || eq(ref, "@") || eq(ref, "tag") ||
-             ((strlen(ref) == 40 || strlen(ref) == 64) &&
-              !ref[strspn(ref, "0123456789abcdefABCDEF")]))
+    else if (!strncmp(ref, "refs/", 5) || eq(ref, "tag") ||
+             !source_oid_from_hex(ref, strlen(ref), SOURCE_HASH_SHA1, NULL) ||
+             !source_oid_from_hex(ref, strlen(ref), SOURCE_HASH_SHA256, NULL))
         return delegate();
     if (*ref == '+' || strlen(ref) >= sizeof(query.branch) || strstr(ref, "./") ||
         !source_refs_is_valid_branch_name(ref) || !source_refs_is_valid_branch_name(remote) ||
-        getenv("GIT_DIR") || getenv("GIT_COMMON_DIR") || getenv("GIT_WORK_TREE") ||
-        getenv("GIT_OBJECT_DIRECTORY") || source_repo_discover(NULL, &repo))
+        source_repo_env() || getenv("GIT_OBJECT_DIRECTORY") || source_repo_discover(NULL, &repo))
         return delegate();
     strcpy(query.branch, ref);
     tracking = str("refs/remotes/%s/%s", remote, ref);
-    if (source_refs_is_symref(repo.common_dir, tracking))
+    if (source_read_symref_joined(repo.common_dir, tracking, NULL, 0))
         return delegate();
     head = str("%s/FETCH_HEAD", repo.git_dir);
     signal(SIGPIPE, SIG_IGN);
     return coordinate(repo.common_dir);
 }
 
-int main(int argc, char **argv) {
+int source_fetch_main(int argc, char **argv) {
     int status = run(argc, argv);
-    free_arena();
+    source_arena_free(&arena);
     return status;
 }

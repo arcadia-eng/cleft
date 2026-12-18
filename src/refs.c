@@ -322,8 +322,7 @@ SOURCE_REF_COLD int source_refs_resolve_commitish(
         }
     }
 
-    source_buf qbuf;
-    source_buf_init(&qbuf);
+    source_buf qbuf = {0};
     const char *q = spec;
     int prc = SOURCE_ERR_NOTFOUND;
     if (spec[0] == ':' ||
@@ -332,8 +331,7 @@ SOURCE_REF_COLD int source_refs_resolve_commitish(
         const char *argv[5];
         memcpy(argv, k_argv, sizeof(k_argv));
         argv[3] = q;
-        source_buf out;
-        source_buf_init(&out);
+        source_buf out = {0};
         if (source_run_git_trimmed(worktree_dir, argv, false, &out)) {
             prc = source_oid_from_hex(out.data, strlen(out.data), odb->hash_alg, &base_oid);
         }
@@ -397,8 +395,7 @@ SOURCE_REF_COLD bool source_refs_has_df_conflict(const char *common_dir, const c
 }
 
 SOURCE_REF_COLD bool source_refs_branch_exists(const char *common_dir, const char *branch) {
-    source_buf b;
-    source_buf_init(&b);
+    source_buf b = {0};
     const char *ref = branch;
     if (strncmp(branch, "refs/heads/", 11) != 0 && source_buf_appendf(&b, "refs/heads/%s", branch) == SOURCE_OK) {
         ref = b.data;
@@ -408,10 +405,6 @@ SOURCE_REF_COLD bool source_refs_branch_exists(const char *common_dir, const cha
               source_scan_packed_refs(common_dir, ref, 0, 0, NULL) == SOURCE_OK;
     source_buf_free(&b);
     return ok;
-}
-
-SOURCE_REF_COLD bool source_refs_is_symref(const char *common_dir, const char *full_ref) {
-    return source_read_symref_joined(common_dir, full_ref, NULL, 0);
 }
 
 static SOURCE_REF_COLD bool same_ref(const char *dir, const char *held, const char *requested) {
@@ -599,8 +592,7 @@ SOURCE_REF_COLD int source_refs_write_branch(const char *common_dir, const char 
     if (ref_path == NULL) {
         return SOURCE_ERR_FORMAT;
     }
-    source_buf lock;
-    source_buf_init(&lock);
+    source_buf lock = {0};
     int rc = SOURCE_OK;
     char *slash = strrchr(ref_path, '/');
     if (slash != NULL && slash > ref_path) {

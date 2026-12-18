@@ -484,8 +484,7 @@ static int create_dirs_bfs(int dst_root_fd, const source_plan *plan, int nthread
     size_t cap = 0;
     size_t cnt = 0;
     dir_item *items = NULL;
-    source_arena arena;
-    source_arena_init(&arena, 65536);
+    source_arena arena = {.default_block_size = 65536};
 
     const char *last_dir = NULL;
     size_t last_dir_len = 0;

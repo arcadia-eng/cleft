@@ -758,6 +758,18 @@ int source_hash_git_object(source_hash_alg alg, const char *type, const void *da
     return source_hash_final(&ctx, out);
 }
 
+const char *source_hash_name(source_hash_alg alg) {
+    return alg == SOURCE_HASH_SHA256 ? "sha256" : "sha1";
+}
+
+int source_sha256_hex(const void *data, size_t len, char *out) {
+    source_oid oid;
+    int rc = source_hash_buffer(SOURCE_HASH_SHA256, data ? data : "", len, &oid);
+    if (!rc)
+        source_oid_to_hex(&oid, out);
+    return rc;
+}
+
 int source_hash_buffer(source_hash_alg alg, const void *data, size_t len, source_oid *out) {
     return source_hash_git_object(alg, NULL, data, len, false, out);
 }

@@ -1876,8 +1876,7 @@ SOURCE_COLD_FN int source_cow_materialize(
         return SOURCE_ERR_IO;
     }
 
-    source_arena dir_arena;
-    source_arena_init(&dir_arena, 65536);
+    source_arena dir_arena = {.default_block_size = 65536};
     apfs_dir root;
     memset(&root, 0, sizeof(root));
     root.rel_path = "";

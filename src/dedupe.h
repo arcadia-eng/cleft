@@ -31,7 +31,6 @@ int source_dedupe_run(
     char *err_out,
     size_t err_sz
 );
-void source_dedupe_emit_error(bool json_output, const char *err_msg);
 int source_cmd_dedupe(const source_dedupe_opts *opts);
 
 #endif

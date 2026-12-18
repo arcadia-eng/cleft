@@ -861,7 +861,7 @@ static SOURCE_TREE_COLD void load_donor_config(
         donor->index_path[0] != '\0' &&
         source_path_dirname(donor->index_path, donor_git_dir, SOURCE_PATH_MAX) == SOURCE_OK) {
         const char *branch_arg = source_read_head_symref(donor_git_dir, donor_branch, SOURCE_PATH_MAX, NULL, 0) ? donor_branch : NULL;
-        ok = source_config_load_ex(donor_git_dir, common_dir, donor->root_dir, branch_arg, out_cfg, NULL) == SOURCE_OK;
+        ok = source_config_load(donor_git_dir, common_dir, donor->root_dir, branch_arg, out_cfg, NULL) == SOURCE_OK;
     }
     if (!ok) {
         *out_cfg = *fallback_cfg;
@@ -897,8 +897,7 @@ static SOURCE_TREE_COLD int apply_gitattributes(
         return SOURCE_OK;
     }
 
-    source_buf stdin_paths;
-    source_buf_init(&stdin_paths);
+    source_buf stdin_paths = {0};
     for (size_t i = 0; i < plan->count; i++) {
         const source_target_entry *te = &plan->entries[i];
         if (te->action == SOURCE_ACT_SKIP_SPARSE || (te->mode != 0100644u && te->mode != 0100755u)) {
@@ -945,8 +944,7 @@ static SOURCE_TREE_COLD int apply_gitattributes(
     argv_all[6] = commit_hex;
     const char *const *argv_src = af != NULL ? argv_all : argv_all + 2;
 
-    source_buf out;
-    source_buf_init(&out);
+    source_buf out = {0};
     int rc = source_run_git(src_wt_dir, argv_src, &out, NULL, stdin_paths.data, stdin_paths.len);
     source_buf_free(&stdin_paths);
     if (rc != 0) {
@@ -1099,7 +1097,7 @@ int source_plan_build(
         return SOURCE_ERR_NOMEM;
     }
     scratch[0] = '\0';
-    source_arena_init(&plan->arena, 262144);
+    plan->arena = (source_arena){.default_block_size = 262144};
 
     const source_index *src_idx = (donor_count > 0 && donors[0].loaded) ? &donors[0].index : NULL;
     bool src_idx_matches_head = src_idx != NULL &&
@@ -1274,7 +1272,7 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
 
 int source_tree_diff(source_odb *odb, const source_oid *from, const source_oid *to, const source_index *idx, source_diff *diff) {
     char path[SOURCE_PATH_MAX];
-    source_arena_init(&diff->paths, 4096);
+    diff->paths = (source_arena){.default_block_size = 4096};
     int rc = diff_walk(odb, from, to, path, 0, diff);
     if (rc || !diff->count) return rc;
     oid_map map = {0};

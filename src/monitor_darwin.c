@@ -1,5 +1,5 @@
 #define _DARWIN_C_SOURCE
-#include "status.h"
+#include "sync.h"
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
