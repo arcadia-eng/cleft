@@ -53,9 +53,9 @@ For existing worktrees, `cleft dedupe --apply` can replace an identical file wit
 
 ## Track changes with FSEvents
 
-The Makefile links `cleft-sync` against CoreServices. In `src/monitor_darwin.c`, `monitor_start` watches the worktree root and the daemon's runtime directory. It requests file events, root change notifications and a 1 ms stream latency. A serial dispatch queue processes the callbacks.
+The Makefile links `cleft-sync` against CoreServices. In `src/monitor_darwin.c`, `monitor_start` watches the worktree root and the daemon's runtime directory. It requests file events, root change notifications and zero stream latency. A serial dispatch queue processes the callbacks.
 
-Before Cleft answers a monitored request, `monitor_flush` creates and removes a marker in the runtime directory. It flushes the stream and waits up to 250 ms for the marker callback. It then waits for earlier callbacks on the queue to finish.
+Before Cleft answers a monitored request, `monitor_flush` creates and removes a marker in the runtime directory. It flushes the stream and waits up to 500 ms. The callback signals only after it processes the batch that contains the exact marker path.
 
 A changed directory can trigger a new snapshot. A root change, mount change or request to rescan subdirectories invalidates the event history. If the marker never arrives or Cleft loses events, the client uses Git for that request.
 

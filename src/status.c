@@ -516,10 +516,10 @@ static bool peer_ok(int fd) {
 #endif
 }
 
-static void serve(int listener, const char *socket_path) {
+static void serve(int listener, const char *runtime, const char *socket_path) {
     signal(SIGPIPE, SIG_IGN);
     fcntl(listener, F_SETFD, FD_CLOEXEC);
-    bool ready = !monitor_start(root) && snapshot();
+    bool ready = !monitor_start(root, runtime) && snapshot();
     struct pollfd poller = {.fd = listener, .events = POLLIN};
     while (poll(&poller, 1, 300000) > 0) {
         int fd = accept(listener, NULL, NULL);
@@ -576,7 +576,7 @@ static void close_inherited(void) {
         close(fd);
 }
 
-static int launch(const struct sockaddr_un *addr) {
+static int launch(const struct sockaddr_un *addr, const char *runtime) {
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0)
         return -1;
@@ -595,7 +595,7 @@ static int launch(const struct sockaddr_un *addr) {
             if (dup2(null, i) < 0)
                 _exit(1);
         close(null);
-        serve(3, addr->sun_path);
+        serve(3, runtime, addr->sun_path);
         _exit(0);
     }
     close(listener);
@@ -639,7 +639,7 @@ static bool query(char mode, cleft_buf *out) {
             if (!flock(guard, LOCK_EX)) {
                 ok = !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
                 if (!ok && (errno == ENOENT || errno == ECONNREFUSED))
-                    ok = !launch(&addr) && !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+                    ok = !launch(&addr, dir) && !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
             }
             close(guard);
         }
