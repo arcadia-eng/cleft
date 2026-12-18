@@ -71,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                       XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="qa", GIT_COMMITTER_NAME="qa",
                       GIT_AUTHOR_EMAIL="qa@example.org", GIT_COMMITTER_EMAIL="qa@example.org")
+    os.environ["ASAN_OPTIONS"] = os.environ.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
     source = Path(tmp, "source")
     repo = Path(tmp, "clone")
     git(tmp, "init", "-q", "-b", "main", source)
@@ -105,6 +106,41 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert requests == 1
     for tree in trees:
         check(tree)
+    ssh = Path(tmp, "ssh")
+    ssh.write_text('#!/bin/sh\nexec git upload-pack "$SOURCE"\n')
+    ssh.chmod(0o700)
+    os.environ.update(PATH=tmp + os.pathsep + os.environ["PATH"], SOURCE=str(source),
+                      GIT_TERMINAL_PROMPT="0")
+    git(repo, "remote", "set-url", "origin", "ssh://git@example.invalid:2222/source.git")
+    git(source, "pack-refs", "--all")
+    assert fetch(repo)["outcome"] == "unchanged"
+    git(source, "commit", "--allow-empty", "-qm", "ssh")
+    git(source, "pack-refs", "--all")
+    assert fetch(repo)["outcome"] == "fetched"
+    assert git(repo, "rev-parse", "origin/main") == git(source, "rev-parse", "HEAD")
+    git(source, "reset", "--hard", "HEAD^")
+    assert fetch(repo)["outcome"] == "fetched"
+    git(repo, "remote", "set-url", "origin", url)
+    policy = Path(tmp, "policy")
+    git(repo, "config", "include.path", str(policy))
+    assert fetch(repo)["outcome"] == "unchanged"
+    delegated = {"outcome": "delegated", "exit_code": 0}
+    policy.write_text("[remote \"origin\"]\n tagOpt = --tags\n")
+    assert fetch(repo) == delegated
+    policy.unlink()
+    assert fetch(repo)["outcome"] == "unchanged"
+    os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="remote.origin.tagOpt",
+                      GIT_CONFIG_VALUE_0="--no-tags")
+    assert fetch(repo)["outcome"] == "unchanged"
+    os.environ["GIT_CONFIG_VALUE_0"] = "--tags"
+    assert fetch(repo) == delegated
+    os.environ["GIT_CONFIG_COUNT"] = "0"
+    git(repo, "config", "extensions.worktreeConfig", "true")
+    git(trees[0], "config", "--worktree", "remote.origin.tagOpt", "--tags")
+    assert fetch(trees[0]) == delegated
+    assert fetch(trees[1])["outcome"] == "unchanged"
+    git(trees[0], "config", "--worktree", "--unset", "remote.origin.tagOpt")
+    assert fetch(trees[0])["outcome"] == "unchanged"
     broken = True
     args = [cleft, "-C", repo, "fetch", "-q", "origin", "main"]
     assert subprocess.run(args, timeout=20).returncode == 1
@@ -112,7 +148,6 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     broken = False
     git(source, "tag", "published")
     git(repo, "config", "remote.origin.tagOpt", "--tags")
-    delegated = {"outcome": "delegated", "exit_code": 0}
     assert fetch(repo) == delegated
     assert git(repo, "rev-parse", "refs/tags/published") == git(source, "rev-parse", "HEAD")
     git(repo, "config", "--unset", "remote.origin.tagOpt")
