@@ -41,7 +41,7 @@ struct Path {
 static Path **table, **dirty, *modified;
 static Path *links;
 static char untracked;
-static bool ordered;
+static bool ordered, default_order;
 static size_t buckets, count, capacity;
 static cleft_arena arena;
 
@@ -210,7 +210,9 @@ static bool metadata(void) {
         return false;
     if (*cfg.excludes_file && !remember(*cfg.excludes_file == '/' ? "/" : root, cfg.excludes_file))
         return false;
-    return status_mode();
+    untracked = 0;
+    default_order = false;
+    return true;
 }
 
 static void track_links(Path *p, const struct stat *st) {
@@ -340,34 +342,29 @@ static bool refresh(const char *name) {
 }
 
 static bool reconcile(void) {
-    for (Path *p = links; p; p = p->recheck)
-        if (!refresh(p->name))
-            return false;
-    for (int pass = 0; pass <= 4; pass++) {
-        if (monitor_flush())
-            return false;
-        pthread_mutex_lock(&lock);
-        cleft_buf events = pending;
-        pending = (cleft_buf){0};
-        bool failed = lost, reset = rebuild;
-        rebuild = false;
-        pthread_mutex_unlock(&lock);
-        bool ok = !failed && current();
-        if (!reset && !events.len)
-            return ok;
-        if (pass == 4)
-            ok = false;
-        if (ok && reset)
-            ok = snapshot();
-        else
-            for (size_t i = 0; ok && i < events.len; i += strlen(events.data + i) + 1)
-                ok = refresh(events.data + i);
-        cleft_buf_free(&events);
-        if (!ok)
-            return false;
+    if (monitor_flush())
+        return false;
+    pthread_mutex_lock(&lock);
+    cleft_buf events = pending;
+    pending = (cleft_buf){0};
+    bool failed = lost, reset = rebuild;
+    rebuild = false;
+    pthread_mutex_unlock(&lock);
+    bool ok = !failed;
+    if (ok && (reset || !current())) {
+        ok = snapshot() && current();
+    } else if (ok) {
+        for (Path *p = links; ok && p; p = p->recheck)
+            ok = refresh(p->name);
+        for (size_t i = 0; ok && i < events.len; i += strlen(events.data + i) + 1)
+            ok = refresh(events.data + i);
+        if (ok && (events.len || links))
+            ok = current();
     }
-    return false;
+    cleft_buf_free(&events);
+    return ok;
 }
+
 static int compare(const void *a, const void *b) {
     const Path *p = *(Path *const *)a, *q = *(Path *const *)b;
     if ((p->x == '?') != (q->x == '?'))
@@ -376,22 +373,39 @@ static int compare(const void *a, const void *b) {
 }
 
 static bool render(char mode, cleft_buf *out) {
-    if (!mode)
-        mode = untracked;
-    if (mode == 'd') {
+    bool names = mode == 'l';
+    if (names && modified && modified->modified && !default_order) {
+        const char *args[] = {"config", "--get", "diff.orderFile", NULL};
+        if (cleft_run_git_capture(NULL, args, true, NULL) != 1)
+            return false;
+        default_order = true;
+    }
+    if (mode == 'd' || (names && (!modified || !modified->modified))) {
         for (Path *p = modified; p; p = p->modified)
             if (cleft_buf_append(out, p->name, strlen(p->name) + 1))
                 return false;
         return true;
     }
-    if (!ordered && count > 1)
+    if (!ordered && count > 1) {
         qsort(dirty, count, sizeof(*dirty), compare);
+        for (size_t i = 0; i < count; i++)
+            dirty[i]->slot = i + 1;
+    }
     ordered = true;
     Path *previous = NULL;
     for (size_t i = 0; i < count; i++) {
         Path *p = dirty[i];
-        p->slot = i + 1;
+        if (names) {
+            if (p->link && cleft_buf_append(out, p->name, strlen(p->name) + 1))
+                return false;
+            continue;
+        }
         if (p->x == '?') {
+            if (!mode) {
+                if (!untracked && !status_mode())
+                    return false;
+                mode = untracked;
+            }
             if (mode == 'n')
                 continue;
             if (mode != 'a') {
@@ -413,7 +427,7 @@ static bool render(char mode, cleft_buf *out) {
             }
         }
         for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
-            if (*s < 32 || *s >= 127 || *s == '"' || *s == '\\')
+            if (*s <= 32 || *s >= 127 || *s == '"' || *s == '\\')
                 return false;
         if (cleft_buf_appendf(out, "%c%c %s", dirty[i]->x, dirty[i]->y, p->name) ||
             cleft_buf_append_ch(out, 0))
@@ -434,10 +448,10 @@ static bool peer_ok(int fd) {
 #endif
 }
 
-static void serve(int listener, const char *runtime, const char *socket_path) {
+static void serve(int listener, const char *socket_path) {
     signal(SIGPIPE, SIG_IGN);
     fcntl(listener, F_SETFD, FD_CLOEXEC);
-    bool ready = !monitor_start(root, runtime) && snapshot();
+    bool ready = !monitor_start(root) && snapshot();
     struct pollfd poller = {.fd = listener, .events = POLLIN};
     while (poll(&poller, 1, 300000) > 0) {
         int fd = accept(listener, NULL, NULL);
@@ -451,10 +465,8 @@ static void serve(int listener, const char *runtime, const char *socket_path) {
         timeout.tv_sec = 5;
         if (timed && !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) &&
             peer_ok(fd) && read(fd, &mode, 1) == 1) {
-            if (ready && !current())
-                ready = snapshot();
-            ready = ready && reconcile() && render(mode, &out);
-            if (ready && !cleft_write_all(fd, &out.len, sizeof(out.len)))
+            ready = ready && reconcile();
+            if (ready && render(mode, &out) && !cleft_write_all(fd, &out.len, sizeof(out.len)))
                 cleft_write_all(fd, out.data, out.len);
         }
         cleft_buf_free(&out);
@@ -496,7 +508,7 @@ static void close_inherited(void) {
         close(fd);
 }
 
-static int launch(const struct sockaddr_un *addr, const char *runtime) {
+static int launch(const struct sockaddr_un *addr) {
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0)
         return -1;
@@ -515,7 +527,7 @@ static int launch(const struct sockaddr_un *addr, const char *runtime) {
             if (dup2(null, i) < 0)
                 _exit(1);
         close(null);
-        serve(3, runtime, addr->sun_path);
+        serve(3, addr->sun_path);
         _exit(0);
     }
     close(listener);
@@ -534,7 +546,8 @@ static bool query(char mode, cleft_buf *out) {
     cleft_oid key;
     cleft_hash_ctx hash;
     cleft_hash_init(&hash, CLEFT_HASH_SHA256, false);
-    const char *identity[] = {root, getenv("HOME"), getenv("XDG_CONFIG_HOME"), getenv("GIT_CONFIG_NOSYSTEM")};
+    const char *identity[] = {"status-v2", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
+                              getenv("GIT_CONFIG_NOSYSTEM")};
     for (size_t i = 0; i < sizeof(identity) / sizeof(*identity); i++) {
         const char *s = identity[i] ? identity[i] : "";
         cleft_hash_update(&hash, s, strlen(s) + 1);
@@ -548,22 +561,27 @@ static bool query(char mode, cleft_buf *out) {
     cleft_oid_to_hex(&key, hex);
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/%.32s", dir, hex);
-    int guard = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (guard < 0)
-        return false;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    bool ok = fd >= 0 && !flock(guard, LOCK_EX);
-    if (ok && connect(fd, (struct sockaddr *)&addr, sizeof(addr)))
-        ok = (errno == ENOENT || errno == ECONNREFUSED) && !launch(&addr, dir) &&
-             !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    close(guard);
+    if (fd < 0)
+        return false;
+    bool ok = !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (!ok && (errno == ENOENT || errno == ECONNREFUSED)) {
+        int guard = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (guard >= 0) {
+            if (!flock(guard, LOCK_EX)) {
+                ok = !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+                if (!ok && (errno == ENOENT || errno == ECONNREFUSED))
+                    ok = !launch(&addr) && !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+            }
+            close(guard);
+        }
+    }
     size_t n;
     ok = ok && peer_ok(fd) && send(fd, &mode, 1, MSG_NOSIGNAL) == 1 &&
          recv(fd, &n, sizeof(n), MSG_WAITALL) == sizeof(n) && n < 67108864 &&
          (!n || (!cleft_buf_reserve(out, n) && recv(fd, out->data, n, MSG_WAITALL) == (ssize_t)n &&
                  !out->data[n - 1]));
-    if (fd >= 0)
-        close(fd);
+    close(fd);
     if (ok)
         out->len = n;
     return ok;
@@ -608,8 +626,20 @@ static int run_diff(char **args, cleft_buf *out) {
     if (!out->len)
         return 0;
     size_t n = 0;
-    for (size_t i = 0; i < out->len; i++)
-        n += out->data[i] == 0;
+    bool names = args[1] && !strcmp(args[1], "--name-only");
+    for (size_t i = 0; i < out->len; i++) {
+        unsigned char c = (unsigned char)out->data[i];
+        if (!c)
+            n++;
+        else if (c < 32 || c >= 127 || c == '"' || c == '\\')
+            names = false;
+    }
+    if (names) {
+        for (size_t i = 0; i < out->len; i++)
+            if (!out->data[i])
+                out->data[i] = '\n';
+        return cleft_write_all(STDOUT_FILENO, out->data, out->len) ? 1 : 0;
+    }
     char **v = calloc(n + 6, sizeof(*v));
     if (!v)
         return -1;
@@ -668,6 +698,8 @@ int main(int argc, char **argv) {
         if (diff) {
             if (j > 1 || (strcmp(s, "--stat") && strcmp(s, "--name-only")))
                 fast = false;
+            else if (!strcmp(s, "--name-only"))
+                mode = 'l';
         } else if (!strcmp(s, "--json"))
             json = true;
         else if (!strcmp(s, "-uno"))

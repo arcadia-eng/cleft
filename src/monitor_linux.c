@@ -54,9 +54,8 @@ static int watch_dir(const char *path) {
     return rc;
 }
 
-int monitor_start(const char *root, const char *runtime) {
+int monitor_start(const char *root) {
     (void)root;
-    (void)runtime;
     stream = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     return stream < 0 ? -1 : watch_dir(".");
 }
