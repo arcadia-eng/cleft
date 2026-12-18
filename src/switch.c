@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 
 typedef struct {
     const cleft_repo *repo;
@@ -22,6 +24,9 @@ typedef struct {
     char index[CLEFT_PATH_MAX];
     char lock[CLEFT_PATH_MAX];
     char head_lock[CLEFT_PATH_MAX];
+    int index_fd;
+    pid_t ident_pid;
+    int ident_fd;
     cleft_oid head, target;
     bool common_bare, ignore_case, published;
 } switch_state;
@@ -57,7 +62,6 @@ static bool distinct_targets(const cleft_diff *diff) {
 typedef struct {
     char *temp;
     struct stat original;
-    size_t slot;
 } replacement;
 
 static bool matches(const char *path, const cleft_index_entry *entry, cleft_hash_alg alg, struct stat *st) {
@@ -78,11 +82,11 @@ static bool matches(const char *path, const cleft_index_entry *entry, cleft_hash
 }
 
 static bool supported(const cleft_index_entry *e) {
-    const char *base = strrchr(e->path, '/');
-    base = base ? base + 1 : e->path;
+    size_t n = e->path_len;
     return (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000) &&
-           !cleft_str_eq_ci(base, ".gitattributes") && !cleft_str_eq_ci(base, ".gitmodules") &&
-           !(e->ext_flags & CLEFT_CE_EXT_SKIP_WORKTREE);
+           !(e->ext_flags & CLEFT_CE_EXT_SKIP_WORKTREE) &&
+           !(n >= 14 && (n == 14 || e->path[n - 15] == '/') && cleft_str_eq_ci(e->path + n - 14, ".gitattributes")) &&
+           !(n >= 11 && (n == 11 || e->path[n - 12] == '/') && cleft_str_eq_ci(e->path + n - 11, ".gitmodules"));
 }
 
 static bool parents_safe(const char *path, const cleft_index *idx, bool create) {
@@ -101,61 +105,43 @@ static bool parents_safe(const char *path, const cleft_index *idx, bool create) 
             if (pos < idx->count && !strcmp(buf, idx->entries[pos].path)) return false;
         }
         if (lstat(buf, &st)) {
-            if (errno != ENOENT || (create && mkdir(buf, 0777))) return false;
+            if (errno != ENOENT) return false;
+            if (create && mkdir(buf, 0777) &&
+                (errno != EEXIST || lstat(buf, &st) || !S_ISDIR(st.st_mode))) return false;
         } else if (!S_ISDIR(st.st_mode) || (idx && cleft_joined_stat(buf, ".gitattributes", NULL, false))) return false;
         *p = '/';
     }
     return true;
 }
 
-static bool prepare(const cleft_index *idx, cleft_hash_alg alg, const cleft_diff *diff,
-                    replacement *files, cleft_index_entry *next, size_t *count) {
-    size_t i = 0;
-    for (size_t j = 0; j < idx->count; j++) {
-        if (!supported(&idx->entries[j])) return false;
-    }
-    for (size_t j = 0; j < diff->count; j++) {
-        const cleft_change *c = &diff->items[j];
-        const char *path = c->after.path;
-        if (!parents_safe(path, idx, false)) return false;
-        while (i < idx->count && strcmp(idx->entries[i].path, path) < 0)
-            next[(*count)++] = idx->entries[i++];
-        const cleft_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
-        if (c->kind == CLEFT_ADD) {
-            struct stat st;
-            if ((e && !strcmp(e->path, path)) || !lstat(path, &st) || errno != ENOENT) return false;
-        } else {
-            if (!e || strcmp(e->path, path) || e->mode != c->before.mode || !cleft_oid_eq(&e->oid, &c->before.oid) ||
-                (e->flags & CLEFT_CE_VALID) || e->ext_flags || !matches(path, e, alg, &files[j].original)) return false;
-            i++;
-        }
-        if (c->kind != CLEFT_DELETE) {
-            if (!supported(&c->after)) return false;
-            files[j].slot = *count;
-            next[(*count)++] = c->after;
-        }
-    }
-    while (i < idx->count) next[(*count)++] = idx->entries[i++];
-    for (i = 1; i < *count; i++)
-        if (strcmp(next[i - 1].path, next[i].path) >= 0) return false;
-    for (i = 0; i < diff->count; i++) {
-        const cleft_change *c = &diff->items[i];
-        if (c->kind != CLEFT_ADD) continue;
+static bool prepare(const cleft_index *idx, cleft_hash_alg alg, const cleft_diff *diff, size_t j, replacement *file) {
+    cleft_change *c = &diff->items[j];
+    const char *path = c->after.path;
+    if ((j && strcmp(diff->items[j - 1].after.path, path) >= 0) || !parents_safe(path, idx, false)) return false;
+    if (c->kind != CLEFT_DELETE && !supported(&c->after)) return false;
+    size_t i = cleft_index_lower_bound(idx, path, c->after.path_len);
+    c->index_pos = i;
+    const cleft_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
+    if (c->kind == CLEFT_ADD) {
+        struct stat st;
+        if ((e && !strcmp(e->path, path)) || !lstat(path, &st) || errno != ENOENT) return false;
         char prefix[CLEFT_PATH_MAX];
-        memcpy(prefix, c->after.path, c->after.path_len);
-        prefix[c->after.path_len] = '/';
-        size_t len = c->after.path_len + 1;
-        cleft_index result = {.entries = next, .count = *count};
-        size_t lo = cleft_index_lower_bound(&result, prefix, len);
-        if (lo < *count && !strncmp(next[lo].path, prefix, len)) return false;
-    }
+        size_t len = c->after.path_len;
+        memcpy(prefix, path, len);
+        prefix[len++] = '/';
+        size_t lo = cleft_index_lower_bound(idx, prefix, len);
+        if (lo < idx->count && !strncmp(idx->entries[lo].path, prefix, len)) return false;
+    } else if (!e || strcmp(e->path, path) || e->mode != c->before.mode ||
+               !cleft_oid_eq(&e->oid, &c->before.oid) || (e->flags & CLEFT_CE_VALID) ||
+               e->ext_flags || !matches(path, e, alg, &file->original)) return false;
     return true;
 }
 
-static bool stage_file(cleft_odb *odb, const cleft_change *c, replacement *file, cleft_index_entry *entry) {
+static bool stage_file(cleft_odb *odb, cleft_change *c, replacement *file, size_t slot) {
+    cleft_index_entry *entry = &c->after;
     char parent[CLEFT_PATH_MAX], name[80];
     if (!parents_safe(entry->path, NULL, true) || cleft_path_dirname(entry->path, parent, sizeof(parent))) return false;
-    snprintf(name, sizeof(name), ".cleft-%ld-%zu", (long)getpid(), file->slot);
+    snprintf(name, sizeof(name), ".cleft-%ld-%zu", (long)getpid(), slot);
     char *temp = cleft_path_join_alloc(parent, name);
     if (!temp) return false;
     struct stat st;
@@ -178,6 +164,40 @@ static bool stage_file(cleft_odb *odb, const cleft_change *c, replacement *file,
     if (!target.has_stat || !matches(temp, entry, odb->hash_alg, &st)) return false;
     cleft_index_entry_set_stat(entry, &target.out_stat);
     return true;
+}
+
+typedef struct {
+    cleft_odb *odb;
+    const cleft_diff *diff;
+    replacement *files;
+    const cleft_index *index;
+    _Atomic size_t next;
+} stage_work;
+
+static void *stage_batch(void *arg) {
+    stage_work *work = arg;
+    for (;;) {
+        size_t i = work->next++;
+        if (i >= work->diff->count) return NULL;
+        cleft_change *c = &work->diff->items[i];
+        if (work->index) {
+            if (!prepare(work->index, work->odb->hash_alg, work->diff, i, &work->files[i])) return work;
+        } else if (c->kind != CLEFT_DELETE && !stage_file(work->odb, c, &work->files[i], i)) return work;
+    }
+}
+
+static bool stage_files(cleft_odb *odb, const cleft_diff *diff, replacement *files, const cleft_index *index) {
+    stage_work work = {.odb = odb, .diff = diff, .files = files, .index = index};
+    pthread_t workers[3];
+    size_t n = 0;
+    while (n < 3 && diff->count >= 32 * (n + 1) &&
+           !pthread_create(&workers[n], NULL, stage_batch, &work)) n++;
+    bool ok = !stage_batch(&work);
+    while (n) {
+        void *failed;
+        if (pthread_join(workers[--n], &failed) || failed) ok = false;
+    }
+    return ok;
 }
 
 static void prune(const char *path, const char *cwd) {
@@ -216,26 +236,161 @@ static int install(const cleft_change *c, replacement *file, const char *cwd) {
     return 0;
 }
 
+static int rebuild_index(const switch_state *state, const cleft_index *idx,
+                         const cleft_diff *diff, cleft_hash_alg alg) {
+    cleft_index_entry *entries = calloc(idx->count + diff->count, sizeof(*entries));
+    if (!entries) return CLEFT_ERR_NOMEM;
+    size_t i = 0, count = 0;
+    for (size_t j = 0; j <= diff->count; j++) {
+        const cleft_change *c = j < diff->count ? &diff->items[j] : NULL;
+        size_t end = c ? c->index_pos : idx->count;
+        while (i < end) {
+            cleft_index_entry *e = &entries[count++];
+            *e = idx->entries[i++];
+            if (e->mtime_sec >= idx->index_mtime.tv_sec) e->file_size = 0;
+        }
+        if (!c) break;
+        if (c->kind != CLEFT_ADD) i++;
+        if (c->kind != CLEFT_DELETE) entries[count++] = c->after;
+    }
+    int rc = cleft_index_write(state->lock, (int)idx->version, alg, entries, count, false);
+    free(entries);
+    return rc;
+}
+
+static int update_index(const switch_state *state, const cleft_index *idx,
+                        const cleft_diff *diff, cleft_hash_alg alg) {
+    for (size_t j = 0; j < diff->count; j++) {
+        cleft_change_kind kind = diff->items[j].kind;
+        if (kind == CLEFT_ADD || kind == CLEFT_DELETE) return rebuild_index(state, idx, diff, alg);
+    }
+    size_t rawsz = cleft_oid_rawsz(alg);
+    uint8_t *data = idx->mmap_base;
+    if (mprotect(data, idx->mmap_len, PROT_READ | PROT_WRITE)) return CLEFT_ERR_IO;
+    for (size_t i = 0; i < idx->count; i++) {
+        const cleft_index_entry *e = &idx->entries[i];
+        if (e->file_size && e->mtime_sec >= idx->index_mtime.tv_sec)
+            cleft_put_be32(data + e->offset + offsetof(cleft_index_entry, file_size), 0);
+    }
+    for (size_t j = 0; j < diff->count; j++) {
+        const cleft_change *c = &diff->items[j];
+        uint8_t *dest = data + idx->entries[c->index_pos].offset;
+        for (size_t k = 0; k < 40; k += 4) {
+            uint32_t word;
+            memcpy(&word, (const uint8_t *)&c->after + k, sizeof(word));
+            cleft_put_be32(dest + k, word);
+        }
+        memcpy(dest + 40, c->after.oid.bytes, rawsz);
+    }
+    cleft_oid checksum;
+    int rc = cleft_hash_buffer(alg, data, idx->entries_end, &checksum);
+    if (!rc) {
+        memcpy(data + idx->entries_end, checksum.bytes, rawsz);
+        rc = cleft_write_all(state->index_fd, data, idx->entries_end + rawsz);
+    }
+    return rc;
+}
+
+static bool start_ident(switch_state *state) {
+    int fds[2];
+    if (pipe(fds)) return false;
+    pid_t pid = fork();
+    if (!pid) {
+        close(fds[0]);
+        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
+        if (fds[1] != STDOUT_FILENO) close(fds[1]);
+        execlp("git", "git", "var", "GIT_COMMITTER_IDENT", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (pid < 0) {
+        close(fds[0]);
+        return false;
+    }
+    state->ident_pid = pid;
+    state->ident_fd = fds[0];
+    return true;
+}
+
+static char *finish_ident(switch_state *state) {
+    FILE *stream = fdopen(state->ident_fd, "r");
+    char *ident = NULL;
+    size_t cap = 0;
+    ssize_t n = stream ? getline(&ident, &cap, stream) : -1;
+    if (stream) fclose(stream);
+    else close(state->ident_fd);
+    int status;
+    pid_t pid;
+    do {
+        pid = waitpid(state->ident_pid, &status, 0);
+    } while (pid < 0 && errno == EINTR);
+    state->ident_pid = 0;
+    if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || n < 2 || ident[n - 1] != '\n') {
+        free(ident);
+        return NULL;
+    }
+    ident[n - 1] = 0;
+    return ident;
+}
+
+typedef struct {
+    const cleft_index *index;
+    cleft_hash_alg alg;
+    bool valid;
+} index_check;
+
+static void *verify_index(void *arg) {
+    index_check *check = arg;
+    const cleft_index *idx = check->index;
+    size_t body = idx->mmap_len - cleft_oid_rawsz(check->alg);
+    cleft_oid checksum;
+    check->valid = !cleft_hash_buffer(check->alg, idx->mmap_base, body, &checksum) &&
+                   !memcmp(checksum.bytes, idx->mmap_base + body, checksum.len);
+    return NULL;
+}
+
+static replacement *preflight(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to,
+                              const cleft_index *idx, cleft_diff *diff) {
+    if (idx->has_split_or_sparse || idx->has_unmerged) return NULL;
+    index_check check = {.index = idx, .alg = odb->hash_alg};
+    pthread_t verifier;
+    bool parallel = idx->mmap_len >= 262144 && !pthread_create(&verifier, NULL, verify_index, &check);
+    if (!parallel) verify_index(&check);
+    replacement *files = NULL;
+    if (cleft_tree_diff(odb, from, to, idx, diff)) goto done;
+    for (size_t i = 0; i < idx->count; i++) {
+        const cleft_index_entry *e = &idx->entries[i];
+        if (!supported(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) goto done;
+    }
+    files = calloc(diff->count + 1, sizeof(*files));
+    if (files && !stage_files(odb, diff, files, idx)) {
+        free(files);
+        files = NULL;
+    }
+done:
+    if (parallel) pthread_join(verifier, NULL);
+    if (!check.valid) {
+        free(files);
+        return NULL;
+    }
+    return files;
+}
+
 static int checkout(cleft_odb *odb, const cleft_index *idx, const cleft_diff *diff,
-                    switch_state *state, const char *message) {
+                    switch_state *state, const char *message, replacement *files) {
     int rc = CLEFT_ERR_FALLBACK;
     const cleft_repo *repo = state->repo;
     char head[CLEFT_PATH_MAX], log[CLEFT_PATH_MAX];
     char target_lock[CLEFT_PATH_MAX];
     int log_fd = -1;
     bool locked_target = false;
-    cleft_buf ident = {0}, line = {0};
-    size_t count = 0;
-    replacement *files = calloc(diff->count + 1, sizeof(*files));
-    cleft_index_entry *next = calloc(idx->count + diff->count + 1, sizeof(*next));
-    if (!files || !next || !prepare(idx, odb->hash_alg, diff, files, next, &count)) goto done;
+    char *ident = NULL;
+    cleft_buf line = {0};
     if ((state->ignore_case && !distinct_targets(diff)) ||
         cleft_path_join(head, sizeof(head), repo->git_dir, "HEAD") ||
         cleft_path_join(log, sizeof(log), repo->git_dir, "logs/HEAD") ||
         snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= CLEFT_PATH_MAX)
         goto done;
-    for (size_t i = 0; i < count; i++)
-        if (next[i].mtime_sec >= idx->index_mtime.tv_sec) next[i].file_size = 0;
     log_fd = open(log, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (log_fd < 0 && errno != ENOENT) goto done;
     if (log_fd >= 0) {
@@ -243,9 +398,9 @@ static int checkout(cleft_odb *odb, const cleft_index *idx, const cleft_diff *di
         struct stat st;
         cleft_oid_to_hex(&state->head, old);
         cleft_oid_to_hex(&state->target, target);
-        if (fstat(log_fd, &st) || !S_ISREG(st.st_mode) ||
-            !cleft_run_git_trimmed(NULL, (const char *[]){"var", "GIT_COMMITTER_IDENT", NULL}, true, &ident) ||
-            cleft_buf_appendf(&line, "%s %s %s\t%s\n", old, target, ident.data, message)) goto done;
+        if (!state->ident_pid || fstat(log_fd, &st) || !S_ISREG(st.st_mode) ||
+            !(ident = finish_ident(state)) ||
+            cleft_buf_appendf(&line, "%s %s %s\t%s\n", old, target, ident, message)) goto done;
     }
     int fd = open(target_lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
     if (fd < 0) goto done;
@@ -255,11 +410,11 @@ static int checkout(cleft_odb *odb, const cleft_index *idx, const cleft_diff *di
     if (cleft_refs_is_symref(repo->common_dir, state->ref) ||
         cleft_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, state->ref, &current) ||
         !cleft_oid_eq(&current, &state->target)) goto done;
-    for (size_t i = 0; i < diff->count; i++) {
-        cleft_change *c = &diff->items[i];
-        if (c->kind != CLEFT_DELETE && !stage_file(odb, c, &files[i], &next[files[i].slot])) goto done;
-    }
-    if (cleft_index_write(state->lock, (int)idx->version, odb->hash_alg, next, count, false)) goto done;
+    if (!stage_files(odb, diff, files, NULL)) goto done;
+    if (update_index(state, idx, diff, odb->hash_alg)) goto done;
+    int closed = close(state->index_fd);
+    state->index_fd = -1;
+    if (closed) goto done;
     rc = 1;
     for (size_t i = 0; i < diff->count; i++) {
         if (install(&diff->items[i], &files[i], state->cwd)) {
@@ -286,15 +441,14 @@ done:
     if (locked_target) unlink(target_lock);
     if (log_fd >= 0) close(log_fd);
     cleft_buf_free(&line);
-    cleft_buf_free(&ident);
-    for (size_t i = 0; files && i < diff->count; i++) {
+    free(ident);
+    for (size_t i = 0; i < diff->count; i++) {
         if (files[i].temp) {
             unlink(files[i].temp);
             free(files[i].temp);
         }
     }
     free(files);
-    free(next);
     return rc;
 }
 
@@ -343,16 +497,13 @@ static int switch_locked(switch_state *state, cleft_odb *odb, const char *branch
     snprintf(message, sizeof(message), "checkout: moving from %s to %s",
              !strncmp(sym, "refs/heads/", 11) ? sym + 11 : hex, branch);
     cleft_index idx;
+    if (cleft_joined_stat(repo->git_dir, "logs/HEAD", NULL, false) && !start_ident(state))
+        return CLEFT_ERR_FALLBACK;
     if (cleft_index_read(state->index, alg, &idx)) return CLEFT_ERR_FALLBACK;
     cleft_diff diff = {0};
     rc = CLEFT_ERR_FALLBACK;
-    size_t body = idx.mmap_len - cleft_oid_rawsz(alg);
-    cleft_oid checksum;
-    if (!idx.has_split_or_sparse && !idx.has_unmerged &&
-        !cleft_hash_buffer(alg, idx.mmap_base, body, &checksum) &&
-        !memcmp(checksum.bytes, idx.mmap_base + body, checksum.len) &&
-        !cleft_tree_diff(odb, &from, &to, &idx, &diff))
-        rc = checkout(odb, &idx, &diff, state, message);
+    replacement *files = preflight(odb, &from, &to, &idx, &diff);
+    if (files) rc = checkout(odb, &idx, &diff, state, message, files);
     cleft_diff_free(&diff);
     cleft_index_free(&idx);
     return rc;
@@ -374,10 +525,11 @@ static int native_switch(const char *branch) {
         return CLEFT_ERR_FALLBACK;
     int fd = open(state.lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
     if (fd < 0) return CLEFT_ERR_FALLBACK;
-    close(fd);
+    state.index_fd = fd;
     fd = open(state.head_lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
     if (fd < 0) {
         perror(state.head_lock);
+        close(state.index_fd);
         unlink(state.lock);
         return 1;
     }
@@ -385,6 +537,7 @@ static int native_switch(const char *branch) {
     if (close(fd) || !ready) {
         perror(state.head_lock);
         unlink(state.head_lock);
+        close(state.index_fd);
         unlink(state.lock);
         return 1;
     }
@@ -394,7 +547,9 @@ static int native_switch(const char *branch) {
         rc = switch_locked(&state, &odb, branch);
         cleft_odb_close(&odb);
     }
+    if (state.ident_pid) free(finish_ident(&state));
     if (state.head_lock[0]) unlink(state.head_lock);
+    if (state.index_fd >= 0) close(state.index_fd);
     if (!state.published) unlink(state.lock);
     return rc;
 }

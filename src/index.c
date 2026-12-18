@@ -129,6 +129,7 @@ int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx) {
             goto fail;
         }
         cleft_index_entry *e = &idx->entries[i];
+        e->offset = pos;
         copy_be32_10(&e->ctime_sec, buf + pos);
         pos += 40;
         e->oid.len = (uint8_t)rawsz;
@@ -177,6 +178,7 @@ int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx) {
             e->path_len = (uint32_t)prev_path.len;
         }
     }
+    idx->entries_end = pos;
     cleft_buf_free(&prev_path);
 
     while (pos + 8 <= end_data) {

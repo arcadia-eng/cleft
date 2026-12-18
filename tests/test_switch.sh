@@ -44,6 +44,34 @@ test "$(cat new/add)" = added
 test "$(cat edit)" = changed
 test -z "$(git status --porcelain)"
 git fsck --full --strict
+git switch -qc batch
+mkdir batch
+for i in {1..100}; do echo "base$i" >"batch/$i"; done
+touch -t 202001010000 keep
+git add batch keep
+git commit -qm batch
+git switch -qc edited
+for i in {1..100}; do echo "edit$i" >"batch/$i"; done
+git commit -qam edited
+git switch -q batch
+git update-index --index-version=4
+echo mine >batch/93
+if "$bin" switch -q edited 2>/dev/null; then exit 1; fi
+test "$(cat batch/93)" = mine
+test "$(cat batch/1)" = base1
+test "$(git symbolic-ref HEAD)" = refs/heads/batch
+git restore batch/93
+git config core.trustctime false
+echo mine >keep
+touch -t 202001010000 keep
+touch -r keep .git/index
+test "$("$bin" switch --json edited)" = '{"branch":"edited"}'
+test "$(git status --porcelain)" = ' M keep'
+test "$(cat keep)" = mine
+git diff --cached --exit-code HEAD
+git fsck --full --strict
+git restore keep
+git config --unset core.trustctime
 git switch -q main
 (cd old && "$bin" switch -q topic)
 test -d old

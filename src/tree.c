@@ -24,7 +24,10 @@
 
 typedef struct {
     const cleft_index_entry *entry;
-    uint16_t donor_wt_idx;
+    union {
+        uint16_t donor_wt_idx;
+        const cleft_index_entry *donor;
+    };
 } oid_map_slot;
 
 typedef struct {
@@ -1275,13 +1278,21 @@ int cleft_tree_diff(cleft_odb *odb, const cleft_oid *from, const cleft_oid *to, 
     int rc = diff_walk(odb, from, to, path, 0, diff);
     if (rc || !diff->count) return rc;
     oid_map map = {0};
-    cleft_donor_wt donor = {.loaded = true, .index = *idx};
-    rc = build_donor_map(&map, &donor, 1);
-    if (!rc && map.slots) {
-        for (size_t i = 0; i < diff->count; i++) {
-            cleft_change *c = &diff->items[i];
-            if (S_ISREG(c->after.mode)) c->donor = oid_map_slot_for(&map, &c->after.oid)->entry;
-        }
+    rc = oid_map_init(&map, diff->count);
+    if (rc) return rc;
+    for (size_t i = 0; i < diff->count; i++) {
+        const cleft_index_entry *e = &diff->items[i].after;
+        if (S_ISREG(e->mode)) oid_map_slot_for(&map, &e->oid)->entry = e;
+    }
+    for (size_t i = 0; i < idx->count; i++) {
+        const cleft_index_entry *e = &idx->entries[i];
+        oid_map_slot *slot = oid_map_slot_for(&map, &e->oid);
+        if (slot->entry && !slot->donor && entry_is_certifiable_reg(e, &idx->index_mtime)) slot->donor = e;
+    }
+    for (size_t i = 0; i < diff->count; i++) {
+        cleft_change *c = &diff->items[i];
+        if (!S_ISREG(c->after.mode)) continue;
+        c->donor = oid_map_slot_for(&map, &c->after.oid)->donor;
     }
     free(map.slots);
     return rc;

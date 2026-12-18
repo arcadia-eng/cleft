@@ -77,6 +77,7 @@ typedef enum {
 
 typedef struct {
     cleft_change_kind kind;
+    size_t index_pos;
     cleft_index_entry before, after;
     const cleft_index_entry *donor;
 } cleft_change;

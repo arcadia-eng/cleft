@@ -26,6 +26,7 @@ typedef struct {
     uint16_t ext_flags;
     const char *path;
     uint32_t path_len;
+    size_t offset;
 } cleft_index_entry;
 
 typedef struct {
@@ -40,6 +41,7 @@ typedef struct {
     cleft_arena arena;
     uint8_t *mmap_base;
     size_t mmap_len;
+    size_t entries_end;
 } cleft_index;
 
 int cleft_index_read(const char *path, cleft_hash_alg alg, cleft_index *idx);
