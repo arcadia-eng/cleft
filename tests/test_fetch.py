@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 cleft = Path(sys.argv[1]).resolve()
 advertisements = 0
@@ -48,7 +49,7 @@ class Upload(http.server.BaseHTTPRequestHandler):
 
     def pack(self, option, data=b""):
         return subprocess.check_output(["git", "upload-pack", option, source], input=data,
-            env=dict(os.environ, GIT_PROTOCOL=self.headers.get("Git-Protocol", "")))
+            env=dict(server_env, GIT_PROTOCOL=self.headers.get("Git-Protocol", "")))
 
     def log_message(self, *args):
         pass
@@ -71,6 +72,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                       XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="qa", GIT_COMMITTER_NAME="qa",
                       GIT_AUTHOR_EMAIL="qa@example.org", GIT_COMMITTER_EMAIL="qa@example.org")
+    if sys.platform == "linux":
+        os.environ["ASAN_OPTIONS"] = os.environ.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
     source = Path(tmp, "source")
     repo = Path(tmp, "clone")
     git(tmp, "init", "-q", "-b", "main", source)
@@ -78,6 +81,7 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     git(tmp, "clone", "-q", source, repo)
     url = f"http://127.0.0.1:{server.server_port}/source.git"
     git(repo, "remote", "set-url", "origin", url)
+    server_env = os.environ.copy()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     git(repo, "config", "fetch.prune", "true")
     assert fetch(repo)["outcome"] == "unchanged"
@@ -96,15 +100,75 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     trees = [Path(tmp, str(i)) for i in range(10)]
     for tree in trees:
         git(repo, "worktree", "add", "-q", "--detach", tree)
+    trace = Path(tmp, "trace")
+    os.environ["GIT_TRACE2_EVENT"] = str(trace)
+    assert fetch(repo)["outcome"] == "unchanged"
+    assert trace.stat().st_size
+    trace.write_bytes(b"")
+    warm = fetch(repo)
+    assert warm["outcome"] == "unchanged"
     requests = 0
     gate.clear()
+
+    def timed_fetch(tree):
+        result = fetch(tree)
+        return result["shared"], time.time_ns()
+
     with concurrent.futures.ThreadPoolExecutor(10) as pool:
-        futures = [pool.submit(fetch, tree) for tree in trees]
+        futures = [pool.submit(timed_fetch, tree) for tree in trees]
         threading.Timer(1, gate.set).start()
-        assert sum(f.result()["shared"] for f in futures) == 9
-    assert requests == 1
+        waiters = sorted(end for shared, end in (f.result() for f in futures) if shared)
+    assert len(waiters) == 9 and requests == 1
+    published = max(p.stat().st_mtime_ns for p in (repo / ".git/cleft/fetch").glob("*.result"))
+    starts = sum(json.loads(entry)["event"] == "start" for entry in trace.read_text().splitlines())
+    print(f"Warm check: {warm['elapsed_ns'] / 1e6:.2f} ms; Git starts across warm check and batch: {starts}; "
+          f"waiter ms from result mtime: {[(end - published) / 1e6 for end in waiters]}")
+    del os.environ["GIT_TRACE2_EVENT"]
     for tree in trees:
         check(tree)
+    ssh = Path(tmp, "ssh")
+    ssh.write_text('#!/bin/sh\nexec git upload-pack "$SOURCE"\n')
+    ssh.chmod(0o700)
+    os.environ.update(PATH=tmp + os.pathsep + os.environ["PATH"], SOURCE=str(source),
+                      GIT_TERMINAL_PROMPT="0")
+    git(repo, "remote", "set-url", "origin", "ssh://git@example.invalid:2222/source.git")
+    git(source, "pack-refs", "--all")
+    assert fetch(repo)["outcome"] == "unchanged"
+    git(source, "commit", "--allow-empty", "-qm", "ssh")
+    git(source, "pack-refs", "--all")
+    assert fetch(repo)["outcome"] == "fetched"
+    assert git(repo, "rev-parse", "origin/main") == git(source, "rev-parse", "HEAD")
+    git(source, "reset", "--hard", "HEAD^")
+    assert fetch(repo)["outcome"] == "fetched"
+    git(repo, "remote", "set-url", "origin", url)
+    global_config = Path(tmp, "global")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(global_config)
+    git(tmp, "config", "--global", "remote.origin.tagOpt", "--no-tags")
+    assert fetch(repo)["outcome"] == "unchanged"
+    git(tmp, "config", "--global", "remote.origin.tagOpt", "--tags")
+    delegated = {"outcome": "delegated", "exit_code": 0}
+    assert fetch(repo) == delegated
+    global_config.unlink()
+    assert fetch(repo)["outcome"] == "unchanged"
+    policy = Path(tmp, "policy")
+    git(repo, "config", "include.path", str(policy))
+    assert fetch(repo)["outcome"] == "unchanged"
+    policy.write_text("[remote \"origin\"]\n tagOpt = --tags\n")
+    assert fetch(repo) == delegated
+    policy.unlink()
+    assert fetch(repo)["outcome"] == "unchanged"
+    os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="remote.origin.tagOpt",
+                      GIT_CONFIG_VALUE_0="--no-tags")
+    assert fetch(repo)["outcome"] == "unchanged"
+    os.environ["GIT_CONFIG_VALUE_0"] = "--tags"
+    assert fetch(repo) == delegated
+    os.environ["GIT_CONFIG_COUNT"] = "0"
+    git(repo, "config", "extensions.worktreeConfig", "true")
+    git(trees[0], "config", "--worktree", "remote.origin.tagOpt", "--tags")
+    assert fetch(trees[0]) == delegated
+    assert fetch(trees[1])["outcome"] == "unchanged"
+    git(trees[0], "config", "--worktree", "--unset", "remote.origin.tagOpt")
+    assert fetch(trees[0])["outcome"] == "unchanged"
     broken = True
     args = [cleft, "-C", repo, "fetch", "-q", "origin", "main"]
     assert subprocess.run(args, timeout=20).returncode == 1
@@ -112,7 +176,6 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     broken = False
     git(source, "tag", "published")
     git(repo, "config", "remote.origin.tagOpt", "--tags")
-    delegated = {"outcome": "delegated", "exit_code": 0}
     assert fetch(repo) == delegated
     assert git(repo, "rev-parse", "refs/tags/published") == git(source, "rev-parse", "HEAD")
     git(repo, "config", "--unset", "remote.origin.tagOpt")
