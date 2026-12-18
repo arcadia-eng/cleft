@@ -36,11 +36,6 @@ static SOURCE_MAIN_COLD void print_usage(void) {
     );
 }
 
-static SOURCE_MAIN_COLD int err_rc(bool json_out, const char *msg, int rc) {
-    source_dedupe_emit_error(json_out, msg);
-    return rc;
-}
-
 static SOURCE_MAIN_AI bool opt_val(
     const char *a,
     const char *name,
@@ -205,7 +200,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         ? "options '-b', '-B', and '--detach' cannot be used together"
         : (opts.lock_reason != NULL && !opts.lock ? "the option '--reason' requires '--lock'" : NULL);
     if (emsg != NULL) {
-        return err_rc(false, emsg, 128);
+        return source_error(false, emsg, 128);
     }
     if (opts.dest_path == NULL) {
         return delegate_cli_add(&opts, argc, "missing_path");
@@ -214,7 +209,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
 bad129: {
     static char eb[256];
     snprintf(eb, sizeof(eb), "invalid value for '%s'", bad_opt);
-    return err_rc(false, eb, 129);
+    return source_error(false, eb, 129);
 }
 }
 
@@ -243,17 +238,17 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         execv(path, argv);
         strcpy(base, "../libexec/source/src-sync");
         execv(path, argv);
-        return err_rc(false, "cannot execute src-sync", 1);
+        return source_error(false, "cannot execute src-sync", 1);
     }
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == 'C') {
         const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : (++argi < argc ? argv[argi] : NULL);
         if (dir == NULL) {
-            return err_rc(false, "No directory given for -C.", 129);
+            return source_error(false, "No directory given for -C.", 129);
         }
         argi++;
         if (dir[0] != '\0' && chdir(dir) != 0) {
-            return err_rc(false, strerror(errno), 128);
+            return source_error(false, strerror(errno), 128);
         }
     }
     if (argi >= argc) {
@@ -317,7 +312,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
 
     if (ci == 11) {
         if (argc < 3) {
-            return err_rc(false, "missing attic subcommand", 128);
+            return source_error(false, "missing attic subcommand", 128);
         }
         static const char *const k_sub[3] = {"list", "restore", "drop"};
         sub = source_str_index(argv[2], k_sub, 3, false);
@@ -377,7 +372,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     if (bad != NULL) {
         static char eb[256];
         snprintf(eb, sizeof(eb), "unknown option '%s' for 'src %s'", bad, k_cmds[ci]);
-        return err_rc(json_out, eb, 128);
+        return source_error(json_out, eb, 128);
     }
     if (ci == 7) {
         source_dedupe_opts dopts = {(seen & 8u) != 0u, json_out, (seen & 0x30u) != 0u};
@@ -387,7 +382,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         return source_cmd_doctor(json_out);
     }
     if (ci == 9) {
-        return pos[0] == NULL ? err_rc(json_out, "usage: src include [--json] <path>", 1) : source_cmd_include(pos[0], json_out);
+        return pos[0] == NULL ? source_error(json_out, "usage: src include [--json] <path>", 1) : source_cmd_include(pos[0], json_out);
     }
     if (ci == 10) {
         source_gc_opts gopts;
@@ -398,7 +393,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         return source_cmd_gc(&gopts);
     }
     if (sub > 0 && pos[0] == NULL) {
-        return err_rc(json_out, "missing snapshot id", 128);
+        return source_error(json_out, "missing snapshot id", 128);
     }
     source_attic_opts aopts;
     aopts.action = (source_attic_action)sub;

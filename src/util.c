@@ -29,15 +29,9 @@
 #define SOURCE_UTIL_COLD __attribute__((cold))
 #endif
 
-void source_buf_init(source_buf *b) {
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
-}
-
 SOURCE_UTIL_COLD void source_buf_free(source_buf *b) {
     free(b->data);
-    source_buf_init(b);
+    *b = (source_buf){0};
 }
 
 void source_buf_reset(source_buf *b) {
@@ -98,11 +92,6 @@ SOURCE_UTIL_COLD int source_buf_appendf(source_buf *b, const char *fmt, ...) {
     return rc;
 }
 
-void source_arena_init(source_arena *a, size_t block_size) {
-    a->head = NULL;
-    a->default_block_size = block_size >= 4096 ? block_size : 65536;
-}
-
 SOURCE_UTIL_COLD void source_arena_free(source_arena *a) {
     source_arena_block *cur = a->head;
     while (cur != NULL) {
@@ -114,12 +103,8 @@ SOURCE_UTIL_COLD void source_arena_free(source_arena *a) {
 }
 
 void *source_arena_alloc(source_arena *a, size_t size, size_t align) {
-    if (align == 0) {
-        align = 8;
-    }
-    if (size == 0) {
-        size = 1;
-    }
+    if (!size || !align)
+        return NULL;
     source_arena_block *b = a->head;
     if (b != NULL) {
         size_t mask = align - 1;
@@ -130,9 +115,9 @@ void *source_arena_alloc(source_arena *a, size_t size, size_t align) {
             return ptr;
         }
     }
-    size_t cap = a->default_block_size;
-    if (size + align > cap) {
-        cap = size + align;
+    size_t cap = size > a->default_block_size ? size : a->default_block_size;
+    if (cap > SIZE_MAX - sizeof(source_arena_block)) {
+        return NULL;
     }
     source_arena_block *nb = malloc(sizeof(source_arena_block) + cap);
     if (nb == NULL) {
@@ -155,10 +140,6 @@ char *source_arena_strndup(source_arena *a, const char *s, size_t len) {
     }
     out[len] = '\0';
     return out;
-}
-
-char *source_arena_strdup(source_arena *a, const char *s) {
-    return source_arena_strndup(a, s, strlen(s));
 }
 
 uint16_t source_get_be16(const uint8_t *p) {
@@ -233,7 +214,7 @@ int source_oid_from_hex(const char *hex, size_t hex_len, source_hash_alg alg, so
 }
 
 bool source_oid_eq(const source_oid *a, const source_oid *b) {
-    return a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0;
+    return source_oid_cmp(a, b) == 0;
 }
 
 bool source_oid_is_zero(const source_oid *oid) {
@@ -421,91 +402,19 @@ SOURCE_UTIL_COLD void source_canonicalize_path_best(const char *path, char *out,
 }
 
 int source_path_make_abs(const char *path, char *out, size_t out_sz) {
-    if (path[0] == '/') {
-        size_t len = source_path_trim_len(path);
-        if (len + 1 > out_sz) {
+    char cwd[SOURCE_PATH_MAX];
+    if (*path != '/') {
+        if (!getcwd(cwd, sizeof(cwd)))
+            return SOURCE_ERR_IO;
+        if (source_path_join(cwd, sizeof(cwd), cwd, path))
             return SOURCE_ERR_FORMAT;
-        }
-        memmove(out, path, len);
-        out[len] = '\0';
-        return SOURCE_OK;
+        path = cwd;
     }
-    char *cwd = malloc(SOURCE_PATH_MAX);
-    if (cwd == NULL) {
-        return SOURCE_ERR_NOMEM;
-    }
-    int rc = SOURCE_ERR_IO;
-    if (getcwd(cwd, SOURCE_PATH_MAX) != NULL) {
-        rc = source_path_join(cwd, SOURCE_PATH_MAX, cwd, path) != SOURCE_OK
-            ? SOURCE_ERR_FORMAT
-            : source_path_make_abs(cwd, out, out_sz);
-    }
-    free(cwd);
-    return rc;
-}
-
-static size_t split_path_segs(char *buf, char **segs, size_t max_segs) {
-    size_t n = 0;
-    for (char *p = buf; *p != '\0';) {
-        while (*p == '/') {
-            p++;
-        }
-        if (*p == '\0') {
-            break;
-        }
-        char *start = p;
-        while (*p != '\0' && *p != '/') {
-            p++;
-        }
-        if (*p == '/') {
-            *p++ = '\0';
-        }
-        if (n < max_segs) {
-            segs[n++] = start;
-        }
-    }
-    return n;
-}
-
-SOURCE_UTIL_COLD int source_path_relpath(const char *from_dir, const char *to_path, char *out, size_t out_sz) {
-    char a_copy[SOURCE_PATH_MAX];
-    char b_copy[SOURCE_PATH_MAX];
-    if (source_path_make_abs(from_dir, a_copy, sizeof(a_copy)) != SOURCE_OK ||
-        source_path_make_abs(to_path, b_copy, sizeof(b_copy)) != SOURCE_OK) {
+    size_t len = source_path_trim_len(path);
+    if (len >= out_sz)
         return SOURCE_ERR_FORMAT;
-    }
-    char *a_segs[512];
-    char *b_segs[512];
-    size_t na = split_path_segs(a_copy, a_segs, 512);
-    size_t nb = split_path_segs(b_copy, b_segs, 512);
-    size_t common = 0;
-    while (common < na && common < nb && strcmp(a_segs[common], b_segs[common]) == 0) {
-        common++;
-    }
-    size_t up = na - common;
-    size_t total_segs = up + (nb - common);
-    size_t pos = 0;
-    if (total_segs == 0) {
-        if (out_sz < 2) {
-            return SOURCE_ERR_FORMAT;
-        }
-        out[0] = '.';
-        out[1] = '\0';
-        return SOURCE_OK;
-    }
-    for (size_t i = 0; i < total_segs; i++) {
-        const char *seg = i < up ? ".." : b_segs[common + (i - up)];
-        size_t sl = strlen(seg);
-        if (pos + (i > 0 ? 1u : 0u) + sl + 1 > out_sz) {
-            return SOURCE_ERR_FORMAT;
-        }
-        if (i > 0) {
-            out[pos++] = '/';
-        }
-        memcpy(out + pos, seg, sl);
-        pos += sl;
-    }
-    out[pos] = '\0';
+    memmove(out, path, len);
+    out[len] = '\0';
     return SOURCE_OK;
 }
 
@@ -608,7 +517,13 @@ SOURCE_UTIL_COLD int source_write_all(int fd, const void *data, size_t len) {
     return SOURCE_OK;
 }
 
-SOURCE_UTIL_COLD int source_write_file_locked(const char *path, const char *lock_path, const void *data, size_t len, mode_t mode) {
+static SOURCE_UTIL_COLD int write_file_suffixed(const char *path, bool dotlock, const void *data, size_t len, mode_t mode) {
+    char lock_path[SOURCE_PATH_MAX];
+    int n = dotlock ? snprintf(lock_path, sizeof(lock_path), "%s.lock", path)
+                    : snprintf(lock_path, sizeof(lock_path), "%s.source.%ld.tmp", path, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(lock_path)) {
+        return SOURCE_ERR_FORMAT;
+    }
     int fd = open(lock_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) {
         return SOURCE_ERR_IO;
@@ -623,21 +538,6 @@ SOURCE_UTIL_COLD int source_write_file_locked(const char *path, const char *lock
     if (rc != SOURCE_OK) {
         unlink(lock_path);
     }
-    return rc;
-}
-
-static SOURCE_UTIL_COLD int write_file_suffixed(const char *path, bool dotlock, const void *data, size_t len, mode_t mode) {
-    source_buf lp;
-    source_buf_init(&lp);
-    int rc = dotlock
-        ? source_buf_appendf(&lp, "%s.lock", path)
-        : source_buf_appendf(&lp, "%s.source.%ld.tmp", path, (long)getpid());
-    if (rc == SOURCE_OK) {
-        rc = lp.len >= SOURCE_PATH_MAX
-            ? SOURCE_ERR_FORMAT
-            : source_write_file_locked(path, lp.data, data, len, mode);
-    }
-    source_buf_free(&lp);
     return rc;
 }
 
@@ -757,6 +657,18 @@ static SOURCE_UTIL_COLD void exec_git_argv(const char *subcmd, const char *const
         memcpy(exec_argv + pre, argv, (n + 1) * sizeof(char *));
         execvp("git", exec_argv);
     }
+}
+
+SOURCE_UTIL_COLD int source_error(bool json_output, const char *err_msg, int code) {
+    if (json_output) {
+        source_buf j = {0};
+        source_json_append_kv(&j, "{\"ok\":false,\"error\":", err_msg);
+        (void)source_buf_append_str(&j, "}\n");
+        source_flush_buf_stdout(&j);
+    } else {
+        fprintf(stderr, "fatal: %s\n", err_msg);
+    }
+    return code;
 }
 
 SOURCE_UTIL_COLD int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len) {
@@ -1303,6 +1215,10 @@ copy_raw:
     return true;
 }
 
+bool source_repo_env(void) {
+    return getenv("GIT_DIR") || getenv("GIT_COMMON_DIR") || getenv("GIT_WORK_TREE");
+}
+
 const char *source_getenv_nonempty(const char *name) {
     const char *v = getenv(name);
     return (v != NULL && v[0] != '\0') ? v : NULL;
@@ -1544,8 +1460,7 @@ SOURCE_UTIL_COLD bool source_path_step_parent(char *buf, size_t sz) {
 }
 
 SOURCE_UTIL_COLD int source_run_git_capture(const char *cwd, const char *const *argv, bool silence_err, source_buf *out) {
-    source_buf eb;
-    source_buf_init(&eb);
+    source_buf eb = {0};
     int rc = source_run_git(cwd, argv, out, silence_err ? &eb : NULL, NULL, 0);
     source_buf_free(&eb);
     return rc;

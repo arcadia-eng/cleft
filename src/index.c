@@ -81,10 +81,9 @@ static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, s
 
 int source_index_read(const char *path, source_hash_alg alg, source_index *idx) {
     memset(idx, 0, sizeof(*idx));
-    source_arena_init(&idx->arena, 262144);
+    idx->arena = (source_arena){.default_block_size = 262144};
 
-    source_buf prev_path;
-    source_buf_init(&prev_path);
+    source_buf prev_path = {0};
     size_t rawsz = source_oid_rawsz(alg);
     struct stat st;
     int rc = source_mmap_readonly(path, 12 + rawsz, &idx->mmap_base, &idx->mmap_len, &st);
@@ -340,8 +339,7 @@ static int ct_build_range(
     ct_node *node, const source_index_entry *entries, size_t count,
     size_t start, size_t prefix, source_hash_alg alg, source_arena *arena
 ) {
-    source_buf raw;
-    source_buf_init(&raw);
+    source_buf raw = {0};
     size_t i = start;
     int rc = SOURCE_OK;
     while (i < count) {
@@ -408,8 +406,7 @@ static int ct_serialize(const ct_node *node, source_buf *out) {
 }
 
 static int build_cache_tree_ext(const source_index_entry *entries, size_t count, source_hash_alg alg, source_buf *ext_out) {
-    source_arena arena;
-    source_arena_init(&arena, 65536);
+    source_arena arena = {.default_block_size = 65536};
     ct_node root;
     memset(&root, 0, sizeof(root));
     int rc = ct_build_range(&root, entries, count, 0, 0, alg, &arena);
@@ -441,8 +438,7 @@ int source_index_write(
         }
     }
     size_t rawsz = source_oid_rawsz(alg);
-    source_buf out;
-    source_buf_init(&out);
+    source_buf out = {0};
     int rc = source_buf_reserve(&out, 12 + count * (48 + rawsz + 24));
     if (rc != SOURCE_OK) {
         return rc;

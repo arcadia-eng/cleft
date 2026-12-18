@@ -5,7 +5,6 @@
 #include <dirent.h>
 #include <stdarg.h>
 
-void source_buf_init(source_buf *b);
 void source_buf_free(source_buf *b);
 void source_buf_reset(source_buf *b);
 int source_buf_reserve(source_buf *b, size_t add);
@@ -15,11 +14,9 @@ int source_buf_append_ch(source_buf *b, char c);
 int source_buf_vappendf(source_buf *b, const char *fmt, va_list ap) __attribute__((format(printf, 2, 0)));
 int source_buf_appendf(source_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
-void source_arena_init(source_arena *a, size_t block_size);
 void source_arena_free(source_arena *a);
 void *source_arena_alloc(source_arena *a, size_t size, size_t align);
 char *source_arena_strndup(source_arena *a, const char *s, size_t len);
-char *source_arena_strdup(source_arena *a, const char *s);
 
 uint16_t source_get_be16(const uint8_t *p);
 uint32_t source_get_be32(const uint8_t *p);
@@ -46,7 +43,6 @@ int source_path_dirname(const char *path, char *out, size_t out_sz);
 int source_path_realpath(const char *path, char *out, size_t out_sz);
 void source_canonicalize_path_best(const char *path, char *out, size_t out_sz);
 int source_path_make_abs(const char *path, char *out, size_t out_sz);
-int source_path_relpath(const char *from_dir, const char *to_path, char *out, size_t out_sz);
 bool source_path_is_within(const char *root_abs, const char *candidate_abs);
 bool source_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target);
 bool source_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only);
@@ -56,7 +52,6 @@ int source_mkdir_p(const char *path, mode_t mode);
 DIR *source_opendir_at(int parent_fd, const char *name);
 int source_empty_dir(DIR *d);
 int source_rm_rf(const char *path);
-int source_write_file_locked(const char *path, const char *lock_path, const void *data, size_t len, mode_t mode);
 int source_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode);
 int source_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode);
 int source_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out);
@@ -64,6 +59,7 @@ ssize_t source_read_prefix(const char *path, uint8_t *buf, size_t max_len);
 int source_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len);
 int source_write_all(int fd, const void *data, size_t len);
 
+int source_error(bool json_output, const char *err_msg, int code);
 int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len);
 [[noreturn]] void source_exec_git_worktree(int argc, char **argv);
 void source_json_append_escaped(source_buf *out, const char *s);
@@ -79,6 +75,7 @@ char *source_strdup_n(const char *s, size_t len);
 bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io, const uint8_t **line_out, size_t *line_len_out);
 int source_parse_git_bool(const char *v, bool allow_unit_suffix);
 bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz);
+bool source_repo_env(void);
 const char *source_getenv_nonempty(const char *name);
 int source_str_index(const char *s, const char *const *list, size_t n, bool icase);
 bool source_path_join_rel(const char *base_dir, const char *rel, char *out, size_t out_sz);

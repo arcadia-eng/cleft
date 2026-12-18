@@ -80,7 +80,6 @@ all: $(TARGET)
 bin:
 	mkdir -p bin
 
-src/sync.o: CFLAGS += -include src/status.h -Dmain=source_fetch_main
 $(SYNC_TARGET): $(SYNC_OBJS) $(CORE_OBJS) | bin
 	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(if $(filter Darwin,$(UNAME_S)),-framework CoreServices)
 ifeq ($(STRIP_BINARY),yes)

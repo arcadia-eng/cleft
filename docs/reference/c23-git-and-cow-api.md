@@ -44,7 +44,6 @@ Pass `common_dir` for shared refs and `packed-refs`. Use full names such as `ref
 - `bool source_refs_is_valid_branch_name(const char *branch)` Check branch syntax. Reject empty components, `HEAD`, a leading hyphen and components ending in `.lock`.
 - `bool source_refs_has_df_conflict(const char *common_dir, const char *full_ref)` Detect file and directory conflicts in loose and packed names. For example, `topic` blocks `topic/fix`.
 - `bool source_refs_branch_exists(const char *common_dir, const char *branch)` Check for a loose or packed local branch by short name or full heads ref.
-- `bool source_refs_is_symref(const char *common_dir, const char *full_ref)` Check whether the loose ref contains a symbolic target.
 - `int source_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *name)` Return 0 for no ambiguity, 1 for ambiguity or an allocation failure, and -1 for an I/O failure.
 - `int source_refs_check_worktrees(const char *common_dir, const char *full_ref, bool check_main_head, const char *dest, bool *locked, char *holder)` Check branch use and destination conflicts. Return `SOURCE_ERR_EXISTS` on conflict. Request the destination lock state with `locked` or the branch holder with a `SOURCE_PATH_MAX` buffer.
 - `int source_refs_write_branch(const char *common_dir, const char *full_ref, const source_oid *oid, bool allow_overwrite)` Write a loose ID through an exclusive lock and rename. Unless overwrite is allowed, check for an existing branch again before publication.

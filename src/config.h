@@ -1,7 +1,7 @@
 #ifndef SOURCE_CONFIG_H
 #define SOURCE_CONFIG_H
 
-#include "source.h"
+#include "hash.h"
 
 typedef enum {
     SOURCE_ASM_TRUE = 0,
@@ -31,10 +31,11 @@ typedef struct {
     size_t configured_remotes_len;
 } source_config_extra;
 
+bool source_config_list(source_buf *list);
+char *source_config_next(const source_buf *list, size_t *pos, const char **origin, char **value, source_hash_ctx *auth);
 void source_config_init(source_config *cfg);
 bool source_config_parse_bool(const char *val, bool fallback);
-int source_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, source_config *cfg);
-int source_config_load_ex(
+int source_config_load(
     const char *git_dir,
     const char *common_dir,
     const char *worktree_dir,

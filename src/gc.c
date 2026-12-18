@@ -7,7 +7,6 @@
 #endif
 
 #include "gc.h"
-#include "dedupe.h"
 #include "hash.h"
 #include "inflate.h"
 #include "refs.h"
@@ -86,7 +85,6 @@ typedef struct {
     size_t mlen;
     source_add_opts aopts;
     struct stat st;
-    source_oid oid;
     char main_oid[SOURCE_OID_MAX_HEXSZ + 1];
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
 } gc_ws_rt;
@@ -291,14 +289,6 @@ static SOURCE_GC_AI const char *art_path(gc_ws *w, const char *dir, int idx) {
     return pjoin(w->p[4], dir, rel) ? rel : NULL;
 }
 
-static SOURCE_GC_COLD int hash_hex(gc_ws *w, const void *data, size_t len, char *hex_out) {
-    int rc = source_hash_buffer(SOURCE_HASH_SHA256, data != NULL ? data : "", len, &w->lo.rt.oid);
-    if (rc == SOURCE_OK) {
-        source_oid_to_hex(&w->lo.rt.oid, hex_out);
-    }
-    return rc;
-}
-
 static SOURCE_GC_COLD void realpath_or_copy(const char *src, char *dst) {
     if (source_path_realpath(src, dst, SOURCE_PATH_MAX) != SOURCE_OK) {
         source_copy_cstr(dst, SOURCE_PATH_MAX, src);
@@ -333,22 +323,17 @@ static SOURCE_GC_COLD const char *parse_u64(const char *s, uint64_t *val_out) {
     return p;
 }
 
-static SOURCE_GC_COLD int emit_err(bool json_out, const char *msg, int code) {
-    source_dedupe_emit_error(json_out, msg);
-    return code;
-}
-
 static SOURCE_GC_AI gc_ws *ws_open(bool json_out, int *rc_out) {
     gc_ws *w = calloc(1, sizeof(*w));
     if (w == NULL) {
-        *rc_out = emit_err(json_out, "out of memory", 1);
+        *rc_out = source_error(json_out, "out of memory", 1);
         return NULL;
     }
     if (source_zlib_inflate_into(k_zstr, sizeof(k_zstr), (uint8_t *)&w->lo.z, offsetof(gc_zdata, str) + GC_STRTAB_LEN) != SOURCE_OK ||
         source_repo_discover(NULL, &w->repo) != SOURCE_OK ||
         !pjoin(w->p[1], w->repo.common_dir, ZS(w, OFF_ATTIC_DIR))) {
         free(w);
-        *rc_out = emit_err(json_out, "not a git repository", 128);
+        *rc_out = source_error(json_out, "not a git repository", 128);
         return NULL;
     }
     const char *s = w->lo.z.str;
@@ -535,7 +520,7 @@ static SOURCE_GC_COLD int entry_op(gc_ws *w, const char *src, const char *dst, b
         }
         hdata = owned;
     }
-    rc = hash_hex(w, hdata, hlen, w->lo.rt.hex);
+    rc = source_sha256_hex(hdata, hlen, w->lo.rt.hex);
     free(owned);
     return rc;
 }
@@ -852,7 +837,7 @@ static SOURCE_GC_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
         return false;
     }
     bool ok = false;
-    if (hash_hex(w, w->lo.rt.mraw, w->lo.rt.mlen, w->lo.rt.hex) != SOURCE_OK ||
+    if (source_sha256_hex(w->lo.rt.mraw, w->lo.rt.mlen, w->lo.rt.hex) != SOURCE_OK ||
         strcmp(w->lo.rt.hex, w->lo.m.manifest_sha256) != 0) {
         goto done;
     }
@@ -972,7 +957,7 @@ got_id:
     }
 
     if (!add_manifest(w, 4) ||
-        hash_hex(w, w->lo.rt.b[2].data, w->lo.rt.b[2].len, w->lo.m.manifest_sha256) != SOURCE_OK) {
+        source_sha256_hex(w->lo.rt.b[2].data, w->lo.rt.b[2].len, w->lo.m.manifest_sha256) != SOURCE_OK) {
         goto fail;
     }
 
@@ -1055,7 +1040,7 @@ SOURCE_GC_COLD int source_cmd_gc(const source_gc_opts *opts) {
             }
             if (!source_vec_grow((void **)&wts, &wt_cap, wt_count + 1, sizeof(*wts), 8)) {
                 closedir(d);
-                rc = emit_err(opts->json_output, "out of memory", 1);
+                rc = source_error(opts->json_output, "out of memory", 1);
                 goto done;
             }
             gc_wt_entry *e = &wts[wt_count++];
@@ -1276,7 +1261,7 @@ static SOURCE_GC_COLD int attic_list(gc_ws *w, bool json_out) {
             if (!source_vec_grow((void **)&items, &cap, count + 1, sizeof(*items), 8)) {
                 closedir(d);
                 free(items);
-                return emit_err(json_out, "out of memory", 1);
+                return source_error(json_out, "out of memory", 1);
             }
             if (read_meta_file(w, w->p[2], &items[count])) {
                 count++;
@@ -1464,7 +1449,7 @@ SOURCE_GC_COLD int source_cmd_attic(const source_attic_opts *opts) {
         ok = true;
     }
     if (!ok) {
-        rc = emit_err(opts->json_output, ZS(w, OFF_ERR_ATTIC), 128);
+        rc = source_error(opts->json_output, ZS(w, OFF_ERR_ATTIC), 128);
     } else if (opts->json_output && rc == 0) {
         source_flush_buf_stdout(&w->lo.rt.b[0]);
     }

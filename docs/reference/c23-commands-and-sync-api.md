@@ -34,7 +34,6 @@ See [add results](cli-worktrees.md#add-results) for counters and timing fields.
 A zeroed options structure requests a scan without changes.
 
 - `int source_dedupe_run(const char *start_dir, const source_dedupe_opts *opts, source_dedupe_report *report_out, char *err_out, size_t err_sz)` Scan the repository at `start_dir` into caller storage. Return 0 or 128. Supply an error buffer and its capacity to receive a failure description.
-- `void source_dedupe_emit_error(bool json_output, const char *err_msg)` Write an error message or a JSON object with `ok` set to false and an `error` string.
 - `int source_cmd_dedupe(const source_dedupe_opts *opts)` Run the scan for the current directory and emit the selected report or error. Return the scan status.
 `source_dedupe_report` holds the following fields:
 
@@ -63,7 +62,7 @@ Restore and drop require `id`. Only restore uses `dest_path`. A null or empty de
 - `int source_cmd_attic(const source_attic_opts *opts)` List snapshot metadata, restore a verified snapshot or delete its directory. Restore keeps the snapshot. Invalid IDs and failed operations return 128.
 See [cleanup results](cli-sync-and-storage.md#cleanup-results) for per-worktree actions and [attic](cli-sync-and-storage.md#attic) for snapshot fields.
 
-## Branch changes in switch.h
+## Branch changes in sync.h
 
 - `int source_cmd_switch(int argc, char **argv)` Pass the argument slice starting at `switch`. The parser removes `--json` in place. Leave a writable slot before `argv` for Git and a null terminator after the arguments.
 `native_switch` checks repository settings with `eligible` and locks the index and `HEAD`.
@@ -76,12 +75,15 @@ Before installation, `SOURCE_ERR_FALLBACK` lets the caller restore the working d
 After installation starts, an error can leave changes on disk. Source reports failure rather than retrying through Git.
 The [switch command](cli-sync-and-storage.md#switch) returns 128 for a branch in another worktree and 1 for native installation errors.
 
-## Dispatch and events in status.h
+## Dispatch and events in sync.h
 
 `src/main.c` starts `src-sync` for fetch, switch, status and diff.
-The helper's `main` in `src/status.c` handles status and diff. It passes other requests to the entry point that the Makefile names `source_fetch_main`.
+The helper's `main` in `src/status.c` applies repeated `-C` options and handles status and diff.
 
-- `int source_fetch_main(int argc, char **argv)` Enter `src/sync.c` with the full writable argument array. Parse repeated `-C` options and dispatch fetch or switch. Release command allocations before returning.
+- `int source_fetch_main(int argc, char **argv)` Dispatch fetch or switch with a writable argument array that starts one slot before the command.
+- `bool source_private_dir(const char *dir, uid_t owner)` Create the directory with mode 0700. Reject symlinks, other owners and any group or other access.
+- `bool source_peer_ok(int fd)` Set close-on-exec and verify that the peer has the caller's effective user ID.
+- `int source_service_connect(const char *dir, const char *name, source_service *serve)` Connect to a verified socket or start the service under the directory lock. Return the connected descriptor or -1.
 - `int monitor_start(const char *root, const char *runtime)` Start the platform monitor. Return 0 on success or -1 on failure. Keep the root string alive until shutdown.
 - `int monitor_flush(void)` Deliver pending events or report a lost or unreliable stream with -1. Zero means the flush completed.
 - `void monitor_stop(void)` Stop the monitor and release platform resources.
@@ -125,7 +127,7 @@ All three require a local commit. `fetched_oid` reads `FETCH_HEAD` or the tracki
 `broker` connects to a Unix socket or starts `serve` in `%s/source-%u`. The placeholders name the base directory and numeric user ID.
 Source checks `XDG_RUNTIME_DIR` first, then `TMPDIR` if the first variable is empty or unset.
 It uses `/tmp` if the base path is missing, relative or too long.
-`same_user` checks the peer. The server reads a `Query` and returns a 66-byte reply with an outcome byte and space for the hexadecimal ID.
+The server reads a `Query` and returns a 66-byte reply with an outcome byte and space for the hexadecimal ID.
 
 `connect_helper` starts SSH or Git's HTTP helper and checks protocol v2, `ls-refs` and object format.
 `lookup` sends ref prefixes and rejects ambiguous replies. `valid_oid` checks width, lowercase hexadecimal digits and a nonzero value.
@@ -138,7 +140,7 @@ SSH uses a separate connection control path with a 120-second persistence settin
 
 `query` requires the checkout root. It uses `/tmp/source-status-%u`, where `%u` is the effective user ID.
 The root, device, inode and selected environment settings determine the socket name.
-`launch` starts `serve`. `peer_ok` checks the peer's effective user ID.
+`launch` starts `serve_status` with only the listener and standard streams open.
 The client sends one mode byte. The server replies with a native `size_t` length and NUL-delimited records.
 The client accepts replies smaller than 64 MiB. The server exits after five idle minutes or an unreliable snapshot.
 

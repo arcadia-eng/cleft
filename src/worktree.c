@@ -6,6 +6,7 @@
 
 #include "worktree.h"
 #include "config.h"
+#include "hash.h"
 #include "cow.h"
 #include "index.h"
 #include "odb.h"
@@ -59,8 +60,7 @@ static void source_sig_handler(int sig) {
 }
 
 static SOURCE_WT_NOINLINE __attribute__((format(printf, 1, 2))) int fatal_err(const char *fmt, ...) {
-    source_buf b;
-    source_buf_init(&b);
+    source_buf b = {0};
     va_list ap;
     va_start(ap, fmt);
     (void)source_buf_vappendf(&b, fmt, ap);
@@ -69,10 +69,6 @@ static SOURCE_WT_NOINLINE __attribute__((format(printf, 1, 2))) int fatal_err(co
     source_buf_free(&b);
     return 128;
 }
-
-
-
-
 
 static SOURCE_WT_NOINLINE int write_joined_file(const char *dir, const char *name, const void *data, size_t len) {
     char *p = source_path_join_alloc(dir, name);
@@ -90,8 +86,7 @@ static SOURCE_WT_NOINLINE __attribute__((format(printf, 3, 4))) int write_joined
     const char *fmt,
     ...
 ) {
-    source_buf b;
-    source_buf_init(&b);
+    source_buf b = {0};
     va_list ap;
     va_start(ap, fmt);
     int rc = source_buf_vappendf(&b, fmt, ap);
@@ -530,8 +525,7 @@ static SOURCE_WT_NOINLINE int apply_include_file(
     }
 
     if (ctx.stdin_buf.len > 0) {
-        source_buf ci_out;
-        source_buf_init(&ci_out);
+        source_buf ci_out = {0};
         static const char *const ci_argv[] = {"check-ignore", "-z", "--stdin", NULL};
         int grc = source_run_git(src_wt_real, ci_argv, &ci_out, NULL, ctx.stdin_buf.data, ctx.stdin_buf.len);
         if (grc == 0 && ci_out.len > 0) {
@@ -815,8 +809,7 @@ static SOURCE_WT_COLD int run_attr_checkout_hybrid(
     source_plan *plan,
     char *scratch
 ) {
-    source_buf stdin_paths;
-    source_buf_init(&stdin_paths);
+    source_buf stdin_paths = {0};
     for (size_t i = 0; i < plan->count; i++) {
         if (plan->entries[i].action == SOURCE_ACT_ATTR_CHECKOUT) {
             if (source_buf_append(&stdin_paths, plan->entries[i].path, plan->entries[i].path_len + 1) != SOURCE_OK) {
@@ -892,7 +885,7 @@ static SOURCE_WT_COLD const char *read_checkout_head(const char *dest_abs, char 
         source_hash_alg alg = len == SOURCE_OID_MAX_HEXSZ ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
         if (source_oid_from_hex(out.data + 7, len, alg, &oid) == SOURCE_OK && !source_oid_is_zero(&oid)) {
             source_oid_to_hex(&oid, hex);
-            algorithm = alg == SOURCE_HASH_SHA256 ? "sha256" : "sha1";
+            algorithm = source_hash_name(alg);
         }
     }
     source_buf_free(&out);
@@ -915,8 +908,7 @@ static SOURCE_WT_NOINLINE void emit_json_result(
     static const char *const k_tk[6] = {
         "preflight", "plan", "register", "materialize", "index", "total"
     };
-    source_buf j;
-    source_buf_init(&j);
+    source_buf j = {0};
     source_json_append_kv(&j, "{\"ok\":true,\"backend\":", backend);
     source_json_append_kv(&j, ",\"path\":", dest_abs);
     char head[SOURCE_OID_MAX_HEXSZ + 1];
@@ -976,8 +968,7 @@ static SOURCE_WT_COLD bool has_dwim_remote_branch(const char *repo_cwd, const ch
     if (branch == NULL || branch[0] == '\0' || branch[0] == '/' || strncmp(branch, "refs/", 5) == 0) {
         return false;
     }
-    source_buf out;
-    source_buf_init(&out);
+    source_buf out = {0};
     static const char *const argv[] = {"for-each-ref", "--format=%(refname)", "refs/remotes", NULL};
     int matches = 0;
     bool default_matched = false;
@@ -1014,8 +1005,7 @@ static SOURCE_WT_COLD void copy_worktree_config_filtered(const char *src_path, c
     }
     const char *argv[7] = {"config", "--file", dst_path, "--unset-all", "core.worktree", NULL, NULL};
     (void)source_run_git_capture(NULL, argv, false, NULL);
-    source_buf out;
-    source_buf_init(&out);
+    source_buf out = {0};
     argv[3] = "--type=bool";
     argv[4] = "--get";
     argv[5] = "core.bare";
@@ -1227,8 +1217,7 @@ static SOURCE_WT_NOINLINE int find_existing_ancestor_dir(const char *path, char 
 }
 
 static SOURCE_WT_COLD __attribute__((noinline)) void emit_json_error(const char *backend, int exit_code, const char *reason, const char *err) {
-    source_buf j;
-    source_buf_init(&j);
+    source_buf j = {0};
     (void)source_buf_appendf(&j, "{\"ok\":false,\"backend\":\"%s\",\"exit_code\":%d", backend, exit_code);
     source_json_append_kv(&j, ",\"fallback_reason\":", reason);
     source_json_append_kv(&j, ",\"error\":", err != NULL ? err : "");
@@ -1237,8 +1226,7 @@ static SOURCE_WT_COLD __attribute__((noinline)) void emit_json_error(const char 
 }
 
 SOURCE_WT_NOINLINE int source_refuse_require_cow(bool json_out, const char *reason) {
-    source_buf b;
-    source_buf_init(&b);
+    source_buf b = {0};
     (void)source_buf_appendf(&b, "--require-cow: refusing fallback to git worktree add (%s)", reason);
     if (json_out) {
         emit_json_error("source", 128, reason, b.data);
@@ -1282,10 +1270,7 @@ static SOURCE_WT_NOINLINE int delegate_git_worktree_add(const source_add_opts *o
     if (!opts->json_output) {
         source_exec_git_worktree((int)k, (char **)argv);
     }
-    source_buf out_b;
-    source_buf err_b;
-    source_buf_init(&out_b);
-    source_buf_init(&err_b);
+    source_buf out_b = {0}, err_b = {0};
     int rc = source_run_git(NULL, argv, &out_b, &err_b, NULL, 0);
     free(argv);
     if (rc != 0) {
@@ -1497,7 +1482,7 @@ static SOURCE_WT_COLD bool admin_dir_changed(add_ctx *a) {
 
 static SOURCE_WT_NOINLINE int check_registration(add_ctx *a, const source_add_opts *opts, bool preflight) {
     bool branch = !a->detach && a->target_full_ref[0] != '\0';
-    if (preflight && branch && source_refs_is_symref(a->common_dir, a->target_full_ref)) {
+    if (preflight && branch && source_read_symref_joined(a->common_dir, a->target_full_ref, NULL, 0)) {
         a->cleanup_del_reason = "symref_branch";
         return SOURCE_ERR_FALLBACK;
     }
@@ -1917,7 +1902,7 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
         sizeof(a->source_head_full_ref)
     );
 
-    (void)source_config_load_ex(
+    (void)source_config_load(
         a->git_dir,
         a->common_dir,
         repo_cwd,
@@ -2353,15 +2338,14 @@ SOURCE_WT_COLD int source_cmd_include(const char *dest_wt_path, bool json_output
     } else if (source_path_realpath(dest_wt_path, w->dest_abs, sizeof(w->dest_abs)) != SOURCE_OK) {
         rc = fatal_err("destination path '%s' does not exist", dest_wt_path);
     } else {
-        (void)source_config_load(w->repo.git_dir, w->repo.common_dir, w->repo.top_level, &w->cfg);
+        (void)source_config_load(w->repo.git_dir, w->repo.common_dir, w->repo.top_level, NULL, &w->cfg, NULL);
         const char *dest_git_dir =
             (source_repo_discover(w->dest_abs, &w->dest_repo) == SOURCE_OK && !w->dest_repo.is_bare)
                 ? w->dest_repo.git_dir : NULL;
         uint64_t count = 0;
         (void)apply_include_file(w->repo.top_level, w->repo.git_dir, w->dest_abs, dest_git_dir, w->cfg.hash_alg, &count);
         if (json_output) {
-            source_buf j;
-            source_buf_init(&j);
+            source_buf j = {0};
             source_json_append_kv(&j, "{\"ok\":true,\"path\":", w->dest_abs);
             (void)source_buf_appendf(&j, ",\"included_entries\":%llu}\n", (unsigned long long)count);
             source_flush_buf_stdout(&j);
@@ -2387,17 +2371,16 @@ SOURCE_WT_COLD int source_cmd_doctor(bool json_output) {
     }
     bool in_repo = source_repo_discover(d->cwd, &d->repo) == SOURCE_OK;
     if (in_repo) {
-        (void)source_config_load(d->repo.git_dir, d->repo.common_dir, d->repo.is_bare ? d->repo.git_dir : d->repo.top_level, &d->cfg);
+        (void)source_config_load(d->repo.git_dir, d->repo.common_dir, d->repo.is_bare ? d->repo.git_dir : d->repo.top_level, NULL, &d->cfg, NULL);
     }
     const char *probe_dir = (in_repo && !d->repo.is_bare) ? d->repo.top_level : d->cwd;
     (void)source_cow_probe(probe_dir, probe_dir, &d->probe);
     int idx_ver = d->cfg.index_version_explicit ? d->cfg.index_version : 4;
-    const char *obj_fmt = d->cfg.hash_alg == SOURCE_HASH_SHA256 ? "sha256" : "sha1";
+    const char *obj_fmt = source_hash_name(d->cfg.hash_alg);
 
     static const char *const k_yn[2] = {"no", "yes"};
     if (json_output) {
-        source_buf j;
-        source_buf_init(&j);
+        source_buf j = {0};
         (void)source_buf_appendf(&j, "{\"version\":\"" SOURCE_VERSION "\",\"cow_supported\":%s", k_tf[d->probe.supported]);
         source_json_append_kv(&j, ",\"filesystem\":", d->probe.fs_type);
         (void)source_buf_appendf(
