@@ -212,9 +212,11 @@ assert_trees_equal "$TMP_ROOT/wt_head" "$TMP_ROOT/ref_head" "HEAD tree equality"
 pass "01 HEAD default checkout, Index v4, TREE cache-tree, exact parity"
 
 JSON_PREV="$(cd "$REPO" && "$CLEFT_BIN" add --json -d "$TMP_ROOT/wt_prev" HEAD~1)"
-python3 - "$JSON_PREV" <<'PY'
-import json, sys
+python3 - "$JSON_PREV" "$(git -C "$TMP_ROOT/wt_prev" rev-parse HEAD)" <<'PY'
+import json, re, sys
 d = json.loads(sys.argv[1])
+assert re.fullmatch("[0-9a-f]{40}", sys.argv[2])
+assert d["checkout"] == {"head": sys.argv[2], "algorithm": "sha1"}, d
 assert d["ok"] is True
 assert d["backend"] == "cleft", d
 assert d["detached"] is True
@@ -318,7 +320,8 @@ pass "12 --lock --reason parity"
 
 (cd "$REPO" && "$CLEFT_BIN" add -q -d --no-checkout "$TMP_ROOT/wt_noco" HEAD)
 [ ! -e "$TMP_ROOT/wt_noco/README.md" ] || fail "--no-checkout should not checkout files"
-(cd "$REPO" && "$CLEFT_BIN" add -q --orphan -b orphan-br "$TMP_ROOT/wt_orphan")
+"$CLEFT_BIN" -C "$REPO" add --json --orphan -b orphan-br "$TMP_ROOT/wt_orphan" |
+    python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ok"] and "checkout" not in d, d'
 assert_eq "$(git -C "$TMP_ROOT/wt_orphan" symbolic-ref --short HEAD)" "orphan-br" "--orphan branch"
 git -C "$REPO" worktree remove --force "$TMP_ROOT/wt_orphan"
 pass "13 --no-checkout and --orphan parity"
@@ -522,7 +525,13 @@ printf "sha256 content\n" > "$REPO_SHA256/s.txt"
 git -C "$REPO_SHA256" add s.txt
 git -C "$REPO_SHA256" commit -q -m "sha256 init"
 fresh_index "$REPO_SHA256/.git/index"
-(cd "$REPO_SHA256" && "$CLEFT_BIN" add -q -d "$TMP_ROOT/wt_sha256" HEAD)
+JSON_SHA256="$("$CLEFT_BIN" -C "$REPO_SHA256" add --json -d "$TMP_ROOT/wt_sha256" HEAD)"
+python3 - "$JSON_SHA256" "$(git -C "$TMP_ROOT/wt_sha256" rev-parse HEAD)" <<'PY'
+import json, re, sys
+d = json.loads(sys.argv[1])
+assert re.fullmatch("[0-9a-f]{64}", sys.argv[2])
+assert d["checkout"] == {"head": sys.argv[2], "algorithm": "sha256"}, d
+PY
 assert_clean_worktree "$TMP_ROOT/wt_sha256" "SHA-256 repo"
 assert_eq "$(cat "$TMP_ROOT/wt_sha256/s.txt")" "sha256 content" "SHA-256 file content"
 pass "21 SHA-256 object format repository parity"
@@ -1474,14 +1483,15 @@ mkdir -p "$REPO_HK/.git/hooks"
 cat > "$REPO_HK/.git/hooks/post-checkout" <<EOF
 #!/bin/sh
 echo "HOOK_OUT GIT_DIR=${GIT_DIR:-unset} GIT_WORK_TREE=${GIT_WORK_TREE:-unset} OTHER=$(git -C "$REPO_HK_OTHER" symbolic-ref --short HEAD)"
-exit 0
+git update-ref HEAD HEAD~1
 EOF
 chmod +x "$REPO_HK/.git/hooks/post-checkout"
 J_HK_OK="$("$CLEFT_BIN" -C "$REPO_HK" add --json -d "$TMP_ROOT/wt_hk_ok" HEAD 2>"$TMP_ROOT/hk_ok.err")"
-python3 - "$J_HK_OK" <<'PY'
+python3 - "$J_HK_OK" "$(git -C "$TMP_ROOT/wt_hk_ok" rev-parse HEAD)" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["backend"] == "cleft", d
+assert d["checkout"]["head"] == sys.argv[2] != d["commit"], d
 PY
 grep -q "GIT_DIR=unset GIT_WORK_TREE=unset OTHER=otherbr" "$TMP_ROOT/hk_ok.err" || fail "post-checkout hook leaked GIT_DIR/GIT_WORK_TREE or stdout"
 
@@ -1508,7 +1518,15 @@ python3 - "$J_GITDIR" "$HK_C1" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["commit"] == sys.argv[2] and d["branch"] is None and d["detached"] is True, d
+assert d["checkout"] == {"head": sys.argv[2], "algorithm": "sha1"}, d
 PY
+cat > "$REPO_HK/.git/hooks/post-checkout" <<'EOF'
+#!/bin/sh
+git update-ref refs/tags/HEAD HEAD && git symbolic-ref HEAD refs/heads/unborn
+EOF
+chmod +x "$REPO_HK/.git/hooks/post-checkout"
+"$CLEFT_BIN" -C "$REPO_HK" add --json -d "$TMP_ROOT/wt_hk_unborn" HEAD |
+    python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ok"] and "checkout" not in d, d'
 pass "48 post-checkout env isolation, --json hook contract, and delegated --json with GIT_DIR"
 
 # 49. Per-worktree ORIG_HEAD, refs/heads/ detach, @ in branch name, and includeIf.gitdir+onbranch

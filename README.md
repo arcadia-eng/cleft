@@ -51,6 +51,7 @@ cleft remove ../wt-parser
 
 Run the example in a repository with at least one commit. It creates a worktree beside the repository, previews disk savings and cleanup, then removes the example worktree.
 
+- `cleft add --json` reports the new worktree's final commit in `checkout.head` and its hash algorithm in `checkout.algorithm`. Cleft omits `checkout` if it cannot verify `HEAD`.
 - `cleft dedupe` reports which clean files can share disk blocks. Close editors that can write to those files on APFS before using `--apply`.
 - `cleft prune --dry-run` previews stale registrations. Cleft also prunes a missing worktree if its lock says exactly `initializing` and is over an hour old. Use `--expire=<time>` to change the cutoff. Use a different lock reason for offline worktrees.
 - `cleft gc --dry-run` shows which linked worktrees are eligible for cleanup. The default age is 24 hours.

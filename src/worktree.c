@@ -879,6 +879,26 @@ static CLEFT_WT_NOINLINE int write_plan_index(
 _Static_assert(offsetof(cleft_stats, included_entries) - offsetof(cleft_stats, cloned_files) == 10 * sizeof(uint64_t), "stats u64 layout");
 _Static_assert(offsetof(cleft_stats, ms_total) - offsetof(cleft_stats, ms_preflight) == 5 * sizeof(double), "stats double layout");
 
+static CLEFT_WT_COLD const char *read_checkout_head(const char *dest_abs, char *hex) {
+    static const char *const argv[] = {
+        "--no-lazy-fetch", "--git-dir=.git", "for-each-ref", "--include-root-refs",
+        "--format=%(objecttype) %(objectname)", "HEAD", NULL
+    };
+    cleft_buf out = {0};
+    cleft_oid oid;
+    const char *algorithm = NULL;
+    if (cleft_run_git_trimmed(dest_abs, argv, true, &out) && strncmp(out.data, "commit ", 7) == 0) {
+        size_t len = out.len - 7;
+        cleft_hash_alg alg = len == CLEFT_OID_MAX_HEXSZ ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
+        if (cleft_oid_from_hex(out.data + 7, len, alg, &oid) == CLEFT_OK && !cleft_oid_is_zero(&oid)) {
+            cleft_oid_to_hex(&oid, hex);
+            algorithm = alg == CLEFT_HASH_SHA256 ? "sha256" : "sha1";
+        }
+    }
+    cleft_buf_free(&out);
+    return algorithm;
+}
+
 static CLEFT_WT_NOINLINE void emit_json_result(
     const char *dest_abs,
     const char *commit_hex,
@@ -899,7 +919,14 @@ static CLEFT_WT_NOINLINE void emit_json_result(
     cleft_buf_init(&j);
     cleft_json_append_kv(&j, "{\"ok\":true,\"backend\":", backend);
     cleft_json_append_kv(&j, ",\"path\":", dest_abs);
-    cleft_json_append_kv(&j, ",\"commit\":", commit_hex);
+    char head[CLEFT_OID_MAX_HEXSZ + 1];
+    const char *algorithm = read_checkout_head(dest_abs, head);
+    if (algorithm != NULL) {
+        (void)cleft_buf_appendf(&j, ",\"checkout\":{\"head\":\"%s\",\"algorithm\":\"%s\"}", head, algorithm);
+    } else if (commit_hex == NULL) {
+        cleft_oid_zero_hex(CLEFT_HASH_SHA1, head);
+    }
+    cleft_json_append_kv(&j, ",\"commit\":", commit_hex != NULL ? commit_hex : head);
     cleft_json_append_kv(&j, ",\"branch\":", (detached || branch_name[0] == '\0') ? NULL : branch_name);
     (void)cleft_buf_appendf(&j, ",\"detached\":%s", k_tf[detached]);
     const uint64_t *sv = &stats->cloned_files;
@@ -1266,8 +1293,6 @@ static CLEFT_WT_NOINLINE int delegate_git_worktree_add(const cleft_add_opts *opt
     } else {
         struct {
             cleft_stats st;
-            cleft_oid head_oid;
-            char hex[CLEFT_OID_MAX_HEXSZ + 1];
             char dest_buf[CLEFT_PATH_MAX];
         } *dj = calloc(1, sizeof(*dj));
         if (dj != NULL) {
@@ -1276,20 +1301,10 @@ static CLEFT_WT_NOINLINE int delegate_git_worktree_add(const cleft_add_opts *opt
             const char *dest_abs =
                 cleft_path_realpath(opts->dest_path, dj->dest_buf, sizeof(dj->dest_buf)) == CLEFT_OK
                     ? dj->dest_buf : opts->dest_path;
-            dj->head_oid.len = CLEFT_OID_SHA1_RAWSZ;
-            static const char *const rev_argv[] = {"rev-parse", "--verify", "-q", "HEAD", NULL};
             unset_git_env();
-            if (cleft_run_git_trimmed(dest_abs, rev_argv, false, &out_b)) {
-                size_t hlen = strlen(out_b.data);
-                cleft_hash_alg alg = hlen == CLEFT_OID_MAX_HEXSZ ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
-                if (cleft_oid_from_hex(out_b.data, hlen, alg, &dj->head_oid) != CLEFT_OK) {
-                    dj->head_oid.len = (uint8_t)cleft_oid_rawsz(alg);
-                }
-            }
-            cleft_oid_to_hex(&dj->head_oid, dj->hex);
             static const char *const sym_argv[] = {"symbolic-ref", "--short", "-q", "HEAD", NULL};
             bool is_detached = !cleft_run_git_trimmed(dest_abs, sym_argv, false, &out_b);
-            emit_json_result(dest_abs, dj->hex, is_detached ? "" : out_b.data, is_detached, &dj->st, "git");
+            emit_json_result(dest_abs, NULL, is_detached ? "" : out_b.data, is_detached, &dj->st, "git");
             free(dj);
         }
     }
