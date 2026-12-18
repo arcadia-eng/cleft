@@ -34,6 +34,9 @@ def main():
         (root / "second").write_text("keep\n")
         run("git", "add", ".")
         run("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+        included = root / ".git" / "status.conf"
+        included.write_text("[status]\nshowUntrackedFiles = normal\n")
+        run("git", "config", f"includeIf.gitdir:{included.parent.resolve()}.path", included.name)
         compare("status", "--porcelain")
         assert run(cleft, "diff", no_git=True) == b""
         for text in ("after", "before", "after"):
@@ -64,10 +67,12 @@ def main():
         compare("diff", "--stat")
         (root / "new").touch()
         assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
-        run("git", "config", "status.showUntrackedFiles", "no")
+        included.write_text("[status]\nshowUntrackedFiles = no\n")
+        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n"
         compare("status", "--porcelain")
         compare("status", "--porcelain", "-uall")
-        run("git", "config", "--unset", "status.showUntrackedFiles")
+        run("git", "config", "status.showUntrackedFiles", "normal")
+        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
         (root / ".gitignore").write_text("new\n")
         compare("status", "--porcelain")
         (root / "dir").mkdir()
