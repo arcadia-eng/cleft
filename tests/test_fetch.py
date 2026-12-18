@@ -72,7 +72,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                       XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="qa", GIT_COMMITTER_NAME="qa",
                       GIT_AUTHOR_EMAIL="qa@example.org", GIT_COMMITTER_EMAIL="qa@example.org")
-    os.environ["ASAN_OPTIONS"] = os.environ.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
+    if sys.platform == "linux":
+        os.environ["ASAN_OPTIONS"] = os.environ.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
     source = Path(tmp, "source")
     repo = Path(tmp, "clone")
     git(tmp, "init", "-q", "-b", "main", source)
@@ -140,10 +141,18 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     git(source, "reset", "--hard", "HEAD^")
     assert fetch(repo)["outcome"] == "fetched"
     git(repo, "remote", "set-url", "origin", url)
+    global_config = Path(tmp, "global")
+    os.environ["GIT_CONFIG_GLOBAL"] = str(global_config)
+    git(tmp, "config", "--global", "remote.origin.tagOpt", "--no-tags")
+    assert fetch(repo)["outcome"] == "unchanged"
+    git(tmp, "config", "--global", "remote.origin.tagOpt", "--tags")
+    delegated = {"outcome": "delegated", "exit_code": 0}
+    assert fetch(repo) == delegated
+    global_config.unlink()
+    assert fetch(repo)["outcome"] == "unchanged"
     policy = Path(tmp, "policy")
     git(repo, "config", "include.path", str(policy))
     assert fetch(repo)["outcome"] == "unchanged"
-    delegated = {"outcome": "delegated", "exit_code": 0}
     policy.write_text("[remote \"origin\"]\n tagOpt = --tags\n")
     assert fetch(repo) == delegated
     policy.unlink()

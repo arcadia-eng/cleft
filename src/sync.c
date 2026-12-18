@@ -787,11 +787,14 @@ static bool load_config(const char *shared, const char *local, cleft_hash_ctx ct
     return true;
 }
 extern char **environ;
+static bool shell_entry(const char *entry) {
+    return !strncmp(entry, "PWD=", 4) || !strncmp(entry, "OLDPWD=", 7) || !strncmp(entry, "_=", 2);
+}
 static bool auth_context(char *out) {
     cleft_hash_ctx env;
     cleft_hash_init(&env, CLEFT_HASH_SHA256, false);
     for (char **e = environ; *e; e++)
-        if (strncmp(*e, "PWD=", 4) && strncmp(*e, "OLDPWD=", 7) && strncmp(*e, "_=", 2))
+        if (!shell_entry(*e))
             hash_text(&env, *e);
     const char *home = getenv("HOME");
     if (home && (!stamp(&env, str("%s/.ssh/config", home)) ||
@@ -802,7 +805,8 @@ static bool auth_context(char *out) {
         return false;
     cleft_hash_ctx ctx = env;
     for (char **e = environ; *e; e++)
-        hash_text(&ctx, *e);
+        if (shell_entry(*e))
+            hash_text(&ctx, *e);
     hash_text(&ctx, repo.common_dir);
     hash_text(&ctx, remote);
     hash_text(&ctx, no_tags ? "no-tags" : "tags");
@@ -811,19 +815,25 @@ static bool auth_context(char *out) {
         return false;
     worktree_config = str("%s/config.worktree", repo.git_dir);
     struct stat st;
-    bool separate = !stat(worktree_config, &st) || errno != ENOENT;
+    bool separate = !stat(worktree_config, &st) || errno != ENOENT ||
+                    (!eq(repo.git_dir, repo.common_dir) && eq(getenv("PWD"), repo.top_level));
     char id[65], tree[65];
     digest(id, str("%s/%s/%d", repo.common_dir, remote, no_tags));
     digest(tree, repo.git_dir);
     char *local = str("%s/%s.%s.cfg", dir, id, tree);
     char *shared = separate ? local : str("%s/%s.cfg", dir, id);
     if (!cached(shared, ctx) && (separate || !cached(local, ctx))) {
-        int guard = open(str("%s/%s.cfg.lock", dir, id), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (guard < 0 || flock(guard, LOCK_EX))
+        int guard = open(str("%s.lock", shared), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (guard < 0)
             return false;
+        if (flock(guard, LOCK_EX)) {
+            close(guard);
+            return false;
+        }
         bool ok = cached(shared, ctx) || (!separate && cached(local, ctx)) ||
                   load_config(shared, local, ctx, env);
         close(guard);
+        cleft_buf_free(&config_output);
         if (!ok)
             return false;
     }
