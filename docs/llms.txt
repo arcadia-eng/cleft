@@ -1,0 +1,46 @@
+# Cleft
+
+Cleft creates linked Git worktrees that share unchanged disk blocks on macOS and Linux.
+
+## Start here
+
+- [Documentation](README.md) lists all guides and references.
+- [Getting started](getting-started.md) walks through installation and a first checkout.
+- [Why Cleft](why-cleft.md) explains how several checkouts can share file data.
+- [Architecture](architecture.md) maps commands to the two executables and their C23 source.
+
+## Worktrees and storage
+
+- [Worktrees](worktrees.md) explains branch selection, donor checks and registration.
+- [Includes and overlays](include-and-overlays.md) shows how to copy selected ignored files.
+- [Deduplication and cleanup](dedupe-and-gc.md) covers sharing existing files, removing checkouts and restoring snapshots.
+- [Git interoperability](git-interoperability.md) identifies shared Git data and commands that Git handles.
+
+## Sync and local changes
+
+- [Fast fetch](fast-fetch.md) explains how Cleft checks a remote tip before a transfer.
+- [Shared fetches](shared-multi-agent-sync.md) explains which concurrent callers can reuse a fetch result.
+- [Live status and diff](live-status-and-diff.md) describes file watches and changed path reports.
+- [Copy-on-write switch](cow-switch.md) describes the checks before replacing files on a branch change.
+
+## Operations
+
+- [Configuration](configuration.md) lists Git settings and environment overrides.
+- [Hooks and wrappers](hooks-and-wrappers.md) connects existing checkout tools to Cleft.
+- [Multi-agent workflows](multi-agent-workflows.md) assigns each agent a branch and worktree.
+- [Benchmarks](benchmarks.md) explains how to measure checkout time and disk use on a pinned revision.
+- [Troubleshooting](troubleshooting.md) covers locks, missing worktrees and handoffs to Git.
+
+## Platforms
+
+- [macOS](platforms/macos.md) describes APFS clones and FSEvents.
+- [Linux](platforms/linux.md) describes XFS and Btrfs reflinks and inotify.
+- [Compatibility and scope](platforms/compatibility-and-scope.md) lists filesystem and repository requirements.
+
+## Reference
+
+- [Worktree commands](reference/cli-worktrees.md) lists creation, registration, include and probe options.
+- [Sync and storage commands](reference/cli-sync-and-storage.md) lists global options, sync commands, cleanup actions and exit codes.
+- [C23 core API](reference/c23-core-api.md) documents common types, allocation, paths, hashing, decompression and configuration.
+- [C23 Git and copy-on-write API](reference/c23-git-and-cow-api.md) documents object access, refs, indexes, checkout plans and cloning.
+- [C23 command and sync API](reference/c23-commands-and-sync-api.md) documents command entry points, the fetch broker and file monitors.
