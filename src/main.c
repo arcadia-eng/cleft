@@ -19,10 +19,8 @@
 
 #if defined(__clang__)
 #define SOURCE_MAIN_COLD __attribute__((minsize))
-#define SOURCE_MAIN_AI __attribute__((always_inline, minsize)) inline
 #else
 #define SOURCE_MAIN_COLD
-#define SOURCE_MAIN_AI inline __attribute__((cold))
 #endif
 
 static SOURCE_MAIN_COLD void print_usage(void) {
@@ -36,7 +34,16 @@ static SOURCE_MAIN_COLD void print_usage(void) {
     );
 }
 
-static SOURCE_MAIN_AI bool opt_val(
+static SOURCE_MAIN_COLD int cli_index(const char *arg, const char *names) {
+    for (int i = 0; *names != '\0'; i++, names += strlen(names) + 1) {
+        if (strcmp(arg, names) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static SOURCE_MAIN_COLD bool opt_val(
     const char *a,
     const char *name,
     int argc,
@@ -60,12 +67,11 @@ static SOURCE_MAIN_AI bool opt_val(
     return true;
 }
 
-static SOURCE_MAIN_AI int delegate_cli_add(const source_add_opts *o, int scan_start, const char *reason) {
-    static const char *const k_scan[3] = {"--", "--require-cow", "--json"};
+static SOURCE_MAIN_COLD int delegate_cli_add(const source_add_opts *o, int scan_start, const char *reason) {
     bool require_cow = o->require_cow;
     bool json_out = o->json_output;
     for (int i = scan_start; i < o->orig_argc; i++) {
-        int si = source_str_index(o->orig_argv[i], k_scan, 3, false);
+        int si = cli_index(o->orig_argv[i], "--\0--require-cow\0--json\0");
         if (si == 0) {
             break;
         }
@@ -123,10 +129,9 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 }
                 continue;
             }
-            static const char *const k_bool_names[12] = {
-                "force", "detach", "quiet", "lock", "orphan", "require-cow", "json",
-                "checkout", "track", "guess-remote", "relative-paths", "include"
-            };
+            static const char k_bool_names[] =
+                "force\0detach\0quiet\0lock\0orphan\0require-cow\0json\0"
+                "checkout\0track\0guess-remote\0relative-paths\0include\0";
             static const uint8_t k_val_off[11] = {
                 (uint8_t)offsetof(source_add_opts, detach),
                 (uint8_t)offsetof(source_add_opts, quiet),
@@ -143,7 +148,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
             _Static_assert(offsetof(source_add_opts, relative_paths_explicit) + 1 == offsetof(source_add_opts, relative_paths_value), "layout");
             _Static_assert(offsetof(source_add_opts, include_explicit) + 1 == offsetof(source_add_opts, include_ignored), "layout");
             bool neg = strncmp(a + 2, "no-", 3) == 0;
-            int bi = source_str_index(a + (neg ? 5 : 2), k_bool_names, 12, false);
+            int bi = cli_index(a + (neg ? 5 : 2), k_bool_names);
             if (bi >= 0 && (!neg || bi >= 7)) {
                 if (bi == 0) {
                     opts.force++;
@@ -171,8 +176,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 if (k == 0) {
                     opts.lock_reason = v;
                 } else if (k == 1) {
-                    static const char *const k_vm[2] = {"stat", "hash"};
-                    int vm = source_str_index(v, k_vm, 2, false);
+                    int vm = cli_index(v, "stat\0hash\0");
                     if (vm < 0) {
                             goto bad129;
                     }
@@ -223,7 +227,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
         cmd += argv[cmd][2] ? 1 : 2;
     }
-    if (cmd < argc && (!strcmp(argv[cmd], "fetch") || !strcmp(argv[cmd], "switch") || !strcmp(argv[cmd], "status") || !strcmp(argv[cmd], "diff"))) {
+    if (cmd < argc && cli_index(argv[cmd], "fetch\0switch\0status\0diff\0") >= 0) {
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);
@@ -259,10 +263,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     argv += argi - 1;
     argc -= argi - 1;
 
-    static const char *const k_cmds[12] = {
-        "-h", "--help", "help", "-V", "--version", "version", "add", "dedupe", "doctor", "include", "gc", "attic"
-    };
-    int ci = source_str_index(argv[1], k_cmds, 12, false);
+    int ci = cli_index(argv[1], "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0");
     if (ci < 0) {
         if (strcmp(argv[1], "prune") == 0) {
             bool dry = false;
@@ -314,8 +315,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         if (argc < 3) {
             return source_error(false, "missing attic subcommand", 128);
         }
-        static const char *const k_sub[3] = {"list", "restore", "drop"};
-        sub = source_str_index(argv[2], k_sub, 3, false);
+        sub = cli_index(argv[2], "list\0restore\0drop\0");
         if (sub >= 0) {
             start = 3;
             max_pos = sub ? 3 - sub : 0;
@@ -324,10 +324,6 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         }
     }
 
-    static const char *const k_df[9] = {
-        "--json", "-h", "--help", "--apply", "-q", "--quiet", "--dry-run", "-n", "--attic"
-    };
-
     for (int i = start; i < argc; i++) {
         const char *a = argv[i];
         if (!end_opts) {
@@ -335,7 +331,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
                 end_opts = true;
                 continue;
             }
-            int di = source_str_index(a, k_df, 9, false);
+            int di = cli_index(a, "--json\0-h\0--help\0--apply\0-q\0--quiet\0--dry-run\0-n\0--attic\0");
             if (di >= 0 && (di < 3 || (di < 6 ? ci == 7 : ci == 10))) {
                 seen |= (uint16_t)(1u << (unsigned)di);
                 continue;
@@ -371,7 +367,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     bool json_out = (seen & 1u) != 0u;
     if (bad != NULL) {
         static char eb[256];
-        snprintf(eb, sizeof(eb), "unknown option '%s' for 'src %s'", bad, k_cmds[ci]);
+        snprintf(eb, sizeof(eb), "unknown option '%s' for 'src %s'", bad, argv[1]);
         return source_error(json_out, eb, 128);
     }
     if (ci == 7) {

@@ -18,6 +18,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -48,7 +49,7 @@ static const char *const k_git_env_vars[4] = {
     "GIT_COMMON_DIR"
 };
 
-static const char *const k_tf[2] = {"false", "true"};
+static const char k_tf[][6] = {"false", "true"};
 static SOURCE_WT_NOINLINE void unset_git_env(void) {
     for (size_t i = 0; i < 4; i++) {
         unsetenv(k_git_env_vars[i]);
@@ -900,14 +901,6 @@ static SOURCE_WT_NOINLINE void emit_json_result(
     const source_stats *stats,
     const char *backend
 ) {
-    static const char *const k_sk[11] = {
-        "cloned_files", "dir_cloned_subtrees", "oid_donor_matches", "dedup_cloned_files",
-        "materialized_files", "symlink_files", "gitlink_entries", "attr_fallback_files",
-        "zero_byte_files", "skipped_sparse_files", "included_entries"
-    };
-    static const char *const k_tk[6] = {
-        "preflight", "plan", "register", "materialize", "index", "total"
-    };
     source_buf j = {0};
     source_json_append_kv(&j, "{\"ok\":true,\"backend\":", backend);
     source_json_append_kv(&j, ",\"path\":", dest_abs);
@@ -920,18 +913,24 @@ static SOURCE_WT_NOINLINE void emit_json_result(
     }
     source_json_append_kv(&j, ",\"commit\":", commit_hex != NULL ? commit_hex : head);
     source_json_append_kv(&j, ",\"branch\":", (detached || branch_name[0] == '\0') ? NULL : branch_name);
-    (void)source_buf_appendf(&j, ",\"detached\":%s", k_tf[detached]);
-    const uint64_t *sv = &stats->cloned_files;
-    for (size_t i = 0; i < 11; i++) {
-        (void)source_buf_appendf(&j, ",\"%s\":%llu", k_sk[i], (unsigned long long)sv[i]);
-    }
+    (void)source_buf_appendf(
+        &j, ",\"detached\":%s,\"cloned_files\":%" PRIu64 ",\"dir_cloned_subtrees\":%" PRIu64
+        ",\"oid_donor_matches\":%" PRIu64 ",\"dedup_cloned_files\":%" PRIu64
+        ",\"materialized_files\":%" PRIu64 ",\"symlink_files\":%" PRIu64
+        ",\"gitlink_entries\":%" PRIu64 ",\"attr_fallback_files\":%" PRIu64
+        ",\"zero_byte_files\":%" PRIu64 ",\"skipped_sparse_files\":%" PRIu64 ",\"included_entries\":%" PRIu64,
+        k_tf[detached], stats->cloned_files, stats->dir_cloned_subtrees,
+        stats->oid_donor_matches, stats->dedup_cloned_files, stats->materialized_files,
+        stats->symlink_files, stats->gitlink_entries, stats->attr_fallback_files,
+        stats->zero_byte_files, stats->skipped_sparse_files, stats->included_entries
+    );
     source_json_append_kv(&j, ",\"fallback_reason\":", stats->fallback_reason[0] == '\0' ? NULL : stats->fallback_reason);
-    (void)source_buf_append_str(&j, ",\"timings_ms\":{");
-    const double *tv = &stats->ms_preflight;
-    for (size_t i = 0; i < 6; i++) {
-        (void)source_buf_appendf(&j, "%s%s\":%.3f", &",\""[i == 0], k_tk[i], tv[i]);
-    }
-    (void)source_buf_append_str(&j, "}}\n");
+    (void)source_buf_appendf(
+        &j, ",\"timings_ms\":{\"preflight\":%.3f,\"plan\":%.3f,\"register\":%.3f,"
+        "\"materialize\":%.3f,\"index\":%.3f,\"total\":%.3f}}\n",
+        stats->ms_preflight, stats->ms_plan, stats->ms_register,
+        stats->ms_materialize, stats->ms_index, stats->ms_total
+    );
     source_flush_buf_stdout(&j);
 }
 
@@ -1332,7 +1331,7 @@ static SOURCE_WT_NOINLINE const char *config_delegate_reason(
     static const struct {
         uint16_t off;
         uint8_t is_extra;
-        const char *reason;
+        char reason[sizeof("worktree_rel_include")];
     } k_flags[8] = {
         {(uint16_t)offsetof(source_config, has_promisor), 0, "promisor_repo"},
         {(uint16_t)offsetof(source_config, has_config_hooks), 0, "config_hooks"},
@@ -2378,7 +2377,7 @@ SOURCE_WT_COLD int source_cmd_doctor(bool json_output) {
     int idx_ver = d->cfg.index_version_explicit ? d->cfg.index_version : 4;
     const char *obj_fmt = source_hash_name(d->cfg.hash_alg);
 
-    static const char *const k_yn[2] = {"no", "yes"};
+    static const char k_yn[][4] = {"no", "yes"};
     if (json_output) {
         source_buf j = {0};
         (void)source_buf_appendf(&j, "{\"version\":\"" SOURCE_VERSION "\",\"cow_supported\":%s", k_tf[d->probe.supported]);
