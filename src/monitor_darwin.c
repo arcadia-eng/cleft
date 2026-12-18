@@ -3,13 +3,6 @@
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <string.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <pthread.h>
-
-static dispatch_semaphore_t observed;
-static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-static char runtime_dir[PATH_MAX], marker[PATH_MAX];
 
 static FSEventStreamRef stream;
 static dispatch_queue_t queue;
@@ -23,18 +16,10 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
     for (size_t i = 0; i < count; i++) {
         const char *p = ((char **)paths)[i];
         if ((flags[i] & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged |
+                         kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagUserDropped |
                          kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount |
                          kFSEventStreamEventFlagEventIdsWrapped))) {
             status_event(NULL, 0);
-            continue;
-        }
-        if (!strncmp(p, runtime_dir, strlen(runtime_dir))) {
-            pthread_mutex_lock(&mutex);
-            if (!strcmp(p, marker)) {
-                marker[0] = 0;
-                dispatch_semaphore_signal(observed);
-            }
-            pthread_mutex_unlock(&mutex);
             continue;
         }
         if (strncmp(p, root, len) || p[len] != '/') {
@@ -45,22 +30,12 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
     }
 }
 
-int monitor_start(const char *root, const char *runtime) {
+int monitor_start(const char *root) {
     CFStringRef path = CFStringCreateWithFileSystemRepresentation(NULL, root);
     if (!path)
         return -1;
-    if (!realpath(runtime, runtime_dir)) {
-        CFRelease(path);
-        return -1;
-    }
-    CFStringRef dir = CFStringCreateWithFileSystemRepresentation(NULL, runtime_dir);
-    if (!dir) {
-        CFRelease(path);
-        return -1;
-    }
-    const void *values[] = {path, dir};
-    CFArrayRef paths = CFArrayCreate(NULL, values, 2, &kCFTypeArrayCallBacks);
-    CFRelease(dir);
+    const void *values[] = {path};
+    CFArrayRef paths = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks);
     CFRelease(path);
     if (!paths)
         return -1;
@@ -73,10 +48,8 @@ int monitor_start(const char *root, const char *runtime) {
         return -1;
     queue = dispatch_queue_create("cleft.status", DISPATCH_QUEUE_SERIAL);
     FSEventStreamSetDispatchQueue(stream, queue);
-    if (FSEventStreamStart(stream)) {
-        observed = dispatch_semaphore_create(0);
+    if (FSEventStreamStart(stream))
         return 0;
-    }
     FSEventStreamInvalidate(stream);
     FSEventStreamRelease(stream);
     stream = NULL;
@@ -87,19 +60,7 @@ int monitor_start(const char *root, const char *runtime) {
 static void barrier(void *context) { (void)context; }
 
 int monitor_flush(void) {
-    pthread_mutex_lock(&mutex);
-    int n = snprintf(marker, sizeof(marker), "%s/barrier.XXXXXX", runtime_dir);
-    int fd = n > 0 && (size_t)n < sizeof(marker) ? mkstemp(marker) : -1;
-    if (fd >= 0) {
-        close(fd);
-        unlink(marker);
-    }
-    pthread_mutex_unlock(&mutex);
-    if (fd < 0)
-        return -1;
     FSEventStreamFlushSync(stream);
-    if (dispatch_semaphore_wait(observed, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
-        return -1;
     dispatch_sync_f(queue, NULL, barrier);
     return 0;
 }
@@ -112,6 +73,5 @@ void monitor_stop(void) {
     dispatch_sync_f(queue, NULL, barrier);
     FSEventStreamRelease(stream);
     dispatch_release(queue);
-    dispatch_release(observed);
     stream = NULL;
 }

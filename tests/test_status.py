@@ -14,6 +14,9 @@ def main():
         root = Path(tmp)
         env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM="1")
         env.pop("GIT_CONFIG_COUNT", None)
+        if sys.platform == "linux":
+            env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
+            env["LSAN_OPTIONS"] = env.get("LSAN_OPTIONS", "") + ":exitcode=23"
 
         def run(program, *args, no_git=False):
             return subprocess.check_output(
@@ -31,17 +34,45 @@ def main():
         (root / "second").write_text("keep\n")
         run("git", "add", ".")
         run("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+        included = root / ".git" / "status.conf"
+        included.write_text("[status]\nshowUntrackedFiles = normal\n")
+        run("git", "config", f"includeIf.gitdir:{included.parent.resolve()}.path", included.name)
         compare("status", "--porcelain")
         assert run(cleft, "diff", no_git=True) == b""
         for text in ("after", "before", "after"):
             tracked.write_text(text + "\n")
             expected = b"" if text == "before" else b" M tracked\n"
             assert run(cleft, "status", "--porcelain", no_git=True) == expected
+        assert run(cleft, "diff", "--name-only", no_git=True) == b"tracked\n"
+        run("git", "add", "tracked")
+        assert run(cleft, "status", "--porcelain", no_git=True) == b"M  tracked\n"
+        assert run(cleft, "diff", "--name-only", no_git=True) == b""
+        tracked.write_text("again\n")
+        assert run(cleft, "status", "--porcelain", no_git=True) == b"MM tracked\n"
+        run("git", "reset", "-q", "HEAD", "--", "tracked")
+        second = root / "second"
+        second.unlink()
+        tracked.write_text("other\n")
+        assert run(cleft, "diff", "--name-only", no_git=True) == b"second\ntracked\n"
+        order = root / ".git" / "order"
+        order.write_text("tracked\n")
+        run("git", "config", "diff.orderFile", str(order))
+        compare("diff", "--name-only")
+        run("git", "config", "--unset", "diff.orderFile")
+        compare("status", "--porcelain")
+        second.write_text("keep\n")
+        assert run(cleft, "diff", "--name-only", no_git=True) == b"tracked\n"
         compare("diff")
         compare("diff", "--name-only")
         compare("diff", "--stat")
         (root / "new").touch()
+        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
+        included.write_text("[status]\nshowUntrackedFiles = no\n")
+        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n"
         compare("status", "--porcelain")
+        compare("status", "--porcelain", "-uall")
+        run("git", "config", "status.showUntrackedFiles", "normal")
+        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
         (root / ".gitignore").write_text("new\n")
         compare("status", "--porcelain")
         (root / "dir").mkdir()
