@@ -22,7 +22,7 @@ Check [copy-on-write support](troubleshooting.md#check-the-filesystem) before yo
 )
 ```
 
-Read `commit` and `path` from each [checkout report](worktrees.md#read-the-checkout-report). Keep them with the task ID. A later fetch can change `origin/main` without changing the commit you passed to `add`.
+Record `path`, `checkout.head` and `checkout.algorithm` from each [checkout report](reference/cli-worktrees.md#add-results) with the task ID. A later fetch can change `origin/main` without changing the commit you passed to `add`.
 
 `--require-cow` stops the batch if Source must delegate the checkout to Git. It does not require every file to share blocks. `--lock` protects the registration during long jobs, even when an agent reads files for hours without writing.
 
@@ -44,11 +44,9 @@ wait "$second" || second_rc=$?
 printf 'agent 01: %s\nagent 02: %s\n' "$first_rc" "$second_rc"
 ```
 
-Check each exit status and JSON result. Source can combine overlapping requests when the worktrees share a Git common directory, remote, URL, object format and authentication settings. Use the same branch spelling and the same `--no-tags` and `--no-write-fetch-head` choices.
+Check each exit status and JSON result. Look for `"shared":true`. A delegated request reports `outcome` and `exit_code` instead.
 
-The first caller checks the server. A waiting caller accepts a newer result only if the check finished after that caller started. It verifies the commit locally. Each worktree gets its own `FETCH_HEAD` unless you suppress the write. A later request still checks the server.
-
-Look for `"shared":true` in the result. If each agent contacts the server, compare the [request keys](shared-multi-agent-sync.md#what-makes-two-requests-equal). A delegated request reports `outcome` and `exit_code` instead. Compare the [ten-worktree fetch measurements](benchmarks.md#live-github-fetch) with your own overlap rate. Do not copy credentials between agents to increase that rate.
+If each agent contacts the server, compare the [request keys](shared-multi-agent-sync.md#what-makes-two-requests-equal) and [request times](shared-multi-agent-sync.md#when-requests-overlap). Each checkout gets its own `FETCH_HEAD` unless you suppress the write. Compare the [ten-worktree fetch measurements](benchmarks.md#live-github-fetch) with your own overlap rate. Do not copy credentials between agents to increase that rate.
 
 ## Supply an ignored cache
 

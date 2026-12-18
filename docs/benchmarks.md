@@ -4,7 +4,7 @@ Source 0.2.1 created a detached worktree at `facebook/react` commit `d1a08db8453
 
 ## Worktree setup
 
-The published run in `bench/README.md` used 7,312 tracked files. The host had an Apple M5 with 10 CPUs and 16 GiB of RAM. It ran macOS 27.3 arm64 and Apple Git 2.54.0. The stripped Source binary measured 139,384 bytes.
+The React run used 7,312 tracked files. The host had an Apple M5 with 10 CPUs and 16 GiB of RAM. It ran macOS 27.3 arm64 and Apple Git 2.54.0. The stripped Source binary measured 139,384 bytes.
 
 The runner used a dedicated APFS sparse volume with Spotlight off. Each tool had one warmup. The runner interleaved ten timed rounds per single checkout and three rounds per batch of eight. It used seed `0`.
 
@@ -54,46 +54,7 @@ All tools completed 24 of 24 checkouts at `HEAD`. Each sample covers a batch of 
 
 ## Reproduce the worktree run
 
-Use a disposable checkout on a quiet, dedicated volume. Choose APFS, XFS with `reflink=1` or Btrfs. Check free space before you clone. Keep the donor and all destinations on that volume. Do not use ext4 results as evidence of reflinks.
-
-On APFS, `statvfs` reports space across the container. Use a separate sparse image with Spotlight off. Keep sibling volumes and background indexers quiet. Do not flush caches between rounds. Discard disk deltas if other writers used the volume.
-
-Build the historical version at `v0.2.1`. Copy the resulting executable to `tools/src` in the benchmark checkout. Run `bench/bench.py` from the checkout that contains the published protocol, not the tagged copy. Put these binaries in `tools` and keep Git wrappers off `PATH`:
-
-| Binary | Source | Build command in that checkout |
-| --- | --- | --- |
-| `src` | `arcadia-eng/source@v0.2.1` | `make` |
-| `git-cow` | `Roasbeef/git-cow@800ed76` | `go build -o git-cow ./cmd/git-cow` |
-| `git-twig` | `leostera/git-twig@379bfd2` | `cargo build --release --locked -p git-twig` |
-| `git-coworktree` | `dwisiswant0/git-coworktree@4f5e181` | `go build -o git-coworktree .` |
-
-Compare default Source with `git-cow`. Compare `--verify=hash` with `git-twig` and `git-coworktree`. Include Git in both groups. Report the first status and total because `git-cow` runs status checks during creation.
-
-Set `scratch` to an empty directory on the test volume. Run these commands at the root of the Arcadia Source repository:
-
-```sh
-scratch=/path/to/benchmark-volume
-df -k "$scratch"
-./tools/src -C "$scratch" doctor --json
-repo="$scratch/react"
-commit=d1a08db8453db70462bb43f156b2b34203d45ca3
-git init -q "$repo"
-git -C "$repo" fetch --no-tags --depth=230 https://github.com/facebook/react.git "$commit"
-git -C "$repo" checkout -q --detach "$commit"
-
-measure() {
-  python3 -B bench/bench.py --repo "$repo" --in-place --scratch "$scratch" \
-    --src "$PWD/tools/src" --src-hash --git-cow "$PWD/tools/git-cow" \
-    --git-twig "$PWD/tools/git-twig" --git-coworktree "$PWD/tools/git-coworktree" \
-    --seed 0 "$@"
-}
-
-measure --revs HEAD --runs 10 --json-out head.json
-measure --revs HEAD~200 --runs 10 --json-out earlier.json
-measure --revs HEAD --runs 3 --swarm 8 --json-out swarm.json
-```
-
-Read the `swarm` section of `swarm.json` for batch results. The last command also runs three single checkouts per tool. Keep them out of the ten-round sample. The older `vercel/next.js` run used `f9e8eefcd32d` and Source 0.1.0.
+Follow the [React protocol](../bench/README.md#run-the-comparison-on-react) for the historical binary, volume setup, pinned competitors and commands. The [Next.js results](../bench/README.md) used `vercel/next.js` at `f9e8eefcd32d` and Source 0.1.0.
 
 ## Live GitHub fetch
 

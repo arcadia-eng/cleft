@@ -91,16 +91,9 @@ For version 3, expect `44 49 52 43 00 00 00 03`. The first four bytes spell `DIR
 
 ## Read the checkout report
 
-With `--json`, check `ok` and `backend` before comparing file counts. A successful native checkout reports `"backend":"source"`. A Git checkout can report `"backend":"git"` with a `fallback_reason`.
+Check `ok` and `backend` in the [JSON result](reference/cli-worktrees.md#add-results). A native checkout reports `"backend":"source"`. A Git checkout can report `"backend":"git"` with a `fallback_reason`.
 
-| Field | What to look for |
-| --- | --- |
-| `cloned_files`, `dir_cloned_subtrees` | File clones and directory clones use different units. |
-| `oid_donor_matches` | A clone used the blob lookup rather than the first path match. |
-| `materialized_files` | Source had to write file contents. |
-| `attr_fallback_files` | Git handled checkout attributes for selected files. |
-| `included_entries` | The include pass added ignored entries after checkout. |
-| `timings_ms` | Compare `preflight`, `plan`, `register`, `materialize`, `index` and `total`. |
+Compare `preflight`, `plan`, `register`, `materialize`, `index` and `total` in `timings_ms`. Count cloned files and directory subtrees separately.
 
 If `register` takes most of the time, check for [lock contention](troubleshooting.md#resolve-a-registration-timeout) or upstream setup. If `materialize` dominates, compare the clone and blob counts. The counters overlap. Do not add them to estimate the number of tracked files.
 

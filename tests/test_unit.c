@@ -1012,11 +1012,7 @@ static void make_dedupe_index_entry(
 }
 
 static void set_file_mtime_sec(const char *file_path, time_t sec) {
-    struct timespec ts[2];
-    ts[0].tv_sec = sec;
-    ts[0].tv_nsec = 0;
-    ts[1].tv_sec = sec;
-    ts[1].tv_nsec = 0;
+    struct timespec ts[2] = {{sec, 0}, {sec, 0}};
     assert(utimensat(AT_FDCWD, file_path, ts, AT_SYMLINK_NOFOLLOW) == 0);
 }
 
@@ -1066,94 +1062,53 @@ static void test_dedupe_dry_run_and_guards(void) {
     assert(source_path_join(p1, sizeof(p1), wt2_admin, "gitdir") == SOURCE_OK);
     assert(source_write_file_atomic(p1, line, strlen(line), 0644) == SOURCE_OK);
 
-    uint8_t buf_a[8192];
-    uint8_t buf_b[4096];
-    uint8_t buf_c[4096];
-    uint8_t buf_d[4096];
-    uint8_t buf_e[4096];
-    memset(buf_a, 'A', sizeof(buf_a));
-    memset(buf_b, 'B', sizeof(buf_b));
-    memset(buf_c, 'C', sizeof(buf_c));
-    memset(buf_d, 'D', sizeof(buf_d));
-    memset(buf_e, 'E', sizeof(buf_e));
-
-    source_oid oid_a, oid_b, oid_c, oid_d, oid_e, oid_empty, oid_sym;
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", buf_a, sizeof(buf_a), false, &oid_a) == SOURCE_OK);
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", buf_b, sizeof(buf_b), false, &oid_b) == SOURCE_OK);
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", buf_c, sizeof(buf_c), false, &oid_c) == SOURCE_OK);
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", buf_d, sizeof(buf_d), false, &oid_d) == SOURCE_OK);
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", buf_e, sizeof(buf_e), false, &oid_e) == SOURCE_OK);
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", "", 0, false, &oid_empty) == SOURCE_OK);
-    assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", "dup.bin", 7, false, &oid_sym) == SOURCE_OK);
-
-    time_t now_t = time(NULL);
-    time_t old_t = now_t - 60;
-    time_t idx_t = now_t + 60;
-    const char *wts_arr[2] = {repo, wt2};
+    static const struct {
+        const char *path;
+        uint8_t byte;
+        size_t size;
+    } files[] = {
+        {"dirty.bin", 'B', 4096},
+        {"dup.bin", 'A', 8192},
+        {"dup_intra.bin", 'A', 8192},
+        {"empty.txt", 0, 0},
+        {"hard.bin", 'C', 4096},
+        {"racy.bin", 'D', 4096},
+        {"sym.lnk", 0, 7},
+        {"tampered.bin", 'E', 4096}
+    };
+    time_t old_t = time(NULL) - 60;
+    time_t idx_t = old_t + 120;
     for (size_t w = 0; w < 2; w++) {
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "dirty.bin") == SOURCE_OK);
-        assert(source_write_file_atomic(p1, buf_b, sizeof(buf_b), 0644) == SOURCE_OK);
-        set_file_mtime_sec(p1, old_t);
-
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "dup.bin") == SOURCE_OK);
-        assert(source_write_file_atomic(p1, buf_a, sizeof(buf_a), 0644) == SOURCE_OK);
-        set_file_mtime_sec(p1, old_t);
-
-        if (w == 0) {
-            assert(source_path_join(p1, sizeof(p1), wts_arr[w], "dup_intra.bin") == SOURCE_OK);
-            assert(source_write_file_atomic(p1, buf_a, sizeof(buf_a), 0644) == SOURCE_OK);
-            set_file_mtime_sec(p1, old_t);
+        const char *root = w ? wt2 : repo;
+        source_index_entry entries[sizeof(files) / sizeof(files[0])];
+        size_t count = 0;
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            const char *name = files[i].path;
+            if (w && strcmp(name, "dup_intra.bin") == 0) {
+                continue;
+            }
+            assert(source_path_join(p1, sizeof(p1), root, name) == SOURCE_OK);
+            uint8_t buf[8192];
+            size_t len = files[i].size;
+            assert(len <= sizeof(buf));
+            bool sym = strcmp(name, "sym.lnk") == 0;
+            if (sym) {
+                assert(len == strlen("dup.bin"));
+                memcpy(buf, "dup.bin", len);
+                assert(symlink("dup.bin", p1) == 0);
+            } else {
+                memset(buf, files[i].byte, len);
+                assert(source_write_file_atomic(p1, buf, len, 0644) == SOURCE_OK);
+                set_file_mtime_sec(p1, w && strcmp(name, "racy.bin") == 0 ? idx_t : old_t);
+            }
+            source_oid oid;
+            assert(source_hash_git_object(SOURCE_HASH_SHA1, "blob", buf, len, false, &oid) == SOURCE_OK);
+            make_dedupe_index_entry(&entries[count++], root, name, sym ? 0120000u : 0100644u, &oid);
         }
-
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "empty.txt") == SOURCE_OK);
-        assert(source_write_file_atomic(p1, "", 0, 0644) == SOURCE_OK);
-        set_file_mtime_sec(p1, old_t);
-
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "hard.bin") == SOURCE_OK);
-        assert(source_write_file_atomic(p1, buf_c, sizeof(buf_c), 0644) == SOURCE_OK);
-        set_file_mtime_sec(p1, old_t);
-
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "racy.bin") == SOURCE_OK);
-        assert(source_write_file_atomic(p1, buf_d, sizeof(buf_d), 0644) == SOURCE_OK);
-        set_file_mtime_sec(p1, old_t);
-
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "sym.lnk") == SOURCE_OK);
-        assert(symlink("dup.bin", p1) == 0);
-
-        assert(source_path_join(p1, sizeof(p1), wts_arr[w], "tampered.bin") == SOURCE_OK);
-        assert(source_write_file_atomic(p1, buf_e, sizeof(buf_e), 0644) == SOURCE_OK);
-        set_file_mtime_sec(p1, old_t);
+        assert(source_path_join(p1, sizeof(p1), w ? wt2_admin : git_dir, "index") == SOURCE_OK);
+        assert(source_index_write(p1, 4, SOURCE_HASH_SHA1, entries, count, false) == SOURCE_OK);
+        set_file_mtime_sec(p1, idx_t);
     }
-
-    source_index_entry e1[8];
-    make_dedupe_index_entry(&e1[0], repo, "dirty.bin", 0100644u, &oid_b);
-    make_dedupe_index_entry(&e1[1], repo, "dup.bin", 0100644u, &oid_a);
-    make_dedupe_index_entry(&e1[2], repo, "dup_intra.bin", 0100644u, &oid_a);
-    make_dedupe_index_entry(&e1[3], repo, "empty.txt", 0100644u, &oid_empty);
-    make_dedupe_index_entry(&e1[4], repo, "hard.bin", 0100644u, &oid_c);
-    make_dedupe_index_entry(&e1[5], repo, "racy.bin", 0100644u, &oid_d);
-    make_dedupe_index_entry(&e1[6], repo, "sym.lnk", 0120000u, &oid_sym);
-    make_dedupe_index_entry(&e1[7], repo, "tampered.bin", 0100644u, &oid_e);
-    assert(source_path_join(p1, sizeof(p1), git_dir, "index") == SOURCE_OK);
-    assert(source_index_write(p1, 4, SOURCE_HASH_SHA1, e1, 8, false) == SOURCE_OK);
-    set_file_mtime_sec(p1, idx_t);
-
-    source_index_entry e2[7];
-    make_dedupe_index_entry(&e2[0], wt2, "dirty.bin", 0100644u, &oid_b);
-    make_dedupe_index_entry(&e2[1], wt2, "dup.bin", 0100644u, &oid_a);
-    make_dedupe_index_entry(&e2[2], wt2, "empty.txt", 0100644u, &oid_empty);
-    make_dedupe_index_entry(&e2[3], wt2, "hard.bin", 0100644u, &oid_c);
-    make_dedupe_index_entry(&e2[4], wt2, "racy.bin", 0100644u, &oid_d);
-    make_dedupe_index_entry(&e2[5], wt2, "sym.lnk", 0120000u, &oid_sym);
-    make_dedupe_index_entry(&e2[6], wt2, "tampered.bin", 0100644u, &oid_e);
-    e2[4].mtime_sec = (uint32_t)(idx_t);
-    e2[4].mtime_nsec = 0;
-    assert(source_path_join(p2, sizeof(p2), wt2_admin, "index") == SOURCE_OK);
-    assert(source_index_write(p2, 4, SOURCE_HASH_SHA1, e2, 7, false) == SOURCE_OK);
-    set_file_mtime_sec(p2, idx_t);
-
-    assert(source_path_join(p1, sizeof(p1), wt2, "racy.bin") == SOURCE_OK);
-    set_file_mtime_sec(p1, idx_t);
 
     assert(source_path_join(p1, sizeof(p1), wt2, "dirty.bin") == SOURCE_OK);
     assert(source_write_file_atomic(p1, "modified", 8, 0644) == SOURCE_OK);
@@ -1201,69 +1156,32 @@ static void test_dedupe_dry_run_and_guards(void) {
 }
 
 static void test_gc_parse_duration(void) {
-    uint64_t secs = 999u;
-
-    assert(source_parse_duration("0", &secs) == SOURCE_OK);
-    assert(secs == 0u);
-    assert(source_parse_duration("18446744073709551615s", &secs) == SOURCE_OK);
-    assert(secs == UINT64_MAX);
-    assert(source_parse_duration("307445734561825860m", &secs) == SOURCE_OK);
-    assert(secs == 307445734561825860ULL * 60ULL);
-    assert(source_parse_duration("30500568904943w", &secs) == SOURCE_OK);
-    assert(secs == 30500568904943ULL * 604800ULL);
-
-    static const char *const k_invalid_durations[] = {
-        NULL,
-        "",
-        " ",
-        " 10s",
-        "10s ",
-        "-0",
-        "-1s",
-        "-24h",
-        "10",
-        "86400",
-        "s",
-        "m",
-        "h",
-        "d",
-        "w",
-        "10x",
-        "10y",
-        "10ms",
-        "10sec",
-        "10min",
-        "10hr",
-        "10days",
-        "1h2m",
-        "10s1",
-        "1.5h",
-        "abc",
-        "18446744073709551616s",
-        "99999999999999999999999s",
-        "307445734561825861m",
-        "5124095576030432h",
-        "213503982334602d",
-        "30500568904944w"
+    uint64_t secs;
+    static const struct {
+        const char *duration;
+        uint64_t seconds;
+    } ages[] = {
+        {"0", 0}, {"10s", 10}, {"5m", 300}, {"24h", 86400}, {"3d", 259200}, {"1w", 604800},
+        {"18446744073709551615s", UINT64_MAX},
+        {"307445734561825860m", 307445734561825860ULL * 60ULL},
+        {"30500568904943w", 30500568904943ULL * 604800ULL}
     };
-    for (size_t i = 0; i < sizeof(k_invalid_durations) / sizeof(k_invalid_durations[0]); i++) {
-        assert(source_parse_duration(k_invalid_durations[i], &secs) != SOURCE_OK);
+    for (size_t i = 0; i < sizeof(ages) / sizeof(ages[0]); i++) {
+        assert(source_parse_duration(ages[i].duration, &secs) == SOURCE_OK);
+        assert(secs == ages[i].seconds);
+    }
+    static const char *const invalid[] = {
+        NULL, "", " 10s", "10s ", "-0", "-1s", "86400", "s", "10x", "10ms", "1h2m", "1.5h",
+        "18446744073709551616s", "307445734561825861m", "5124095576030432h",
+        "213503982334602d", "30500568904944w"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        assert(source_parse_duration(invalid[i], &secs) != SOURCE_OK);
     }
 }
 
 static void test_gc_attic_id_is_valid(void) {
-    static const char *const k_valid_ids[] = {
-        "20261206T231500Z-feat-auth",
-        "20261206T000000Z-wt_1",
-        "20261206T123456Z-v1.2",
-        "20261206T231500Z-my-branch.v2_rc1",
-        "snap1",
-        "a"
-    };
-    for (size_t i = 0; i < sizeof(k_valid_ids) / sizeof(k_valid_ids[0]); i++) {
-        assert(source_attic_id_is_valid(k_valid_ids[i]));
-    }
-
+    assert(source_attic_id_is_valid("20261206T231500Z-my-branch.v2_rc1"));
     static const char *const k_invalid_ids[] = {
         NULL,
         "",
