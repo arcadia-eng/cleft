@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -171,8 +172,12 @@ static int connect_helper(void) {
         signal(SIGPIPE, SIG_DFL);
         if (host) {
             setenv("GIT_PROTOCOL", "version=2", 1);
-            execlp("ssh", "ssh", "-oControlMaster=auto", "-oControlPersist=120", control,
-                   "-oSendEnv=GIT_PROTOCOL", port, "--", host, command, (char *)NULL);
+            const char *args[] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes",
+                                  "-oControlMaster=auto", "-oControlPersist=120", control,
+                                  "-oSendEnv=GIT_PROTOCOL", port, "--", host, command, NULL};
+            if (!port)
+                memmove(args + 8, args + 9, 4 * sizeof(*args));
+            execvp("ssh", (char *const *)args);
         } else
             execlp("git", "git", "-c", "protocol.version=2",
                    !strncmp(url, "https:", 6) ? "remote-https" : "remote-http", remote, url, (char *)NULL);
@@ -334,7 +339,7 @@ static void serve(int listener, const char *dir, const char *path) {
             char reply[66] = {0};
             for (int i = 0; i < 2; i++) {
                 int rc = lookup(&q, reply + 1);
-                if (host || rc != UNCHANGED)
+                if (rc != UNCHANGED)
                     disconnect_helper();
                 if (rc == -1)
                     continue;
@@ -350,17 +355,23 @@ static void serve(int listener, const char *dir, const char *path) {
     disconnect_helper();
     child_exit(0);
 }
-static int broker(const char *key, char *oid) {
+static char *runtime_dir(void) {
     const char *base = getenv("XDG_RUNTIME_DIR");
     if (!base || !*base)
         base = getenv("TMPDIR");
     if (!base || *base != '/' ||
-        strlen(base) + (host ? 76 : 44) >= sizeof(((struct sockaddr_un *)0)->sun_path))
+        strlen(base) + 76 >= sizeof(((struct sockaddr_un *)0)->sun_path))
         base = "/tmp";
     char *dir = str("%s/cleft-%u", base, (unsigned)getuid());
     struct stat st;
     if ((mkdir(dir, 0700) && errno != EEXIST) || lstat(dir, &st) || !S_ISDIR(st.st_mode) ||
         st.st_uid != getuid() || (st.st_mode & 077))
+        return NULL;
+    return dir;
+}
+static int broker(const char *key, char *oid) {
+    char *dir = runtime_dir();
+    if (!dir)
         return ERROR;
     control = str("-oControlPath=%s/ssh-%.32s", dir, key);
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -433,7 +444,6 @@ static bool transport(const char *policy, bool custom_ssh) {
     if (!uri)
         path++;
     char *colon = strchr(host, ':');
-    port = "-oBatchMode=yes";
     if (colon) {
         *colon++ = 0;
         if (!*colon || strspn(colon, "0123456789") != strlen(colon))
@@ -523,6 +533,8 @@ static Result previous(void) {
     return r;
 }
 static int finish(Result r, bool shared) {
+    if (lock_fd >= 0)
+        close(lock_fd);
     if (r.outcome == DELEGATE)
         return delegate();
     int rc = r.status;
@@ -547,8 +559,6 @@ static int finish(Result r, bool shared) {
     }
     if (rc && !no_write && cleft_write_file_atomic(head, "", 0, 0666))
         perror(head);
-    if (lock_fd >= 0)
-        close(lock_fd);
     if (rc && !json)
         fputs("cleft fetch failed\n", stderr);
     if (json)
@@ -559,7 +569,94 @@ static int finish(Result r, bool shared) {
                shared ? "true" : "false", rc, (unsigned long long)(now() - start), rc ? "" : r.oid);
     return rc;
 }
-static bool configure(cleft_buf *config) {
+typedef struct {
+    char seal[65], auth[65], address[CLEFT_PATH_MAX], paths[16384];
+    uint8_t sha256, scoped;
+} Snapshot;
+static Snapshot snapshot;
+static size_t used;
+static bool cacheable = true;
+
+static void remember(const char *path) {
+    if (!cacheable || !path)
+        return;
+    if (*path != '/') {
+        cacheable = false;
+        return;
+    }
+    for (size_t i = 0; i < used; i += strlen(snapshot.paths + i) + 1)
+        if (eq(path, snapshot.paths + i))
+            return;
+    size_t n = strlen(path) + 1;
+    if (n >= sizeof(snapshot.paths) - used) {
+        cacheable = false;
+        return;
+    }
+    memcpy(snapshot.paths + used, path, n);
+    used += n;
+}
+static void dependency(const char *origin, const char *key, const char *value) {
+    const char *file = NULL;
+    if (!strncmp(origin, "file:", 5)) {
+        file = origin + 5;
+        if (*file != '/')
+            file = str("%s/%s", repo.top_level, file);
+        remember(file);
+    } else if (!eq(origin, "command line:"))
+        cacheable = false;
+    if (!strncmp(key, "includeif.", 10)) {
+        if (strncasecmp(key + 10, "gitdir:", 7) && strncasecmp(key + 10, "gitdir/i:", 9))
+            cacheable = false;
+        snapshot.scoped = 1;
+    } else if (!eq(key, "include.path"))
+        return;
+    if (*value == '/')
+        remember(value);
+    else if (!strncmp(value, "~/", 2) && getenv("HOME"))
+        remember(str("%s/%s", getenv("HOME"), value + 2));
+    else if (file && *value && *value != '~' && *value != '%')
+        remember(str("%.*s/%s", (int)(strrchr(file, '/') - file), file, value));
+    else
+        cacheable = false;
+}
+static void hash_text(cleft_hash_ctx *ctx, const char *s) {
+    cleft_hash_update(ctx, s, strlen(s) + 1);
+}
+static bool hash_end(cleft_hash_ctx *ctx, char *out) {
+    cleft_oid oid;
+    if (cleft_hash_final(ctx, &oid))
+        return false;
+    cleft_oid_to_hex(&oid, out);
+    return true;
+}
+static bool stamp(cleft_hash_ctx *ctx, const char *path) {
+    struct stat st;
+    if (stat(path, &st)) {
+        if (errno != ENOENT)
+            return false;
+        hash_text(ctx, "-");
+        return true;
+    }
+#ifdef __APPLE__
+    struct timespec m = st.st_mtimespec, c = st.st_ctimespec;
+#else
+    struct timespec m = st.st_mtim, c = st.st_ctim;
+#endif
+    uint64_t fields[] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size,
+                         (uint64_t)m.tv_sec, (uint64_t)m.tv_nsec, (uint64_t)c.tv_sec, (uint64_t)c.tv_nsec};
+    cleft_hash_update(ctx, fields, sizeof(fields));
+    return true;
+}
+static bool seal(cleft_hash_ctx ctx, char *out) {
+    if (!cacheable || snapshot.paths[sizeof(snapshot.paths) - 1])
+        return false;
+    cleft_hash_update(&ctx, snapshot.auth, sizeof(snapshot) - sizeof(snapshot.seal));
+    for (const char *p = snapshot.paths; *p; p += strlen(p) + 1)
+        if (!stamp(&ctx, p))
+            return false;
+    return hash_end(&ctx, out);
+}
+static bool configure(cleft_buf *config, cleft_hash_ctx ctx) {
     char *prefix = str("remote.%s.", remote);
     size_t len = strlen(prefix);
     char *expected = str("refs/heads/*:refs/remotes/%s/*", remote);
@@ -568,18 +665,25 @@ static bool configure(cleft_buf *config) {
     format = "sha1";
     if (!config->len || config->data[config->len - 1])
         return false;
-    for (char *key = config->data, *next; key < config->data + config->len; key = next) {
+    for (char *origin = config->data, *next; origin < config->data + config->len; origin = next) {
+        char *key = origin + strlen(origin) + 1;
+        if (key >= config->data + config->len)
+            return false;
         next = key + strlen(key) + 1;
+        hash_text(&ctx, key);
         char *value = strchr(key, '\n');
         if (value)
             *value++ = 0;
         else
             value = "true";
+        dependency(origin, key, value);
         if (!strncmp(key, prefix, len)) {
             const char *name = key + len;
-            if (eq(name, "url"))
+            if (eq(name, "url")) {
+                if (url)
+                    return false;
                 url = value;
-            else if (eq(name, "fetch")) {
+            } else if (eq(name, "fetch")) {
                 if (!eq(value + (*value == '+'), expected))
                     return false;
                 mapped = true;
@@ -610,36 +714,96 @@ static bool configure(cleft_buf *config) {
     alg = eq(format, "sha256") ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
     format = alg == CLEFT_HASH_SHA256 ? "sha256" : "sha1";
     url = own(strdup(url));
-    return transport(ssh_policy ? ssh_policy : policy, custom_ssh);
+    return transport(ssh_policy ? ssh_policy : policy, custom_ssh) && hash_end(&ctx, snapshot.auth);
 }
-static bool auth_context(char *out) {
-    const char *args[] = {"config", "--null", "--list", NULL};
+static bool cached(const char *path, cleft_hash_ctx ctx) {
+    char check[65];
+    if (cleft_read_prefix(path, (uint8_t *)&snapshot, sizeof(snapshot)) != (ssize_t)sizeof(snapshot) ||
+        snapshot.address[sizeof(snapshot.address) - 1] || snapshot.auth[64] ||
+        !seal(ctx, check) || memcmp(snapshot.seal, check, sizeof(check)))
+        return false;
+    alg = snapshot.sha256 ? CLEFT_HASH_SHA256 : CLEFT_HASH_SHA1;
+    format = snapshot.sha256 ? "sha256" : "sha1";
+    url = snapshot.address;
+    return transport(NULL, false);
+}
+static bool load_config(const char *shared, const char *local, cleft_hash_ctx ctx, cleft_hash_ctx env) {
+    snapshot = (Snapshot){0};
+    const char *args[] = {"config", "--null", "--list", "--show-origin", NULL};
     if (cleft_run_git_capture(NULL, args, true, &config_output))
         return false;
-    cleft_hash_ctx ctx;
-    cleft_hash_init(&ctx, CLEFT_HASH_SHA256, false);
-    cleft_hash_update(&ctx, config_output.data, config_output.len);
-    bool supported = configure(&config_output);
-    cleft_buf_free(&config_output);
-    if (!supported)
+    cleft_oid first, last;
+    if (cleft_hash_buffer(CLEFT_HASH_SHA256, config_output.data, config_output.len, &first) ||
+        !configure(&config_output, env))
         return false;
-    static const char *const names[] = {
-        "SSH_AUTH_SOCK", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS",
-        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
-        "GIT_CONFIG_SYSTEM", "HOME", "XDG_CONFIG_HOME", "GIT_TERMINAL_PROMPT", "GIT_SSL_CERT",
-        "GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO",
-        "GIT_SSL_CAPATH", "GIT_HTTP_EXTRAHEADER", "GH_TOKEN", "GITHUB_TOKEN",
-        "GIT_SSL_KEY", "GIT_PROXY_COMMAND", "HTTPS_PROXY", "https_proxy", "http_proxy", NULL};
-    for (size_t i = 0; names[i]; i++) {
-        const char *value = getenv(names[i]);
-        cleft_hash_update(&ctx, value ? "+" : "-", 1);
-        if (value)
-            cleft_hash_update(&ctx, value, strlen(value) + 1);
+    if (!cacheable || strlen(url) >= sizeof(snapshot.address))
+        return true;
+    const char *home = getenv("HOME");
+    char xdg[CLEFT_PATH_MAX];
+    if (home)
+        remember(str("%s/.gitconfig", home));
+    if (cleft_xdg_git_path("config", xdg, sizeof(xdg)))
+        remember(xdg);
+    remember(getenv("GIT_CONFIG_GLOBAL"));
+    remember(getenv("GIT_CONFIG_SYSTEM"));
+    remember("/etc/gitconfig");
+    remember(str("%s/config", repo.common_dir));
+    strcpy(snapshot.address, url);
+    snapshot.sha256 = alg == CLEFT_HASH_SHA256;
+    char check[65];
+    if (!seal(ctx, snapshot.seal))
+        return true;
+    cleft_buf_reset(&config_output);
+    if (cleft_run_git_capture(NULL, args, true, &config_output) ||
+        cleft_hash_buffer(CLEFT_HASH_SHA256, config_output.data, config_output.len, &last) ||
+        !cleft_oid_eq(&first, &last) || !seal(ctx, check) || !eq(snapshot.seal, check))
+        return false;
+    cleft_write_file_atomic(snapshot.scoped ? local : shared, &snapshot, sizeof(snapshot), 0600);
+    return true;
+}
+extern char **environ;
+static bool auth_context(char *out) {
+    cleft_hash_ctx env;
+    cleft_hash_init(&env, CLEFT_HASH_SHA256, false);
+    for (char **e = environ; *e; e++)
+        if (strncmp(*e, "PWD=", 4) && strncmp(*e, "OLDPWD=", 7) && strncmp(*e, "_=", 2))
+            hash_text(&env, *e);
+    const char *home = getenv("HOME");
+    if (home) {
+        stamp(&env, str("%s/.ssh/config", home));
+        stamp(&env, str("%s/.ssh/known_hosts", home));
     }
-    cleft_oid oid;
-    if (cleft_hash_final(&ctx, &oid))
+    const char *agent = getenv("SSH_AUTH_SOCK");
+    if (agent)
+        stamp(&env, agent);
+    cleft_hash_ctx ctx = env;
+    hash_text(&ctx, repo.common_dir);
+    hash_text(&ctx, remote);
+    hash_text(&ctx, no_tags ? "no-tags" : "tags");
+    char *dir = runtime_dir();
+    if (!dir)
         return false;
-    cleft_oid_to_hex(&oid, out);
+    const char *worktree = str("%s/config.worktree", repo.git_dir);
+    struct stat st;
+    bool separate = !stat(worktree, &st) || errno != ENOENT;
+    char id[65], tree[65];
+    digest(id, str("%s/%s/%d", repo.common_dir, remote, no_tags));
+    digest(tree, repo.git_dir);
+    char *local = str("%s/%s.%s.cfg", dir, id, tree);
+    char *shared = separate ? local : str("%s/%s.cfg", dir, id);
+    if (separate && !stamp(&ctx, worktree))
+        cacheable = false;
+    if (!cached(shared, ctx) && (separate || !cached(local, ctx))) {
+        int guard = open(str("%s/%s.cfg.lock", dir, id), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (guard < 0 || flock(guard, LOCK_EX))
+            return false;
+        bool ok = cached(shared, ctx) || (!separate && cached(local, ctx)) ||
+                  load_config(shared, local, ctx, env);
+        close(guard);
+        if (!ok)
+            return false;
+    }
+    memcpy(out, snapshot.auth, 65);
     return true;
 }
 static int coordinate(const char *common) {
