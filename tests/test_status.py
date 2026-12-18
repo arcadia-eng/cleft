@@ -14,6 +14,9 @@ def main():
         root = Path(tmp)
         env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM="1")
         env.pop("GIT_CONFIG_COUNT", None)
+        if sys.platform == "linux":
+            env["ASAN_OPTIONS"] = env.get("ASAN_OPTIONS", "") + ":detect_leaks=1"
+            env["LSAN_OPTIONS"] = env.get("LSAN_OPTIONS", "") + ":exitcode=23"
 
         def run(program, *args, no_git=False):
             return subprocess.check_output(
@@ -48,6 +51,12 @@ def main():
         second.unlink()
         tracked.write_text("other\n")
         assert run(cleft, "diff", "--name-only", no_git=True) == b"second\ntracked\n"
+        order = root / ".git" / "order"
+        order.write_text("tracked\n")
+        run("git", "config", "diff.orderFile", str(order))
+        compare("diff", "--name-only")
+        run("git", "config", "--unset", "diff.orderFile")
+        compare("status", "--porcelain")
         second.write_text("keep\n")
         assert run(cleft, "diff", "--name-only", no_git=True) == b"tracked\n"
         compare("diff")
