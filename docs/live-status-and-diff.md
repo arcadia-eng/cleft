@@ -42,7 +42,7 @@ The daemon serves one worktree and exits after 300 idle seconds. It starts again
 
 `src/monitor_darwin.c` uses file events from FSEvents. It watches the worktree and a private runtime directory on one serial queue. To flush pending events, Cleft creates and unlinks a `barrier.` marker with a unique suffix.
 
-Cleft flushes the stream and waits up to 250 milliseconds for the marker event. It then drains the queue. A missed marker, a root change or a request for a full rescan invalidates the incremental result.
+Cleft flushes the stream and waits up to 500 milliseconds for the callback to process the batch that contains the marker. A missed marker, a root change or a request for a full rescan invalidates the incremental result.
 
 ### Linux
 

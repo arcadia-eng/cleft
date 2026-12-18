@@ -152,5 +152,5 @@ On Linux, `watch_dir` in `monitor_linux.c` installs recursive inotify watches be
 The flush loop drains the queue and adds watches for new directories. Overflow or a lost watch invalidates the reply.
 
 On macOS, `receive_events` in `monitor_darwin.c` converts FSEvents paths to relative names.
-A flush creates a temporary marker in the runtime directory and waits up to 250 milliseconds for its event.
-`barrier` lets the caller drain the serial dispatch queue before reading the result or releasing the stream.
+A flush creates a temporary marker in the runtime directory and waits up to 500 milliseconds for its event batch.
+On timeout, `monitor_flush` clears the marker on the serial queue before it drains any late signal.
