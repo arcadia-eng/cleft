@@ -1,18 +1,18 @@
-#ifndef CLEFT_CONFIG_H
-#define CLEFT_CONFIG_H
+#ifndef SOURCE_CONFIG_H
+#define SOURCE_CONFIG_H
 
-#include "cleft.h"
+#include "source.h"
 
 typedef enum {
-    CLEFT_ASM_TRUE = 0,
-    CLEFT_ASM_FALSE = 1,
-    CLEFT_ASM_ALWAYS = 2,
-    CLEFT_ASM_SIMPLE = 3,
-    CLEFT_ASM_INHERIT = 4
-} cleft_auto_setup_merge;
+    SOURCE_ASM_TRUE = 0,
+    SOURCE_ASM_FALSE = 1,
+    SOURCE_ASM_ALWAYS = 2,
+    SOURCE_ASM_SIMPLE = 3,
+    SOURCE_ASM_INHERIT = 4
+} source_auto_setup_merge;
 
 typedef struct {
-    cleft_auto_setup_merge auto_setup_merge;
+    source_auto_setup_merge auto_setup_merge;
     bool log_all_ref_updates_explicit;
     bool log_all_ref_updates;
     bool has_onbranch_include;
@@ -29,27 +29,27 @@ typedef struct {
     char default_remote[256];
     char configured_remotes[512];
     size_t configured_remotes_len;
-} cleft_config_extra;
+} source_config_extra;
 
-void cleft_config_init(cleft_config *cfg);
-bool cleft_config_parse_bool(const char *val, bool fallback);
-int cleft_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, cleft_config *cfg);
-int cleft_config_load_ex(
+void source_config_init(source_config *cfg);
+bool source_config_parse_bool(const char *val, bool fallback);
+int source_config_load(const char *git_dir, const char *common_dir, const char *worktree_dir, source_config *cfg);
+int source_config_load_ex(
     const char *git_dir,
     const char *common_dir,
     const char *worktree_dir,
     const char *target_branch,
-    cleft_config *cfg,
-    cleft_config_extra *extra
+    source_config *cfg,
+    source_config_extra *extra
 );
-int cleft_config_load_target(
+int source_config_load_target(
     const char *config_git_dir,
     const char *match_git_dir,
     const char *common_dir,
     const char *worktree_dir,
     const char *target_branch,
-    cleft_config *cfg,
-    cleft_config_extra *extra
+    source_config *cfg,
+    source_config_extra *extra
 );
 
 #endif

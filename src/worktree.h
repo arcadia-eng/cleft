@@ -1,21 +1,21 @@
-#ifndef CLEFT_WORKTREE_H
-#define CLEFT_WORKTREE_H
+#ifndef SOURCE_WORKTREE_H
+#define SOURCE_WORKTREE_H
 
-#include "cleft.h"
+#include "source.h"
 
 typedef struct {
     bool is_bare;
-    char top_level[CLEFT_PATH_MAX];
-    char git_dir[CLEFT_PATH_MAX];
-    char common_dir[CLEFT_PATH_MAX];
-} cleft_repo;
+    char top_level[SOURCE_PATH_MAX];
+    char git_dir[SOURCE_PATH_MAX];
+    char common_dir[SOURCE_PATH_MAX];
+} source_repo;
 
-int cleft_read_dotgit_gitdir(const char *dir, char *out, size_t out_sz);
-int cleft_repo_discover(const char *start_dir, cleft_repo *repo);
-int cleft_cmd_prune(char **argv, bool dry, bool verbose, const char *expire);
-int cleft_cmd_add(const cleft_add_opts *opts);
-int cleft_cmd_include(const char *dest_wt_path, bool json_output);
-int cleft_cmd_doctor(bool json_output);
-int cleft_refuse_require_cow(bool json_out, const char *reason);
+int source_read_dotgit_gitdir(const char *dir, char *out, size_t out_sz);
+int source_repo_discover(const char *start_dir, source_repo *repo);
+int source_cmd_prune(char **argv, bool dry, bool verbose, const char *expire);
+int source_cmd_add(const source_add_opts *opts);
+int source_cmd_include(const char *dest_wt_path, bool json_output);
+int source_cmd_doctor(bool json_output);
+int source_refuse_require_cow(bool json_out, const char *reason);
 
 #endif

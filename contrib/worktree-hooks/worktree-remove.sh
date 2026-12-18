@@ -10,7 +10,7 @@ export LC_ALL
 case $name in
     [!A-Za-z0-9]*|*[!A-Za-z0-9._-]*|'') exit 1 ;;
 esac
-if [ "${parent##*/}" != .cleft-worktrees ] ||
+if [ "${parent##*/}" != .source-worktrees ] ||
     [ -L "$parent" ] || [ -L "$path" ] ||
     [ "$(CDPATH= cd -- "$repo" && pwd -P)" != "$repo" ]; then
     printf '%s\n' "Not a managed worktree path: $path" >&2

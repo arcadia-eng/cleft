@@ -8,7 +8,7 @@ Run this example from a directory with ten existing linked worktrees named `agen
 
 ```sh
 for n in 1 2 3 4 5 6 7 8 9 10; do
-    cleft -C "agent-$n" fetch --json origin refs/heads/main &
+    src -C "agent-$n" fetch --json origin refs/heads/main &
 done
 wait
 ```
@@ -32,10 +32,10 @@ The socket directory must belong to the caller and deny group and other access. 
 
 ## When requests overlap
 
-Cleft uses single-flight coordination for each request. It stores two files under `<common-dir>/cleft/fetch/`. The filenames use the full request digest.
+Source uses single-flight coordination for each request. It stores two files under `<common-dir>/source/fetch/`. The filenames use the full request digest.
 
 - `<request>.lock` stays on the same inode. Callers use `flock` on an open descriptor. File existence alone does not mean a fetch is running.
-- `<request>.result` holds a binary record with a generation number, monotonic start and finish times, exit status, outcome and object ID. Cleft replaces this file atomically.
+- `<request>.result` holds a binary record with a generation number, monotonic start and finish times, exit status, outcome and object ID. Source replaces this file atomically.
 
 Replacing the lock itself would let new callers lock a different inode while earlier callers still hold the old one. Leave the lock file in place.
 
@@ -61,6 +61,6 @@ git -C agent-2 rev-parse FETCH_HEAD
 
 For `unchanged`, a waiting caller checks the tracking ref and commit again. For `fetched`, it checks that the returned commit exists locally. Git already wrote the owner's `FETCH_HEAD` during a full fetch.
 
-Cleft writes the other successful results atomically in each caller's Git directory. The line contains the object ID, two tabs and a branch description. Cleft removes the SSH username, trailing slashes and final `.git` suffix from the displayed URL.
+Source writes the other successful results atomically in each caller's Git directory. The line contains the object ID, two tabs and a branch description. Source removes the SSH username, trailing slashes and final `.git` suffix from the displayed URL.
 
-A shared failure stays a failure. On an error, Cleft attempts to empty that caller's `FETCH_HEAD`. With `--no-write-fetch-head`, Cleft leaves the file alone. For a `delegated` outcome, each caller runs Git itself.
+A shared failure stays a failure. On an error, Source attempts to empty that caller's `FETCH_HEAD`. With `--no-write-fetch-head`, Source leaves the file alone. For a `delegated` outcome, each caller runs Git itself.

@@ -32,9 +32,9 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           make dist
-          version=$(./cleft --version)
-          test "$GITHUB_REF_NAME" = "v${version#cleft }"
-          test -s "dist/cleft-${version#cleft }-$PLATFORM.tar.gz"
+          version=$(./bin/src --version)
+          test "$GITHUB_REF_NAME" = "v${version#src }"
+          test -s "dist/source-${version#src }-$PLATFORM.tar.gz"
           (cd dist && shasum -a 256 -c SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:
@@ -60,8 +60,8 @@ jobs:
         shell: bash
         run: |
           version=${GITHUB_REF_NAME#v}
-          src="cleft-$version.tar.gz"
-          git archive --prefix="cleft-$version/" --format=tar HEAD \
+          src="source-$version.tar.gz"
+          git archive --prefix="source-$version/" --format=tar HEAD \
             Makefile LICENSE README.md CHANGELOG.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md \
             .github/brand src tests docs man completions contrib bench flake.nix | gzip -n > "dist/$src"
           awk -v version="$version" '/^## / { if (found) exit; found = $2 == version; next } found' CHANGELOG.md > dist/notes.md
@@ -71,17 +71,17 @@ jobs:
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$src"
           awk -v url="$url" -v hash="$digest" '/^  (url|sha256) / { next } /^  license / {
             printf "  url \"%s\"\n  sha256 \"%s\"\n", url, hash
-          } {print}' ../Formula/cleft.rb > cleft.rb
-          ruby -c cleft.rb
-          sha256sum *.tar.gz cleft.rb > SHA256SUMS
+          } {print}' ../Formula/source.rb > source.rb
+          ruby -c source.rb
+          sha256sum *.tar.gz source.rb > SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
-          name: Cleft ${{ github.ref_name }}
+          name: Arcadia Source ${{ github.ref_name }}
           body_path: dist/notes.md
           make_latest: "true"
           overwrite_files: false
           files: |
             dist/*.tar.gz
-            dist/cleft.rb
+            dist/source.rb
             dist/SHA256SUMS
           fail_on_unmatched_files: true

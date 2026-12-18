@@ -1,31 +1,31 @@
-#ifndef CLEFT_GC_H
-#define CLEFT_GC_H
+#ifndef SOURCE_GC_H
+#define SOURCE_GC_H
 
-#include "cleft.h"
+#include "source.h"
 
 typedef struct {
     bool dry_run;
     bool attic;
     bool json_output;
     uint64_t older_than_seconds;
-} cleft_gc_opts;
+} source_gc_opts;
 
 typedef enum {
-    CLEFT_ATTIC_LIST = 0,
-    CLEFT_ATTIC_RESTORE = 1,
-    CLEFT_ATTIC_DROP = 2
-} cleft_attic_action;
+    SOURCE_ATTIC_LIST = 0,
+    SOURCE_ATTIC_RESTORE = 1,
+    SOURCE_ATTIC_DROP = 2
+} source_attic_action;
 
 typedef struct {
-    cleft_attic_action action;
+    source_attic_action action;
     bool json_output;
     const char *id;
     const char *dest_path;
-} cleft_attic_opts;
+} source_attic_opts;
 
-int cleft_parse_duration(const char *s, uint64_t *secs_out);
-bool cleft_attic_id_is_valid(const char *id);
-int cleft_cmd_gc(const cleft_gc_opts *opts);
-int cleft_cmd_attic(const cleft_attic_opts *opts);
+int source_parse_duration(const char *s, uint64_t *secs_out);
+bool source_attic_id_is_valid(const char *id);
+int source_cmd_gc(const source_gc_opts *opts);
+int source_cmd_attic(const source_attic_opts *opts);
 
 #endif

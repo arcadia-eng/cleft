@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CLEFT_BIN="${1:-./cleft}"
-CLEFT_BIN="$(cd "$(dirname "$CLEFT_BIN")" && pwd)/$(basename "$CLEFT_BIN")"
+SRC_BIN="${1:-./bin/src}"
+SRC_BIN="$(cd "$(dirname "$SRC_BIN")" && pwd)/$(basename "$SRC_BIN")"
 
 TMP_BASE="${TMPDIR:-/tmp}"
 TMP_BASE="${TMP_BASE%/}"
-TMP_ROOT="$(mktemp -d "$TMP_BASE/cleft-gc-XXXXXX")"
+TMP_ROOT="$(mktemp -d "$TMP_BASE/source-gc-XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 PASSED=0
@@ -82,13 +82,13 @@ assert_plain_err_128() {
     assert_eq "$rc" "128" "$label: exit code"
 }
 
-DOCTOR_JSON="$(cd "$TMP_ROOT" && "$CLEFT_BIN" doctor --json)"
+DOCTOR_JSON="$(cd "$TMP_ROOT" && "$SRC_BIN" doctor --json)"
 COW_SUPPORTED="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["cow_supported"] else "0")' "$DOCTOR_JSON")"
 FS_TYPE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["filesystem"])' "$DOCTOR_JSON")"
-printf "Running cleft gc/attic wall suite on filesystem=%s cow_supported=%s\n" "$FS_TYPE" "$COW_SUPPORTED"
+printf "Running src gc/attic wall suite on filesystem=%s cow_supported=%s\n" "$FS_TYPE" "$COW_SUPPORTED"
 
 if [ "$COW_SUPPORTED" = "0" ]; then
-    export CLEFT_ALLOW_COPY_FALLBACK=1
+    export SOURCE_ALLOW_COPY_FALLBACK=1
 fi
 
 export GIT_AUTHOR_NAME="Test Author"
@@ -119,7 +119,7 @@ WT1_MERGE_ADMIN="$(git -C "$WT1_MERGE" rev-parse --absolute-git-dir)"
 git -C "$WT1_MERGE" rev-parse HEAD > "$WT1_MERGE_ADMIN/MERGE_HEAD"
 set_tree_mtime_ago "$WT1_MERGE" 172800
 
-G1_JSON="$("$CLEFT_BIN" -C "$REPO1" gc --older-than 0 --json)"
+G1_JSON="$("$SRC_BIN" -C "$REPO1" gc --older-than 0 --json)"
 python3 - "$G1_JSON" "$WT1_DIRTY" "$WT1_MERGE" <<'PY'
 import json, os, sys
 
@@ -190,7 +190,7 @@ printf "draft\n" > "$WT_UNBORN/notes"
 git -C "$WT_UNBORN" add notes
 printf "edited\n" > "$WT_UNBORN/notes"
 
-G1_DRY_ATTIC="$("$CLEFT_BIN" -C "$REPO1" gc --dry-run --attic --older-than 0 --json)"
+G1_DRY_ATTIC="$("$SRC_BIN" -C "$REPO1" gc --dry-run --attic --older-than 0 --json)"
 python3 - "$G1_DRY_ATTIC" "$WT1_DIRTY" "$WT1_MERGE" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -205,8 +205,8 @@ assert by_path[wt_merge]["reason"] == "in_progress_op", by_path[wt_merge]
 assert next(w for w in d["worktrees"] if w["branch"] == "draft")["action"] == "kept", d
 PY
 [ -d "$WT1_DIRTY" ] || fail "G1: --dry-run --attic must not delete dirty worktree"
-[ ! -d "$REPO1/.git/cleft-attic" ] || [ -z "$(ls -A "$REPO1/.git/cleft-attic" 2>/dev/null)" ] || fail "G1: --dry-run --attic must not create snapshot"
-"$CLEFT_BIN" -C "$REPO1" gc --attic --older-than 0 --json >/dev/null
+[ ! -d "$REPO1/.git/source-attic" ] || [ -z "$(ls -A "$REPO1/.git/source-attic" 2>/dev/null)" ] || fail "G1: --dry-run --attic must not create snapshot"
+"$SRC_BIN" -C "$REPO1" gc --attic --older-than 0 --json >/dev/null
 assert_eq "$(git -C "$WT_UNBORN" show :notes)" draft "unborn branch lost staged contents"
 assert_eq "$(cat "$WT_UNBORN/notes")" edited "unborn branch lost edits"
 pass "01 safety wall: dirty and in-progress worktrees never deleted without --attic"
@@ -229,7 +229,7 @@ git -C "$WT2_UNMERGED" commit -q -m "unmerged commit 2"
 WT2_HEAD="$(git -C "$WT2_UNMERGED" rev-parse HEAD)"
 set_tree_mtime_ago "$WT2_UNMERGED" 172800
 
-G2_JSON="$("$CLEFT_BIN" -C "$REPO2" gc --older-than 0 --json)"
+G2_JSON="$("$SRC_BIN" -C "$REPO2" gc --older-than 0 --json)"
 python3 - "$G2_JSON" "$WT2_UNMERGED" "$WT2_HEAD" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -274,7 +274,7 @@ printf "wip\n" > "$WT3_DIRTY/wip.txt"
 git -C "$REPO3" worktree lock "$WT3_DIRTY"
 set_tree_mtime_ago "$WT3_DIRTY" 172800
 
-G3_JSON="$("$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 --json)"
+G3_JSON="$("$SRC_BIN" -C "$REPO3" gc --attic --older-than 0 --json)"
 python3 - "$G3_JSON" "$WT3_CLEAN" "$WT3_DIRTY" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -300,7 +300,7 @@ PY
 [ -d "$WT3_CLEAN" ] || fail "G3: locked clean worktree deleted"
 [ -d "$WT3_DIRTY" ] || fail "G3: locked dirty worktree deleted"
 assert_eq "$(cat "$WT3_DIRTY/wip.txt")" "wip" "G3: locked dirty file changed"
-G3_ATTIC="$("$CLEFT_BIN" -C "$REPO3" attic list --json)"
+G3_ATTIC="$("$SRC_BIN" -C "$REPO3" attic list --json)"
 python3 - "$G3_ATTIC" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -309,20 +309,20 @@ PY
 WT_CLOSED="$TMP_ROOT/closed"
 git -C "$REPO3" worktree add -q -d "$WT_CLOSED" HEAD
 printf 'local\n' > "$WT_CLOSED/local"
-"$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 >&-
-CLOSED_ID="$("$CLEFT_BIN" -C "$REPO3" attic list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshots"][0]["id"])')"
-"$CLEFT_BIN" -C "$REPO3" attic restore "$CLOSED_ID" >/dev/null
+"$SRC_BIN" -C "$REPO3" gc --attic --older-than 0 >&-
+CLOSED_ID="$("$SRC_BIN" -C "$REPO3" attic list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshots"][0]["id"])')"
+"$SRC_BIN" -C "$REPO3" attic restore "$CLOSED_ID" >/dev/null
 assert_eq "$(cat "$WT_CLOSED/local")" local "GC with closed stdout lost an untracked file"
 WT_PARENT="$TMP_ROOT/parent"
 git -C "$REPO3" worktree add -q -d "$WT_PARENT" HEAD
-printf '.cleft-worktrees/\n' >> "$REPO3/.git/info/exclude"
-WT_CHILD="$WT_PARENT/.cleft-worktrees/child"
+printf '.source-worktrees/\n' >> "$REPO3/.git/info/exclude"
+WT_CHILD="$WT_PARENT/.source-worktrees/child"
 git -C "$REPO1" worktree add -q -d --lock "$WT_CHILD" HEAD
 printf 'keep\n' > "$WT_CHILD/notes"
-"$CLEFT_BIN" -C "$REPO3" gc --older-than 0 --json >/dev/null
+"$SRC_BIN" -C "$REPO3" gc --older-than 0 --json >/dev/null
 assert_eq "$(cat "$WT_CHILD/notes")" keep "GC removed a locked nested checkout"
 printf 'edit\n' > "$WT_PARENT/edit"
-"$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 --json >/dev/null
+"$SRC_BIN" -C "$REPO3" gc --attic --older-than 0 --json >/dev/null
 assert_eq "$(cat "$WT_CHILD/notes")" keep "attic removed a locked nested checkout"
 WT_HIDDEN="$TMP_ROOT/hidden-edits"
 git -C "$REPO3" worktree add -q -d "$WT_HIDDEN" HEAD
@@ -331,7 +331,7 @@ printf 'local edit\n' > "$WT_HIDDEN/$hidden_file"
 for flag in --assume-unchanged --skip-worktree; do
     git -C "$WT_HIDDEN" update-index --no-assume-unchanged "$hidden_file"
     git -C "$WT_HIDDEN" update-index "$flag" "$hidden_file"
-    "$CLEFT_BIN" -C "$REPO3" gc --attic --older-than 0 --json >/dev/null
+    "$SRC_BIN" -C "$REPO3" gc --attic --older-than 0 --json >/dev/null
     assert_eq "$(cat "$WT_HIDDEN/$hidden_file")" "local edit" "cleanup lost edits hidden by $flag"
 done
 pass "03 safety wall: locked worktrees never deleted or snapshotted even with --attic --older-than 0"
@@ -340,7 +340,7 @@ pass "03 safety wall: locked worktrees never deleted or snapshotted even with --
 REPO4="$TMP_ROOT/repo4"
 git init -q -b main "$REPO4"
 printf "base\n" > "$REPO4/base.txt"
-printf ".cleft.lock\n" > "$REPO4/.gitignore"
+printf ".source.lock\n" > "$REPO4/.gitignore"
 git -C "$REPO4" add -A
 git -C "$REPO4" commit -q -m "base"
 
@@ -350,8 +350,8 @@ git -C "$REPO4" worktree add -q -b feat-cwd "$WT4_CWD" main
 mkdir -p "$WT4_CWD/nested/sub"
 set_tree_mtime_ago "$WT4_CWD" 172800
 
-G4A_JSON="$(cd "$WT4_CWD" && "$CLEFT_BIN" gc --attic --older-than 0 --json)"
-G4A_SUB_JSON="$(cd "$WT4_CWD/nested/sub" && "$CLEFT_BIN" gc --attic --older-than 0 --json)"
+G4A_JSON="$(cd "$WT4_CWD" && "$SRC_BIN" gc --attic --older-than 0 --json)"
+G4A_SUB_JSON="$(cd "$WT4_CWD/nested/sub" && "$SRC_BIN" gc --attic --older-than 0 --json)"
 python3 - "$G4A_JSON" "$G4A_SUB_JSON" "$WT4_CWD" <<'PY'
 import json, os, sys
 wt = os.path.realpath(sys.argv[3])
@@ -369,18 +369,18 @@ PY
 [ -d "$WT4_CWD" ] || fail "G4a: current worktree was deleted"
 git -C "$REPO4" worktree remove --force "$WT4_CWD"
 
-# 4b: live PID in .cleft.lock and non-numeric sentinel in .cleft.lock
+# 4b: live PID in .source.lock and non-numeric sentinel in .source.lock
 WT4_LIVE="$TMP_ROOT/wt4_livepid"
 WT4_SENTINEL="$TMP_ROOT/wt4_sentinel"
 git -C "$REPO4" worktree add -q -b feat-livepid "$WT4_LIVE" main
 git -C "$REPO4" worktree add -q -b feat-sentinel "$WT4_SENTINEL" main
 
-printf "%s\n" "$$" > "$WT4_LIVE/.cleft.lock"
-printf "session-active\n" > "$WT4_SENTINEL/.cleft.lock"
+printf "%s\n" "$$" > "$WT4_LIVE/.source.lock"
+printf "session-active\n" > "$WT4_SENTINEL/.source.lock"
 set_tree_mtime_ago "$WT4_LIVE" 172800
 set_tree_mtime_ago "$WT4_SENTINEL" 172800
 
-G4B_JSON="$("$CLEFT_BIN" -C "$REPO4" gc --attic --older-than 0 --json)"
+G4B_JSON="$("$SRC_BIN" -C "$REPO4" gc --attic --older-than 0 --json)"
 
 python3 - "$G4B_JSON" "$WT4_LIVE" "$WT4_SENTINEL" <<'PY'
 import json, os, sys
@@ -410,7 +410,7 @@ WT4_IDX_ADMIN="$(git -C "$WT4_IDX" rev-parse --absolute-git-dir)"
 : > "$WT4_IDX_ADMIN/index.lock"
 set_tree_mtime_ago "$WT4_IDX" 172800
 
-G4C_JSON="$("$CLEFT_BIN" -C "$REPO4" gc --attic --older-than 0 --json)"
+G4C_JSON="$("$SRC_BIN" -C "$REPO4" gc --attic --older-than 0 --json)"
 rm -f "$WT4_IDX_ADMIN/index.lock"
 python3 - "$G4C_JSON" "$WT4_IDX" <<'PY'
 import json, os, sys
@@ -430,8 +430,8 @@ git -C "$REPO4" worktree remove --force "$WT4_IDX"
 WT4_FRESH="$TMP_ROOT/wt4_fresh"
 git -C "$REPO4" worktree add -q -b feat-fresh "$WT4_FRESH" main
 
-G4D_24H="$("$CLEFT_BIN" -C "$REPO4" gc --attic --older-than 24h --json)"
-G4D_DEF="$("$CLEFT_BIN" -C "$REPO4" gc --attic --json)"
+G4D_24H="$("$SRC_BIN" -C "$REPO4" gc --attic --older-than 24h --json)"
+G4D_DEF="$("$SRC_BIN" -C "$REPO4" gc --attic --json)"
 python3 - "$G4D_24H" "$G4D_DEF" "$WT4_FRESH" <<'PY'
 import json, os, sys
 wt = os.path.realpath(sys.argv[3])
@@ -446,10 +446,10 @@ for raw in (sys.argv[1], sys.argv[2]):
 PY
 [ -d "$WT4_FRESH" ] || fail "G4d: fresh worktree deleted under --older-than 24h"
 
-G4D_S="$("$CLEFT_BIN" -C "$REPO4" gc --dry-run --older-than=10s --json)"
-G4D_M="$("$CLEFT_BIN" -C "$REPO4" gc --dry-run --older-than 5m --json)"
-G4D_D="$("$CLEFT_BIN" -C "$REPO4" gc --dry-run --older-than 3d --json)"
-G4D_W="$("$CLEFT_BIN" -C "$REPO4" gc --dry-run --older-than 1w --json)"
+G4D_S="$("$SRC_BIN" -C "$REPO4" gc --dry-run --older-than=10s --json)"
+G4D_M="$("$SRC_BIN" -C "$REPO4" gc --dry-run --older-than 5m --json)"
+G4D_D="$("$SRC_BIN" -C "$REPO4" gc --dry-run --older-than 3d --json)"
+G4D_W="$("$SRC_BIN" -C "$REPO4" gc --dry-run --older-than 1w --json)"
 python3 - "$G4D_S" "$G4D_M" "$G4D_D" "$G4D_W" <<'PY'
 import json, sys
 want = [10, 300, 259200, 604800]
@@ -459,7 +459,7 @@ for raw, exp in zip(sys.argv[1:], want):
 PY
 
 set_tree_mtime_ago "$WT4_FRESH" 172800
-G4D_OLD="$("$CLEFT_BIN" -C "$REPO4" gc --dry-run --older-than 24h --json)"
+G4D_OLD="$("$SRC_BIN" -C "$REPO4" gc --dry-run --older-than 24h --json)"
 python3 - "$G4D_OLD" "$WT4_FRESH" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -470,7 +470,7 @@ assert w["status"] == "clean_merged" and w["action"] == "would_remove", w
 PY
 git -C "$REPO4" worktree remove --force "$WT4_FRESH"
 
-# 4e: dead PID in .cleft.lock does NOT block cleanup of clean merged worktree
+# 4e: dead PID in .source.lock does NOT block cleanup of clean merged worktree
 ( exit 0 ) &
 DEAD_PID=$!
 wait "$DEAD_PID"
@@ -480,10 +480,10 @@ fi
 
 WT4_DEAD="$TMP_ROOT/wt4_deadpid"
 git -C "$REPO4" worktree add -q -b feat-deadpid "$WT4_DEAD" main
-printf "%s\n" "$DEAD_PID" > "$WT4_DEAD/.cleft.lock"
+printf "%s\n" "$DEAD_PID" > "$WT4_DEAD/.source.lock"
 set_tree_mtime_ago "$WT4_DEAD" 172800
 
-G4E_JSON="$("$CLEFT_BIN" -C "$REPO4" gc --older-than 0 --json)"
+G4E_JSON="$("$SRC_BIN" -C "$REPO4" gc --older-than 0 --json)"
 python3 - "$G4E_JSON" "$WT4_DEAD" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -525,8 +525,8 @@ rm -rf "$WT5_PRUNE"
 printf "main local dirty file\n" > "$REPO5/main_dirty.txt"
 set_tree_mtime_ago "$REPO5" 259200
 
-G5_DRY="$("$CLEFT_BIN" -C "$REPO5" gc --dry-run --older-than 0 --json)"
-G5_DRY_SHORT="$("$CLEFT_BIN" -C "$REPO5" gc -n --older-than 0 --json)"
+G5_DRY="$("$SRC_BIN" -C "$REPO5" gc --dry-run --older-than 0 --json)"
+G5_DRY_SHORT="$("$SRC_BIN" -C "$REPO5" gc -n --older-than 0 --json)"
 python3 - "$G5_DRY" "$G5_DRY_SHORT" "$WT5_MERGED" "$WT5_PRUNE" "$REPO5" <<'PY'
 import json, os, sys
 wt_m = os.path.realpath(sys.argv[3])
@@ -544,7 +544,7 @@ for raw in (sys.argv[1], sys.argv[2]):
 PY
 [ -d "$WT5_MERGED" ] || fail "G5: --dry-run must not remove clean merged worktree"
 
-G5_LIVE="$("$CLEFT_BIN" -C "$REPO5" gc --older-than 0 --json)"
+G5_LIVE="$("$SRC_BIN" -C "$REPO5" gc --older-than 0 --json)"
 python3 - "$G5_LIVE" "$WT5_MERGED" "$REPO5" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -633,7 +633,7 @@ git -C "$WT6" status --porcelain=v1 --untracked-files=all > "$SNAP6_REF/status.t
 
 set_tree_mtime_ago "$WT6" 172800
 
-G6_GC="$("$CLEFT_BIN" -C "$REPO6" gc --attic --older-than 0 --json)"
+G6_GC="$("$SRC_BIN" -C "$REPO6" gc --attic --older-than 0 --json)"
 ATTIC6_ID="$(python3 - "$G6_GC" "$WT6" "$ORIG6_HEAD" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -660,7 +660,7 @@ if git -C "$REPO6" worktree list --porcelain | grep -q "wt6_attic"; then
     fail "G6: worktree registration must be removed after attic gc"
 fi
 
-SNAP6_DIR="$REPO6/.git/cleft-attic/$ATTIC6_ID"
+SNAP6_DIR="$REPO6/.git/source-attic/$ATTIC6_ID"
 for req in meta.json manifest.sha256 staged.patch unstaged.patch commits.bundle untracked.list; do
     [ -f "$SNAP6_DIR/$req" ] || fail "G6: missing snapshot artifact $req"
 done
@@ -693,8 +693,8 @@ assert meta["has_untracked"] is True, meta
 assert isinstance(meta["manifest_sha256"], str) and len(meta["manifest_sha256"]) == 64, meta
 PY
 
-G6_LIST="$("$CLEFT_BIN" -C "$REPO6" attic list --json)"
-python3 - "$G6_LIST" "$REPO6/.git/cleft-attic" "$ATTIC6_ID" "$ORIG6_HEAD" <<'PY'
+G6_LIST="$("$SRC_BIN" -C "$REPO6" attic list --json)"
+python3 - "$G6_LIST" "$REPO6/.git/source-attic" "$ATTIC6_ID" "$ORIG6_HEAD" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
 attic_dir = os.path.realpath(sys.argv[2])
@@ -707,7 +707,7 @@ assert s["id"] == aid and s["head"] == head and s["unmerged_commits"] == 2, s
 PY
 
 WT6_RESTORED="$TMP_ROOT/wt6_restored"
-G6_RESTORE="$("$CLEFT_BIN" -C "$REPO6" attic restore --json "$ATTIC6_ID" "$WT6_RESTORED")"
+G6_RESTORE="$("$SRC_BIN" -C "$REPO6" attic restore --json "$ATTIC6_ID" "$WT6_RESTORED")"
 python3 - "$G6_RESTORE" "$ATTIC6_ID" "$WT6_RESTORED" "$ORIG6_HEAD" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -762,7 +762,7 @@ cmp "$SNAP6_REF/status.txt" "$SNAP6_REF/restored_status.txt" || fail "G6: git st
 # Verify restore is non-destructive and second restore while branch in use falls back to detach
 [ -d "$SNAP6_DIR" ] || fail "G6: attic restore must be non-destructive"
 WT6_RESTORED_2="$TMP_ROOT/wt6_restored_detached"
-G6_RESTORE_2="$("$CLEFT_BIN" -C "$REPO6" attic restore --json "$ATTIC6_ID" "$WT6_RESTORED_2")"
+G6_RESTORE_2="$("$SRC_BIN" -C "$REPO6" attic restore --json "$ATTIC6_ID" "$WT6_RESTORED_2")"
 python3 - "$G6_RESTORE_2" "$ORIG6_HEAD" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -770,14 +770,14 @@ assert d["ok"] is True and d["head"] == sys.argv[2] and d["detached"] is True, d
 PY
 
 # Drop snapshot and verify removal from disk and attic list
-G6_DROP="$("$CLEFT_BIN" -C "$REPO6" attic drop --json "$ATTIC6_ID")"
+G6_DROP="$("$SRC_BIN" -C "$REPO6" attic drop --json "$ATTIC6_ID")"
 python3 - "$G6_DROP" "$ATTIC6_ID" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["id"] == sys.argv[2] and d["dropped"] is True, d
 PY
 [ ! -e "$SNAP6_DIR" ] || fail "G6: snapshot directory still exists after attic drop"
-G6_LIST_AFTER="$("$CLEFT_BIN" -C "$REPO6" attic list --json)"
+G6_LIST_AFTER="$("$SRC_BIN" -C "$REPO6" attic list --json)"
 python3 - "$G6_LIST_AFTER" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -803,9 +803,9 @@ git -C "$WT7" add a.txt
 printf "untracked payload\n" > "$WT7/extra.txt"
 set_tree_mtime_ago "$WT7" 172800
 
-G7_GC="$("$CLEFT_BIN" -C "$REPO7" gc --attic --older-than 0 --json)"
+G7_GC="$("$SRC_BIN" -C "$REPO7" gc --attic --older-than 0 --json)"
 SNAP7_ID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["attic_removed"]==1; print(d["worktrees"][0]["attic_id"])' "$G7_GC")"
-SNAP7_DIR="$REPO7/.git/cleft-attic/$SNAP7_ID"
+SNAP7_DIR="$REPO7/.git/source-attic/$SNAP7_ID"
 [ -f "$SNAP7_DIR/staged.patch" ] || fail "G7: missing staged.patch"
 [ -f "$SNAP7_DIR/untracked/extra.txt" ] || fail "G7: missing untracked/extra.txt"
 
@@ -822,23 +822,23 @@ PY
 
 # 7a: tamper staged.patch, untracked file, and manifest.sha256
 flip_byte "$SNAP7_DIR/staged.patch"
-assert_plain_err_128 "G7a: tampered staged.patch plain" "$CLEFT_BIN" -C "$REPO7" attic restore "$SNAP7_ID" "$TMP_ROOT/wt7_t1"
+assert_plain_err_128 "G7a: tampered staged.patch plain" "$SRC_BIN" -C "$REPO7" attic restore "$SNAP7_ID" "$TMP_ROOT/wt7_t1"
 [ ! -e "$TMP_ROOT/wt7_t1" ] || fail "G7a: tampered staged.patch must not create destination"
-assert_json_err_128 "G7a: tampered staged.patch json" "$CLEFT_BIN" -C "$REPO7" attic restore --json "$SNAP7_ID" "$TMP_ROOT/wt7_t1j"
+assert_json_err_128 "G7a: tampered staged.patch json" "$SRC_BIN" -C "$REPO7" attic restore --json "$SNAP7_ID" "$TMP_ROOT/wt7_t1j"
 [ ! -e "$TMP_ROOT/wt7_t1j" ] || fail "G7a: tampered staged.patch json must not create destination"
 flip_byte "$SNAP7_DIR/staged.patch"
 
 flip_byte "$SNAP7_DIR/untracked/extra.txt"
-assert_json_err_128 "G7a: tampered untracked file" "$CLEFT_BIN" -C "$REPO7" attic restore --json "$SNAP7_ID" "$TMP_ROOT/wt7_t2"
+assert_json_err_128 "G7a: tampered untracked file" "$SRC_BIN" -C "$REPO7" attic restore --json "$SNAP7_ID" "$TMP_ROOT/wt7_t2"
 [ ! -e "$TMP_ROOT/wt7_t2" ] || fail "G7a: tampered untracked file must not create destination"
 flip_byte "$SNAP7_DIR/untracked/extra.txt"
 
 flip_byte "$SNAP7_DIR/manifest.sha256"
-assert_json_err_128 "G7a: tampered manifest.sha256" "$CLEFT_BIN" -C "$REPO7" attic restore --json "$SNAP7_ID" "$TMP_ROOT/wt7_t3"
+assert_json_err_128 "G7a: tampered manifest.sha256" "$SRC_BIN" -C "$REPO7" attic restore --json "$SNAP7_ID" "$TMP_ROOT/wt7_t3"
 [ ! -e "$TMP_ROOT/wt7_t3" ] || fail "G7a: tampered manifest.sha256 must not create destination"
 flip_byte "$SNAP7_DIR/manifest.sha256"
 
-"$CLEFT_BIN" -C "$REPO7" attic restore --json -- "$SNAP7_ID" "$TMP_ROOT/wt7_valid" >/dev/null
+"$SRC_BIN" -C "$REPO7" attic restore --json -- "$SNAP7_ID" "$TMP_ROOT/wt7_valid" >/dev/null
 assert_eq "$(cat "$TMP_ROOT/wt7_valid/renamed")" alpha "G7a: unstaged rename lost content"
 [ -f "$TMP_ROOT/wt7_valid/extra.txt" ] || fail "G7a: untampered snapshot failed to restore after restoring bytes"
 
@@ -846,23 +846,23 @@ assert_eq "$(cat "$TMP_ROOT/wt7_valid/renamed")" alpha "G7a: unstaged rename los
 mkdir -p "$REPO7/.git/escape"
 printf "do not delete\n" > "$REPO7/.git/escape/sentinel.txt"
 for bad_id in "../escape" "foo/bar" ".hidden" "" ".." "."; do
-    assert_plain_err_128 "G7b: restore bad id '$bad_id'" "$CLEFT_BIN" -C "$REPO7" attic restore "$bad_id" "$TMP_ROOT/wt7_bad"
+    assert_plain_err_128 "G7b: restore bad id '$bad_id'" "$SRC_BIN" -C "$REPO7" attic restore "$bad_id" "$TMP_ROOT/wt7_bad"
     [ ! -e "$TMP_ROOT/wt7_bad" ] || fail "G7b: bad id '$bad_id' created destination"
-    assert_json_err_128 "G7b: restore --json bad id '$bad_id'" "$CLEFT_BIN" -C "$REPO7" attic restore --json "$bad_id" "$TMP_ROOT/wt7_bad"
-    assert_plain_err_128 "G7b: drop bad id '$bad_id'" "$CLEFT_BIN" -C "$REPO7" attic drop "$bad_id"
-    assert_json_err_128 "G7b: drop --json bad id '$bad_id'" "$CLEFT_BIN" -C "$REPO7" attic drop --json "$bad_id"
+    assert_json_err_128 "G7b: restore --json bad id '$bad_id'" "$SRC_BIN" -C "$REPO7" attic restore --json "$bad_id" "$TMP_ROOT/wt7_bad"
+    assert_plain_err_128 "G7b: drop bad id '$bad_id'" "$SRC_BIN" -C "$REPO7" attic drop "$bad_id"
+    assert_json_err_128 "G7b: drop --json bad id '$bad_id'" "$SRC_BIN" -C "$REPO7" attic drop --json "$bad_id"
 done
 [ -f "$REPO7/.git/escape/sentinel.txt" ] || fail "G7b: path traversal deleted sibling sentinel file"
 
 # 7c: CLI errors
-assert_json_err_128 "G7c: gc --json --bogus" "$CLEFT_BIN" -C "$REPO7" gc --json --bogus
-assert_json_err_128 "G7c: gc --json --older-than bogus" "$CLEFT_BIN" -C "$REPO7" gc --json --older-than bogus
-assert_json_err_128 "G7c: gc --older-than=bogus --json" "$CLEFT_BIN" -C "$REPO7" gc --older-than=bogus --json
-assert_plain_err_128 "G7c: gc --older-than missing value" "$CLEFT_BIN" -C "$REPO7" gc --older-than
-assert_json_err_128 "G7c: attic bogus --json" "$CLEFT_BIN" -C "$REPO7" attic bogus --json
-assert_json_err_128 "G7c: attic drop --json nonexistent" "$CLEFT_BIN" -C "$REPO7" attic drop --json nonexistent
-assert_json_err_128 "G7c: attic restore --json nonexistent" "$CLEFT_BIN" -C "$REPO7" attic restore --json nonexistent "$TMP_ROOT/wt7_noexist"
-assert_json_err_128 "G7c: gc outside git repo" "$CLEFT_BIN" -C "$TMP_ROOT" gc --json
+assert_json_err_128 "G7c: gc --json --bogus" "$SRC_BIN" -C "$REPO7" gc --json --bogus
+assert_json_err_128 "G7c: gc --json --older-than bogus" "$SRC_BIN" -C "$REPO7" gc --json --older-than bogus
+assert_json_err_128 "G7c: gc --older-than=bogus --json" "$SRC_BIN" -C "$REPO7" gc --older-than=bogus --json
+assert_plain_err_128 "G7c: gc --older-than missing value" "$SRC_BIN" -C "$REPO7" gc --older-than
+assert_json_err_128 "G7c: attic bogus --json" "$SRC_BIN" -C "$REPO7" attic bogus --json
+assert_json_err_128 "G7c: attic drop --json nonexistent" "$SRC_BIN" -C "$REPO7" attic drop --json nonexistent
+assert_json_err_128 "G7c: attic restore --json nonexistent" "$SRC_BIN" -C "$REPO7" attic restore --json nonexistent "$TMP_ROOT/wt7_noexist"
+assert_json_err_128 "G7c: gc outside git repo" "$SRC_BIN" -C "$TMP_ROOT" gc --json
 
 pass "07 integrity tamper walls, path traversal rejection, and CLI errors"
 
@@ -893,12 +893,12 @@ printf "untracked cfg note\n" > "$WT8A/note.txt"
 git -C "$WT8A" status --porcelain=v1 --untracked-files=all > "$TMP_ROOT/wt8a_status.txt"
 set_tree_mtime_ago "$WT8A" 172800
 
-G8A_GC="$("$CLEFT_BIN" -C "$REPO8A" gc --attic --older-than 0 --json)"
+G8A_GC="$("$SRC_BIN" -C "$REPO8A" gc --attic --older-than 0 --json)"
 ATTIC8A_ID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["attic_removed"]==1, d; print(d["worktrees"][0]["attic_id"])' "$G8A_GC")"
 [ ! -e "$WT8A" ] || fail "8a: worktree should be removed into attic"
 
 WT8A_RESTORED="$TMP_ROOT/wt8a_restored"
-G8A_RES="$("$CLEFT_BIN" -C "$REPO8A" attic restore --json "$ATTIC8A_ID" "$WT8A_RESTORED")"
+G8A_RES="$("$SRC_BIN" -C "$REPO8A" attic restore --json "$ATTIC8A_ID" "$WT8A_RESTORED")"
 python3 - "$G8A_RES" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -937,7 +937,7 @@ WT8B_REBASE_ADMIN="$(git -C "$WT8B_REBASE" rev-parse --absolute-git-dir)"
 git -C "$WT8B_REBASE" rev-parse HEAD > "$WT8B_REBASE_ADMIN/REBASE_HEAD"
 set_tree_mtime_ago "$WT8B_REBASE" 172800
 
-G8B_GC="$("$CLEFT_BIN" -C "$REPO8B" gc --attic --older-than 0 --json)"
+G8B_GC="$("$SRC_BIN" -C "$REPO8B" gc --attic --older-than 0 --json)"
 python3 - "$G8B_GC" "$WT8B_CONF" "$WT8B_REBASE" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -952,7 +952,7 @@ PY
 [ -d "$WT8B_CONF" ] || fail "8b: conflicted worktree was deleted"
 grep -q "<<<<<<<" "$WT8B_CONF/conflict.txt" || fail "8b: conflict markers lost"
 [ -d "$WT8B_REBASE" ] || fail "8b: in-progress rebase worktree was deleted"
-[ ! -d "$REPO8B/.git/cleft-attic" ] || [ -z "$(ls -A "$REPO8B/.git/cleft-attic" 2>/dev/null)" ] || fail "8b: attic snapshot must not be created for conflict/in-progress worktrees"
+[ ! -d "$REPO8B/.git/source-attic" ] || [ -z "$(ls -A "$REPO8B/.git/source-attic" 2>/dev/null)" ] || fail "8b: attic snapshot must not be created for conflict/in-progress worktrees"
 
 # 8c: Dirty submodule and untracked nested git repo must NEVER be deleted even with --attic
 REPO8C_SUB="$TMP_ROOT/repo8c_sub"
@@ -981,7 +981,7 @@ git init -q -b main "$WT8C_NESTED/nested_repo"
 printf "precious nested repo file\n" > "$WT8C_NESTED/nested_repo/data.txt"
 set_tree_mtime_ago "$WT8C_NESTED" 172800
 
-G8C_GC="$("$CLEFT_BIN" -C "$REPO8C" gc --attic --older-than 0 --json)"
+G8C_GC="$("$SRC_BIN" -C "$REPO8C" gc --attic --older-than 0 --json)"
 python3 - "$G8C_GC" "$WT8C_SUB" "$WT8C_NESTED" <<'PY'
 import json, os, sys
 d = json.loads(sys.argv[1])
@@ -995,7 +995,7 @@ assert by_path[wn]["action"] == "kept" and by_path[wn]["reason"] == "dirty_submo
 PY
 assert_eq "$(cat "$WT8C_SUB/libs/sub/sub.txt")" "precious dirty submodule change" "8c: dirty submodule file intact"
 assert_eq "$(cat "$WT8C_NESTED/nested_repo/data.txt")" "precious nested repo file" "8c: nested git repo file intact"
-[ ! -d "$REPO8C/.git/cleft-attic" ] || [ -z "$(ls -A "$REPO8C/.git/cleft-attic" 2>/dev/null)" ] || fail "8c: attic snapshot must not be created for dirty submodule"
+[ ! -d "$REPO8C/.git/source-attic" ] || [ -z "$(ls -A "$REPO8C/.git/source-attic" 2>/dev/null)" ] || fail "8c: attic snapshot must not be created for dirty submodule"
 
 # 8d: Failed attic restore rolls back created worktree AND brand-new -b branch cleanly
 REPO8D="$TMP_ROOT/repo8d"
@@ -1010,23 +1010,23 @@ printf "staged change\n" > "$WT8D/f.txt"
 git -C "$WT8D" add f.txt
 set_tree_mtime_ago "$WT8D" 172800
 
-G8D_GC="$("$CLEFT_BIN" -C "$REPO8D" gc --attic --older-than 0 --json)"
+G8D_GC="$("$SRC_BIN" -C "$REPO8D" gc --attic --older-than 0 --json)"
 SNAP8D_ID="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["attic_removed"]==1; print(d["worktrees"][0]["attic_id"])' "$G8D_GC")"
-SNAP8D_DIR="$REPO8D/.git/cleft-attic/$SNAP8D_ID"
+SNAP8D_DIR="$REPO8D/.git/source-attic/$SNAP8D_ID"
 git -C "$REPO8D" branch -D feat-rollback >/dev/null
 
 printf '#!/bin/sh\nexit 7\n' > "$REPO8D/.git/hooks/post-checkout"
 chmod +x "$REPO8D/.git/hooks/post-checkout"
-assert_json_err_128 "8d: failed checkout hook" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
+assert_json_err_128 "8d: failed checkout hook" "$SRC_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
 [ ! -e "$WT8D" ] || fail "8d: hook failure left a partial restore"
 [ -z "$(git -C "$REPO8D" branch --list feat-rollback)" ] || fail "8d: hook failure left a new branch"
 printf '#!/bin/sh\ngit update-index --assume-unchanged f.txt\necho local > f.txt\nexit 7\n' > "$REPO8D/.git/hooks/post-checkout"
-assert_json_err_128 "8d: hook modified checkout" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
+assert_json_err_128 "8d: hook modified checkout" "$SRC_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
 assert_eq "$(cat "$WT8D/f.txt")" local "8d: hook edits were deleted"
 git -C "$REPO8D" worktree remove -f "$WT8D"
 git -C "$REPO8D" branch -D feat-rollback >/dev/null
 printf '#!/bin/sh\ngit -c core.hooksPath=/dev/null switch -q --detach\necho moved > f.txt\ngit commit -qam moved\n' > "$REPO8D/.git/hooks/post-checkout"
-assert_json_err_128 "8d: hook committed changes" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
+assert_json_err_128 "8d: hook committed changes" "$SRC_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID"
 assert_eq "$(git -C "$WT8D" show HEAD:f.txt)" moved "8d: detached hook commit lost"
 git -C "$REPO8D" worktree remove "$WT8D"
 git -C "$REPO8D" branch -D feat-rollback >/dev/null
@@ -1051,7 +1051,7 @@ open(meta_p, "w").write(json.dumps(meta) + "\n")
 PY
 
 WT8D_FAIL="$TMP_ROOT/wt8d_fail"
-assert_json_err_128 "8d: failed apply restore" "$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID" "$WT8D_FAIL"
+assert_json_err_128 "8d: failed apply restore" "$SRC_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID" "$WT8D_FAIL"
 [ ! -e "$WT8D_FAIL" ] || fail "8d: failed restore left destination directory behind"
 ! git -C "$REPO8D" worktree list --porcelain | grep -q "wt8d_fail" || fail "8d: failed restore left stale worktree registration"
 ! git -C "$REPO8D" show-ref --verify --quiet refs/heads/feat-rollback || fail "8d: failed restore left newly created -b branch behind"
@@ -1059,18 +1059,18 @@ assert_json_err_128 "8d: failed apply restore" "$CLEFT_BIN" -C "$REPO8D" attic r
 cp "$TMP_ROOT/staged8d.orig" "$SNAP8D_DIR/staged.patch"
 cp "$TMP_ROOT/manifest8d.orig" "$SNAP8D_DIR/manifest.sha256"
 cp "$TMP_ROOT/meta8d.orig" "$SNAP8D_DIR/meta.json"
-"$CLEFT_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID" "$WT8D_FAIL" >/dev/null
+"$SRC_BIN" -C "$REPO8D" attic restore --json "$SNAP8D_ID" "$WT8D_FAIL" >/dev/null
 assert_eq "$(cat "$WT8D_FAIL/f.txt")" "staged change" "8d: retry restore succeeded after rollback"
 
 rc=0
-"$CLEFT_BIN" -C >/dev/null 2>&1 || rc=$?
+"$SRC_BIN" -C >/dev/null 2>&1 || rc=$?
 assert_eq "$rc" "129" "missing -C directory"
-assert_plain_err_128 "missing attic subcommand" "$CLEFT_BIN" attic
-assert_json_err_128 "missing snapshot id" "$CLEFT_BIN" -C "$REPO8D" attic drop --json
+assert_plain_err_128 "missing attic subcommand" "$SRC_BIN" attic
+assert_json_err_128 "missing snapshot id" "$SRC_BIN" -C "$REPO8D" attic drop --json
 pass "08 adversarial regression walls: config-proof patches, conflict/in-progress/submodule safety, restore rollback, and CLI errors"
 
 printf "\nAll %d gc/attic wall test groups passed.\n" "$PASSED"
 
-python3 -B "$(dirname "$0")/test_fetch.py" "$CLEFT_BIN"
-bash "$(dirname "$0")/test_switch.sh" "$CLEFT_BIN"
-python3 -B "$(dirname "$0")/test_status.py" "$CLEFT_BIN"
+python3 -B "$(dirname "$0")/test_fetch.py" "$SRC_BIN"
+bash "$(dirname "$0")/test_switch.sh" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_status.py" "$SRC_BIN"

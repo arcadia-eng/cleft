@@ -1,9 +1,9 @@
-#ifndef CLEFT_INFLATE_H
-#define CLEFT_INFLATE_H
+#ifndef SOURCE_INFLATE_H
+#define SOURCE_INFLATE_H
 
-#include "cleft.h"
+#include "source.h"
 
-int cleft_zlib_inflate(
+int source_zlib_inflate(
     const uint8_t *src,
     size_t src_len,
     uint8_t **out_buf,
@@ -12,8 +12,8 @@ int cleft_zlib_inflate(
     size_t *consumed_out
 );
 
-int cleft_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap);
+int source_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap);
 
-int cleft_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, size_t max_out, size_t *out_len);
+int source_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst, size_t max_out, size_t *out_len);
 
 #endif

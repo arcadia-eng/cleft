@@ -276,7 +276,7 @@ def benchmark(repo, commit, tools, runs, scratch, rng, workers=1):
             else:
                 failures[tool.name].append({"round": round_no, "error": err})
 
-    cleft_walls = [m["wall_s"] for m in results["cleft"]]
+    src_walls = [m["wall_s"] for m in results["src"]]
     git_walls = [m["wall_s"] for m in results["git"]]
     git_median = statistics.median(git_walls) if git_walls else None
     rows = {}
@@ -293,15 +293,15 @@ def benchmark(repo, commit, tools, runs, scratch, rng, workers=1):
             row["speedup_vs_git"] = (
                 None if git_median is None else git_median / row["wall_s"]["median"]
             )
-            row["mwu_p_vs_cleft"] = (
-                None if name == "cleft" or not cleft_walls else
-                mann_whitney_u_p(cleft_walls, [m["wall_s"] for m in samples])
+            row["mwu_p_vs_src"] = (
+                None if name == "src" or not src_walls else
+                mann_whitney_u_p(src_walls, [m["wall_s"] for m in samples])
             )
         else:
             for metric in METRICS:
                 row[metric] = None
             row["speedup_vs_git"] = None
-            row["mwu_p_vs_cleft"] = None
+            row["mwu_p_vs_src"] = None
         rows[name] = row
     return {"commit": commit, "tools": rows, "warmup": warmups, "round_order": orders}
 
@@ -311,13 +311,13 @@ def markdown(report):
         "# Worktree benchmark",
         "",
         f"- Host: {report['host']}, {report['platform']} ({report['cpu_count']} CPUs)",
-        f"- Git: {report['git_version']}; cleft: {report['cleft_version']}",
+        f"- Git: {report['git_version']}; src: {report['src_version']}",
         f"- Filesystem: {report['filesystem']}; CoW supported: {report['cow_supported']}",
         f"- Source HEAD: {report['source_head']} ({report['tracked_files']} tracked paths)",
         f"- Schedule: one warmup, {report['runs']} timed rounds, seed {report['seed']}",
         "",
         "Disk is the synced filesystem used-block delta for creation, before first status.",
-        "The p-value compares creation time with cleft (two-sided Mann-Whitney U, unadjusted).",
+        "The p-value compares creation time with src (two-sided Mann-Whitney U, unadjusted).",
         "Speedup is Git median divided by tool median. Swarm wall time is per batch.",
     ]
 
@@ -328,7 +328,7 @@ def markdown(report):
             "",
             f"## {title}",
             "",
-            f"| Tool |{pass_hdr} Wall median (s) | IQR (s) | p95 (s) | Speedup vs Git | p vs cleft | Status (ms) | Add+Status (s) | Index (MiB) | Disk (MiB) |",
+            f"| Tool |{pass_hdr} Wall median (s) | IQR (s) | p95 (s) | Speedup vs Git | p vs src | Status (ms) | Add+Status (s) | Index (MiB) | Disk (MiB) |",
             f"| --- |{pass_sep} ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for name, row in batch["tools"].items():
@@ -337,7 +337,7 @@ def markdown(report):
             if wall is None:
                 lines.append(f"| {name} |{pass_cell} FAIL | - | - | - | - | - | - | - | - |")
                 continue
-            p = row["mwu_p_vs_cleft"]
+            p = row["mwu_p_vs_src"]
             p_display = "-" if p is None else f"{p:.4g}"
             sp = row["speedup_vs_git"]
             sp_display = "-" if sp is None else f"{sp:.2f}x"
@@ -378,7 +378,7 @@ def swarm_counts(value):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Run interleaved detached worktree benchmarks")
-    parser.add_argument("--cleft", default="./cleft", help="Path to cleft")
+    parser.add_argument("--src", default="./bin/src", help="Path to src")
     for name in COMPETITORS:
         project = "Roasbeef/git-cow" if name == "git-cow" else name
         parser.add_argument(f"--{name}", metavar="BIN", help=f"Path to {project}")
@@ -390,10 +390,10 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=0, help="Tool order seed (default: 0)")
     parser.add_argument("--synthetic", type=positive, default=8000, help="File count without --repo")
     parser.add_argument("--scratch", type=Path, help="Parent directory on the benchmark filesystem")
-    parser.add_argument("--cleft-hash", action="store_true",
-                        help="Also benchmark cleft with --verify=hash (apples-to-apples with hash-verifying tools)")
+    parser.add_argument("--src-hash", action="store_true",
+                        help="Also benchmark src with --verify=hash to compare tools that check file hashes")
     parser.add_argument("--include-copy-fallback", action="store_true",
-                        help="Also test cleft's copy path when CoW is unavailable")
+                        help="Also test src's copy path when CoW is unavailable")
     parser.add_argument("--swarm", type=swarm_counts, default=[], help="Worker counts, e.g. 4,8,16")
     parser.add_argument("--markdown-out", type=Path, help="Write the Markdown tables to this file")
     parser.add_argument("--json-out", type=Path, help="Write the full report to this file")
@@ -413,10 +413,10 @@ def executable(name):
 def select_tools(args, env):
     tools = [
         Tool("git", (executable("git"), "worktree", "add", "-q"), env),
-        Tool("cleft", (executable(args.cleft), "add", "-q"), env),
+        Tool("src", (executable(args.src), "add", "-q"), env),
     ]
-    if args.cleft_hash:
-        tools.append(Tool("cleft-hash", (executable(args.cleft), "add", "-q", "--verify=hash"), env))
+    if args.src_hash:
+        tools.append(Tool("src-hash", (executable(args.src), "add", "-q", "--verify=hash"), env))
     for name, subcommand in COMPETITORS.items():
         binary = getattr(args, name.replace("-", "_"))
         if binary is None and args.auto_competitors:
@@ -445,7 +445,7 @@ def make_report(args, scratch, env, tools):
     repo = prepare_repo(args, scratch, env)
     doc = json.loads(run_cmd([tools[1].command[0], "doctor", "--json"], cwd=repo, env=env).stdout)
     if args.include_copy_fallback and not doc["cow_supported"]:
-        tools.append(Tool("cleft-copy", tools[1].command, {**env, "CLEFT_ALLOW_COPY_FALLBACK": "1"}))
+        tools.append(Tool("src-copy", tools[1].command, {**env, "SOURCE_ALLOW_COPY_FALLBACK": "1"}))
 
     commits = {rev: git_output(repo, env, "rev-parse", "--verify", "--end-of-options", rev + "^{commit}")
                for rev in args.revs}
@@ -455,7 +455,7 @@ def make_report(args, scratch, env, tools):
         "cpu_count": os.cpu_count(),
         "filesystem": doc["filesystem"],
         "cow_supported": doc["cow_supported"],
-        "cleft_version": doc["version"],
+        "src_version": doc["version"],
         "git_version": git_output(repo, env, "--version"),
         "source_head": git_output(repo, env, "rev-parse", "HEAD"),
         "tracked_files": git_output(repo, env, "ls-files", "-z").count("\0"),
@@ -489,11 +489,11 @@ def write_report(path, data):
 def main():
     args = parse_args()
     env = dict(os.environ)
-    env.pop("CLEFT_ALLOW_COPY_FALLBACK", None)
+    env.pop("SOURCE_ALLOW_COPY_FALLBACK", None)
     if args.scratch:
         args.scratch.mkdir(parents=True, exist_ok=True)
     tools = select_tools(args, env)
-    with tempfile.TemporaryDirectory(prefix="cleft-bench-", dir=args.scratch) as root:
+    with tempfile.TemporaryDirectory(prefix="source-bench-", dir=args.scratch) as root:
         report = make_report(args, Path(root).resolve(), env, tools)
     rendered = markdown(report)
     if args.markdown_out:

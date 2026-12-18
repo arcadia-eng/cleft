@@ -6,7 +6,7 @@ name=$(printf '%s\n' "$request" | jq -er '.name | strings | select(test("^[A-Za-
 cwd=$(printf '%s\n' "$request" | jq -er '.cwd | strings | select(startswith("/") and (test("[\r\n]") | not))')
 repo=$(git -C "$cwd" rev-parse --show-toplevel)
 repo=$(CDPATH= cd -- "$repo" && pwd -P)
-parent=$repo/.cleft-worktrees
+parent=$repo/.source-worktrees
 if [ -L "$parent" ]; then
     printf '%s\n' "Refusing symlinked worktree directory: $parent" >&2
     exit 1
@@ -19,5 +19,5 @@ if [ -e "$path" ] || [ -L "$path" ]; then
 fi
 
 cd -- "$repo"
-cleft add --detach -- "$path" HEAD >&2
+src add --detach -- "$path" HEAD >&2
 printf '%s\n' "$path"

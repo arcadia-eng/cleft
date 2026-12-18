@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 
-cleft = Path(sys.argv[1]).resolve()
+src = Path(sys.argv[1]).resolve()
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
             )
 
         def compare(*args):
-            actual = run(cleft, *args)
+            actual = run(src, *args)
             expected = run("git", *args)
             assert actual == expected, (args, actual, expected)
 
@@ -38,22 +38,22 @@ def main():
         included.write_text("[status]\nshowUntrackedFiles = normal\n")
         run("git", "config", f"includeIf.gitdir:{included.parent.resolve()}.path", included.name)
         compare("status", "--porcelain")
-        assert run(cleft, "diff", no_git=True) == b""
+        assert run(src, "diff", no_git=True) == b""
         for text in ("after", "before", "after"):
             tracked.write_text(text + "\n")
             expected = b"" if text == "before" else b" M tracked\n"
-            assert run(cleft, "status", "--porcelain", no_git=True) == expected
-        assert run(cleft, "diff", "--name-only", no_git=True) == b"tracked\n"
+            assert run(src, "status", "--porcelain", no_git=True) == expected
+        assert run(src, "diff", "--name-only", no_git=True) == b"tracked\n"
         run("git", "add", "tracked")
-        assert run(cleft, "status", "--porcelain", no_git=True) == b"M  tracked\n"
-        assert run(cleft, "diff", "--name-only", no_git=True) == b""
+        assert run(src, "status", "--porcelain", no_git=True) == b"M  tracked\n"
+        assert run(src, "diff", "--name-only", no_git=True) == b""
         tracked.write_text("again\n")
-        assert run(cleft, "status", "--porcelain", no_git=True) == b"MM tracked\n"
+        assert run(src, "status", "--porcelain", no_git=True) == b"MM tracked\n"
         run("git", "reset", "-q", "HEAD", "--", "tracked")
         second = root / "second"
         second.unlink()
         tracked.write_text("other\n")
-        assert run(cleft, "diff", "--name-only", no_git=True) == b"second\ntracked\n"
+        assert run(src, "diff", "--name-only", no_git=True) == b"second\ntracked\n"
         order = root / ".git" / "order"
         order.write_text("tracked\n")
         run("git", "config", "diff.orderFile", str(order))
@@ -61,18 +61,18 @@ def main():
         run("git", "config", "--unset", "diff.orderFile")
         compare("status", "--porcelain")
         second.write_text("keep\n")
-        assert run(cleft, "diff", "--name-only", no_git=True) == b"tracked\n"
+        assert run(src, "diff", "--name-only", no_git=True) == b"tracked\n"
         compare("diff")
         compare("diff", "--name-only")
         compare("diff", "--stat")
         (root / "new").touch()
-        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
+        assert run(src, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
         included.write_text("[status]\nshowUntrackedFiles = no\n")
-        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n"
+        assert run(src, "status", "--porcelain", no_git=True) == b" M tracked\n"
         compare("status", "--porcelain")
         compare("status", "--porcelain", "-uall")
         run("git", "config", "status.showUntrackedFiles", "normal")
-        assert run(cleft, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
+        assert run(src, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
         (root / ".gitignore").write_text("new\n")
         compare("status", "--porcelain")
         (root / "dir").mkdir()
@@ -88,7 +88,7 @@ def main():
         compare("status", "--porcelain")
         compare("diff", "--cached")
         compare("diff")
-        assert any(row.get("from") == "second" for row in json.loads(run(cleft, "status", "--json")))
+        assert any(row.get("from") == "second" for row in json.loads(run(src, "status", "--json")))
 
 
 if __name__ == "__main__":
