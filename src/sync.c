@@ -140,6 +140,8 @@ static int connect_helper(void) {
         return -1;
     child = fork();
     if (!child) {
+        if (setpgid(0, 0))
+            _exit(1);
         dup2(pair[1], 0);
         dup2(pair[1], 1);
         close(pair[0]);
@@ -162,6 +164,8 @@ static int connect_helper(void) {
                    !strncmp(url, "https:", 6) ? "remote-https" : "remote-http", remote, url, (char *)NULL);
         _exit(127);
     }
+    if (child > 0)
+        setpgid(child, child);
     close(pair[1]);
     stream = pair[0];
     if (child < 0 || fcntl(stream, F_SETFL, O_NONBLOCK))
@@ -275,7 +279,8 @@ static void disconnect_helper(void) {
         close(stream);
     stream = -1;
     if (child > 0) {
-        kill(child, SIGKILL);
+        if (kill(-child, SIGKILL))
+            kill(child, SIGKILL);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
             continue;
         child = 0;
@@ -292,18 +297,26 @@ static int check_tip(const Query *q, char *oid) {
     }
     return ERROR;
 }
-static void serve(int listener, const char *dir, const char *path) {
-    struct pollfd p = {listener, POLLIN, 0};
+static void serve(int listener, const char *dir, const char *path,
+                  const struct stat *bound, source_wait *wait_ready) {
     int guard = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (guard < 0)
         _exit(1);
     int timeout = 120000;
     for (;;) {
-        if (poll(&p, 1, timeout) <= 0) {
+        int ready = wait_ready(listener, path, bound, NULL, timeout, stream);
+        if (ready < 0) {
+            disconnect_helper();
+            timeout = 0;
+            continue;
+        }
+        if (!ready) {
             if (flock(guard, LOCK_EX))
                 break;
-            if (poll(&p, 1, 0) <= 0) {
-                unlink(path);
+            if (!wait_ready(listener, path, bound, NULL, 0, -1)) {
+                struct stat st;
+                if (!lstat(path, &st) && st.st_dev == bound->st_dev && st.st_ino == bound->st_ino)
+                    unlink(path);
                 break;
             }
             flock(guard, LOCK_UN);
@@ -459,12 +472,15 @@ static bool fetched_oid(char *oid) {
     return valid_oid(oid) && present(oid, IGNORE_TRACKING);
 }
 static int update(Result *r, const char *key) {
-    r->outcome = broker(key, r->oid);
-    if (r->outcome == ERROR) {
-        if (!no_write && lock_head() && source_write_file_atomic(head, "", 0, 0666))
-            perror(head);
-        return 1;
+    if (!no_write) {
+        if (!lock_head() || source_write_file_atomic(head, "", 0, 0666))
+            return 1;
+        close(head_fd);
+        head_fd = -1;
     }
+    r->outcome = broker(key, r->oid);
+    if (r->outcome == ERROR)
+        return 1;
     if (r->outcome == DELEGATE)
         return 0;
     if (present(r->oid, CHECK_TRACKING))
@@ -839,6 +855,9 @@ static int run(int argc, char **argv) {
             ref = a;
     }
     fetch_args[out] = NULL;
+    if (source_repo_env() || source_repo_discover(NULL, &repo))
+        return delegate();
+    head = str("%s/FETCH_HEAD", repo.git_dir);
     if (getenv("GIT_CONFIG") || unsupported || count != 2 || strpbrk(remote, "/:@ \t\n"))
         return delegate();
     query.short_name = strncmp(ref, "refs/heads/", 11) != 0;
@@ -850,13 +869,12 @@ static int run(int argc, char **argv) {
         return delegate();
     if (*ref == '+' || strlen(ref) >= sizeof(query.branch) || strstr(ref, "./") ||
         !source_refs_is_valid_branch_name(ref) || !source_refs_is_valid_branch_name(remote) ||
-        source_repo_env() || getenv("GIT_OBJECT_DIRECTORY") || source_repo_discover(NULL, &repo))
+        getenv("GIT_OBJECT_DIRECTORY"))
         return delegate();
     strcpy(query.branch, ref);
     tracking = str("refs/remotes/%s/%s", remote, ref);
     if (source_read_symref_joined(repo.common_dir, tracking, NULL, 0))
         return delegate();
-    head = str("%s/FETCH_HEAD", repo.git_dir);
     signal(SIGPIPE, SIG_IGN);
     return coordinate(repo.common_dir);
 }
