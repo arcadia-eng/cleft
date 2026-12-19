@@ -310,6 +310,9 @@ git -C "$REPO" config core.hooksPath .custom-hooks
 (cd "$REPO" && "$SRC_BIN" add -q -d "$TMP_ROOT/wt_hook" HEAD)
 [ -f "$HOOK_LOG" ] || fail "post-checkout hook did not run"
 grep -q "$(git -C "$REPO" rev-parse HEAD) 1" "$HOOK_LOG" || fail "post-checkout hook args mismatch"
+rm "$HOOK_LOG"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0= "$SRC_BIN" -C "$REPO" add -q -d "$TMP_ROOT/wt_hook_empty" HEAD
+[ ! -e "$HOOK_LOG" ] || fail "empty hooksPath ran the superseded hook"
 git -C "$REPO" config --unset core.hooksPath
 rm -rf "$REPO/.custom-hooks"
 pass "16 post-checkout hook with relative core.hooksPath"
@@ -1646,6 +1649,12 @@ set +e
 RC_R54_HOLD=$?
 set -e
 assert_eq "$RC_R54_HOLD" "128" "alias-holder must refuse -B release when stable->release is checked out"
+git -C "$TMP_ROOT/wt_r54_hold" symbolic-ref refs/worktree/current refs/heads/release
+git -C "$TMP_ROOT/wt_r54_hold" symbolic-ref HEAD refs/worktree/current
+RC_R54_HOLD=0
+"$SRC_BIN" -C "$REPO_R54" add -q -B release "$TMP_ROOT/wt_r54_fail" HEAD 2>/dev/null || RC_R54_HOLD=$?
+assert_eq "$RC_R54_HOLD" "128" "linked worktree symref must block -B release"
+assert_eq "$(git -C "$REPO_R54" rev-parse release)" "$(git -C "$REPO_R54" rev-parse HEAD~1)" "held branch moved"
 git -C "$REPO_R54" worktree remove --force "$TMP_ROOT/wt_r54_hold"
 
 "$SRC_BIN" -C "$REPO_R54" add -q -B stable "$TMP_ROOT/wt_r54_reset" HEAD
