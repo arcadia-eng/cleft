@@ -60,7 +60,7 @@ The index records each path's staged blob and file metadata. A copy-on-write clo
 | `src list`, `lock`, `unlock`, `move`, `remove` or `repair` | Git runs the corresponding worktree command. |
 | `src prune` | Source runs Git's prune and checks for stale `initializing` registrations with missing directories. |
 | [Fetch](fast-fetch.md#check-the-reply-against-local-objects) | Source can verify an unchanged tip. Git transfers new objects and updates refs. |
-| [Status and diff](live-status-and-diff.md#where-the-work-scales-with-changes) | Source tracks dirty paths. Git seeds the snapshot and computes patches. |
+| [Status and diff](live-status-and-diff.md#where-the-work-scales-with-changes) | Source tracks dirty paths. Git seeds the snapshot and formats patches outside the native limits. |
 | [Switch](cow-switch.md#compare-the-two-trees) | Source compares two commit trees. Git handles other switch modes and checkout conflicts. |
 
 Use Git for merge semantics, conflict resolution, rebases, commits, pushes and pack maintenance. `src gc` manages worktrees. It does not replace `git gc`.

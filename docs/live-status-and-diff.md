@@ -28,7 +28,7 @@ Use `src diff --cached` for staged changes. Source passes that request to Git. I
 
 ## What the first call reads
 
-`serve` in `src/status.c` starts the filesystem monitor before it takes a snapshot. This order lets it collect events during the initial scan.
+`serve_status` in `src/status.c` starts the filesystem monitor before it takes a snapshot. This order lets it collect events during the initial scan.
 
 1. Source checks the repository root and records file metadata for the index, `HEAD`, branch ref, packed refs, configuration and ignore files.
 2. It reads the index and builds a table of tracked paths and parent directories. It records tracked files with more than one hard link.
@@ -67,7 +67,11 @@ Source then processes up to four batches. Each pass flushes the monitor, takes t
 
 ## Where the work scales with changes
 
-For a stable snapshot, status walks the dirty paths. Diff walks a separate list of tracked paths with unstaged changes. If the list is empty, Source skips `git diff`. Otherwise Source runs `git --literal-pathspecs diff` with `--` before the changed names. Git computes the patch.
+For a stable snapshot, status walks the dirty paths. Diff walks a separate list of tracked paths with unstaged changes. If the list is empty, Source skips `git diff`.
+
+When you pipe or redirect plain `src diff`, the monitor can format small text changes without starting Git. It compares each working file with its indexed blob. It handles up to 16 files, 256 KiB and 4,096 lines per side, and 64 inserted or deleted lines per file.
+
+For terminal output, custom formatting, ambiguous edits or unsupported files, the client runs `git --no-optional-locks --literal-pathspecs diff` with `--` before the changed names. The monitor stays available.
 
 This is the O(changed) part of each request. The initial scan and rebuilds still visit the index. Source also reads changed file contents, rechecks hardlinks and sorts the dirty list when its membership or status changes. Git's patch cost depends on the files.
 

@@ -7,6 +7,7 @@
 #include "config.h"
 #include "hash.h"
 #include "index.h"
+#include "tree.h"
 #include "util.h"
 #include "worktree.h"
 #include <errno.h>
@@ -44,7 +45,7 @@ struct Path {
 static Path **table, **dirty, *modified;
 static Path *links;
 static char untracked;
-static bool ordered, default_order;
+static bool ordered, default_order, native_diff;
 static size_t buckets, count, capacity;
 static source_arena arena = {.default_block_size = 65536};
 
@@ -172,6 +173,8 @@ static bool raw_attributes(const char *path) {
     if (!S_ISREG(st.st_mode) || source_read_entire_file(path, &data, &len))
         return false;
     const char *text = (const char *)data;
+    if (strstr(text, "diff") || strstr(text, "binary") || source_attr_blob_rules(data, len, false))
+        native_diff = false;
     bool ok = !memchr(data, 0, len) && !strstr(text, "working-tree-encoding") &&
               !strstr(text, "filter=") && !strstr(text, "eol=");
     free(data);
@@ -202,6 +205,24 @@ static bool remember_origin(const char *origin, const char *key, const char *val
     return !source_path_dirname(path, dir, sizeof(dir)) && remember_config_path(dir, value);
 }
 
+static bool default_patch_option(const char *key, const char *value) {
+    if (!strncmp(key, "diff.", 5)) {
+        if (!strcmp(key, "diff.algorithm"))
+            return value && (source_str_eq_ci(value, "default") || source_str_eq_ci(value, "myers"));
+        static const char *const moved[] = {"no", "default", "plain", "blocks", "zebra", "dimmed-zebra"};
+        return !strcmp(key, "diff.colormoved") && value &&
+               source_str_index(value, moved, sizeof(moved) / sizeof(*moved), true) >= 0;
+    }
+    if (!strcmp(key, "color.ui") || !strcmp(key, "color.diff"))
+        return value && (source_str_eq_ci(value, "auto") || source_str_eq_ci(value, "never") ||
+                         !source_parse_git_bool(value, false));
+    if (!strcmp(key, "core.abbrev"))
+        return value && source_str_eq_ci(value, "auto");
+    if (!strcmp(key, "core.quotepath"))
+        return source_config_parse_bool(value, false);
+    return true;
+}
+
 static bool parse_config(source_buf *list) {
     source_config_init(&cfg);
     untracked = 'm';
@@ -214,6 +235,8 @@ static bool parse_config(source_buf *list) {
         char *key = source_config_next(list, &i, &origin, &value, NULL);
         if (!key || !remember_origin(origin, key, value))
             return false;
+        if (!default_patch_option(key, value))
+            native_diff = false;
         if (!strcmp(key, "core.filemode"))
             cfg.file_mode = source_config_parse_bool(value, true);
         else if (!strcmp(key, "core.sparsecheckout"))
@@ -288,6 +311,7 @@ static void track_links(Path *p, const struct stat *st) {
 static bool snapshot(void) {
     clear_snapshot();
     stamps = NULL;
+    native_diff = true;
     if (source_repo_discover(NULL, &repo) || strcmp(repo.top_level, root))
         return false;
     const char *index_path = remember(repo.git_dir, "index");
@@ -437,7 +461,29 @@ static int compare(const void *a, const void *b) {
     return strcmp(p->name, q->name);
 }
 
+static bool patch(source_buf *out) {
+    enum { MAX_FILES = 16 };
+    Path *paths[MAX_FILES];
+    const source_index_entry *entries[MAX_FILES];
+    size_t n = 0;
+    for (Path *p = modified; p; p = p->modified) {
+        if (n == MAX_FILES || p->y != 'M' || !p->entry)
+            return false;
+        paths[n++] = p;
+    }
+    qsort(paths, n, sizeof(*paths), compare);
+    for (size_t i = 0; i < n; i++)
+        entries[i] = paths[i]->entry;
+    return source_diff_patch(out, repo.common_dir, cfg.hash_alg, entries, n);
+}
+
 static bool render(char mode, source_buf *out) {
+    if (mode == 'u') {
+        if (!modified || (native_diff && patch(out)))
+            return true;
+        source_buf_reset(out);
+        mode = 'd';
+    }
     bool names = mode == 'l';
     if (names && modified && modified->modified && !default_order)
         return false;
@@ -631,7 +677,7 @@ static bool query(char mode, source_buf *out) {
     source_oid key;
     source_hash_ctx hash;
     source_hash_init(&hash, SOURCE_HASH_SHA256, false);
-    const char *identity[] = {"status-v3", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
+    const char *identity[] = {"status-v4", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
                               getenv("GIT_CONFIG_NOSYSTEM")};
     for (size_t i = 0; i < sizeof(identity) / sizeof(*identity); i++) {
         const char *s = identity[i] ? identity[i] : "";
@@ -650,9 +696,10 @@ static bool query(char mode, source_buf *out) {
         return false;
     size_t n;
     bool ok = send(fd, &mode, 1, MSG_NOSIGNAL) == 1 &&
-         recv(fd, &n, sizeof(n), MSG_WAITALL) == sizeof(n) && n < 67108864 &&
-         (!n || (!source_buf_reserve(out, n) && recv(fd, out->data, n, MSG_WAITALL) == (ssize_t)n &&
-                 !out->data[n - 1]));
+              recv(fd, &n, sizeof(n), MSG_WAITALL) == sizeof(n) && n < 67108864;
+    if (ok && n)
+        ok = !source_buf_reserve(out, n) && recv(fd, out->data, n, MSG_WAITALL) == (ssize_t)n &&
+             (!out->data[n - 1] || (mode == 'u' && out->data[n - 1] == '\n'));
     close(fd);
     if (ok)
         out->len = n;
@@ -731,8 +778,9 @@ static int run_diff(char **args, source_buf *out) {
 }
 
 static bool safe_config(void) {
-    if (getenv("GIT_CONFIG") || getenv("GIT_CONFIG_GLOBAL") || getenv("GIT_CONFIG_SYSTEM") ||
-        getenv("GIT_CONFIG_PARAMETERS"))
+    if (getenv("GIT_OBJECT_DIRECTORY") || getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES") ||
+        getenv("GIT_ATTR_SOURCE") || getenv("GIT_CONFIG") || getenv("GIT_CONFIG_GLOBAL") ||
+        getenv("GIT_CONFIG_SYSTEM") || getenv("GIT_CONFIG_PARAMETERS"))
         return false;
     const char *count_env = getenv("GIT_CONFIG_COUNT");
     if (!count_env)
@@ -770,6 +818,9 @@ int main(int argc, char **argv) {
     args[-1] = "git";
     bool diff = !strcmp(*args, "diff"), json = false, fast = true;
     char mode = diff ? 'd' : 0;
+    if (diff && !args[1] && !isatty(STDOUT_FILENO) && !getenv("GIT_EXTERNAL_DIFF") &&
+        !getenv("GIT_DIFF_OPTS") && !getenv("GIT_PAGER_IN_USE"))
+        mode = 'u';
     for (int j = 1; args[j]; j++) {
         char *s = args[j];
         if (diff) {
@@ -797,8 +848,12 @@ int main(int argc, char **argv) {
     if (diff && getenv("GIT_GLOB_PATHSPECS"))
         fast = false;
     int result = -1;
-    if (fast && !source_repo_env() && !getenv("GIT_INDEX_FILE") && safe_config() && query(mode, &out))
-        result = diff ? run_diff(args, &out) : show_status(&out, json);
+    if (fast && !source_repo_env() && !getenv("GIT_INDEX_FILE") && safe_config() && query(mode, &out)) {
+        if (mode == 'u' && out.len && out.data[out.len - 1] == '\n')
+            result = source_write_all(STDOUT_FILENO, out.data, out.len) ? 1 : 0;
+        else
+            result = diff ? run_diff(args, &out) : show_status(&out, json);
+    }
     source_buf_free(&out);
     if (result >= 0)
         return result;

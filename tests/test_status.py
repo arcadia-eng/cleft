@@ -20,7 +20,7 @@ def main():
 
         def run(program, *args, no_git=False):
             return subprocess.check_output(
-                [program, "-C", tmp, *args], env=dict(env, PATH="") if no_git else env
+                [program, "-C", tmp, *args], env=dict(env, PATH="/nonexistent") if no_git else env
             )
 
         def compare(*args):
@@ -39,6 +39,63 @@ def main():
         run("git", "config", f"includeIf.gitdir:{included.parent.resolve()}.path", included.name)
         compare("status", "--porcelain")
         assert run(src, "diff", no_git=True) == b""
+
+        def patch(*, native=True):
+            expected = run("git", "diff")
+            assert expected
+            if native:
+                actual = run(src, "diff", no_git=True)
+            else:
+                actual = run(src, "diff")
+                denied = subprocess.run([src, "-C", tmp, "diff"], env=dict(env, PATH="/nonexistent"),
+                                        stdout=subprocess.PIPE)
+                assert denied.returncode == 127 and not denied.stdout
+                assert run(src, "diff", "--name-only", no_git=True) == run("git", "diff", "--name-only")
+            assert actual == expected, (actual, expected)
+
+        for data in (b"before\nappend\n", b"edit\n", b"before"):
+            tracked.write_bytes(data)
+            patch()
+        run("git", "add", "tracked")
+        for data in (b"after", b"before\n"):
+            tracked.write_bytes(data)
+            patch()
+        lines = [b"fn_name   \r\n"] + [f"  {i}\n".encode() for i in range(24)]
+        tracked.write_bytes(b"".join(lines))
+        run("git", "add", "tracked")
+        tracked.write_bytes(b"".join(lines[:7] + lines[8:]))
+        patch()
+        for gap in (6, 7):
+            changed = lines.copy()
+            changed[6] = b"  first\n"
+            changed[7 + gap] = b"  second\n"
+            tracked.write_bytes(b"".join(changed))
+            patch()
+        second = root / "second"
+        second.write_bytes(b"also changed\n")
+        patch()
+        tracked.write_bytes(b"\0binary")
+        patch(native=False)
+        tracked.unlink()
+        patch(native=False)
+        tracked.write_bytes(b"".join(changed))
+        tracked.chmod(0o755)
+        patch(native=False)
+        tracked.chmod(0o644)
+        run("git", "config", "diff.context", "1")
+        patch(native=False)
+        run("git", "config", "--unset", "diff.context")
+        attrs = root / ".gitattributes"
+        attrs.write_text("tracked binary\n")
+        patch(native=False)
+        attrs.unlink()
+        patch()
+        tracked.write_bytes(b"\n" * 30 + b"a\n" * 4 + b"\n" + b"a\n" * 4)
+        run("git", "add", "tracked")
+        tracked.write_bytes(b"\n" * 30 + b"b\n" * 4 + b"\n" + b"b\n" * 4)
+        patch(native=False)
+        run("git", "reset", "-q", "HEAD", "--", "tracked")
+        second.write_text("keep\n")
         for text in ("after", "before", "after"):
             tracked.write_text(text + "\n")
             expected = b"" if text == "before" else b" M tracked\n"
@@ -50,7 +107,6 @@ def main():
         tracked.write_text("again\n")
         assert run(src, "status", "--porcelain", no_git=True) == b"MM tracked\n"
         run("git", "reset", "-q", "HEAD", "--", "tracked")
-        second = root / "second"
         second.unlink()
         tracked.write_text("other\n")
         assert run(src, "diff", "--name-only", no_git=True) == b"second\ntracked\n"

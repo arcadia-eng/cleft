@@ -89,7 +89,7 @@ src diff [--stat | --name-only]
 
 Show unstaged changes to tracked paths. The default prints a patch.
 `--stat` shows a change summary. `--name-only` lists paths.
-Source asks the monitor for changed paths and runs Git with literal pathspecs. An empty result exits 0 without output.
+The monitor can write small text patches to a pipe or file. Otherwise Source can pass changed paths to Git as literal pathspecs. An empty result exits 0 without output.
 Multiple options, revisions, explicit paths and options such as `--cached` go to Git.
 There is no Source JSON mode for diff.
 

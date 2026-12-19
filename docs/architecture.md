@@ -27,7 +27,8 @@ The header `src/source.h` defines `SOURCE_VERSION`. The command `src --version` 
 | `worktree.c` | Discovers repositories, selects donors, registers worktrees, writes indexes and applies include rules. |
 | `dedupe.c` | Groups matching files, compares bytes and extents, then shares blocks on request. |
 | `gc.c` | Classifies linked checkouts and creates, verifies, restores and drops snapshots. |
-| `status.c` | Dispatches helper commands, maintains a worktree snapshot and selects paths for Git diff. |
+| `status.c` | Dispatches helper commands, maintains a worktree snapshot and selects changed paths. |
+| `diff.c` | Compares indexed blobs with working files and formats small unified patches. |
 | `monitor_darwin.c`, `monitor_linux.c` | Collect file events through FSEvents or inotify. |
 | `sync.c` | Checks remote refs, coordinates concurrent callers and runs Git for object transfers. |
 | `switch.c` | Checks changed paths, prepares replacement files and updates the index, HEAD and reflog. |
@@ -93,6 +94,6 @@ Overlapping requests can share a result. Each caller still needs its own `FETCH_
 
 You do not need to install a service. A fetch helper can keep a connection for 120 seconds of inactivity. A status helper waits up to five minutes for another query. Both start on demand.
 
-The status helper starts with Git porcelain output and monitors the worktree. If it loses events or cannot validate the snapshot, Source can ask Git for a fresh result. For a supported diff, Git formats the patch for the paths Source identifies.
+The status helper starts with Git porcelain output and monitors the worktree. If it loses events or cannot validate the snapshot, Source can ask Git for a fresh result. The helper formats small text patches or sends the changed paths to Git.
 
 [Git interoperability](git-interoperability.md) covers delegation. [Live status and diff](live-status-and-diff.md) describes the commands that can reuse a snapshot.
