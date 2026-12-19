@@ -273,7 +273,7 @@ pass "12 --lock --reason parity"
 (cd "$REPO" && "$SRC_BIN" add -q -d --no-checkout "$TMP_ROOT/wt_noco" HEAD)
 [ ! -e "$TMP_ROOT/wt_noco/README.md" ] || fail "--no-checkout should not checkout files"
 "$SRC_BIN" -C "$REPO" add --json --orphan -b orphan-br "$TMP_ROOT/wt_orphan" |
-    python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ok"] and "checkout" not in d, d'
+    python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ok"] and d["commit"] == "0" * 40 and "checkout" not in d, d'
 assert_eq "$(git -C "$TMP_ROOT/wt_orphan" symbolic-ref --short HEAD)" "orphan-br" "--orphan branch"
 git -C "$REPO" worktree remove --force "$TMP_ROOT/wt_orphan"
 pass "13 --no-checkout and --orphan parity"
@@ -482,6 +482,8 @@ assert d["checkout"] == {"head": sys.argv[2], "algorithm": "sha256"}, d
 PY
 assert_clean_worktree "$TMP_ROOT/wt_sha256" "SHA-256 repo"
 assert_eq "$(cat "$TMP_ROOT/wt_sha256/s.txt")" "sha256 content" "SHA-256 file content"
+"$SRC_BIN" -C "$REPO_SHA256" add --json --orphan -b orphan-br "$TMP_ROOT/wt_sha256_orphan" |
+    python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["ok"] and d["backend"] == "git" and d["commit"] == "0" * 64 and "checkout" not in d, d'
 pass "21 SHA-256 object format repository parity"
 
 python3 - "$SRC_BIN" "$TMP_ROOT" <<'PY'

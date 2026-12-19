@@ -1240,15 +1240,6 @@ bad:
     return false;
 }
 
-static bool harvest_donor_matches(const darwin_pipeline_pool *p, const source_target_entry *te, bool reg) {
-    if (p->c.verify_hash || (reg && te->verify_donor)) {
-        return true;
-    }
-    struct stat donor;
-    return te->donor_entry != NULL && lstat_at(p->donor_root_fd, te->path, &donor) &&
-           source_index_entry_matches_stat(te->donor_entry, &donor, true, p->c.cfg->file_mode);
-}
-
 typedef struct {
     int dirfd;
     darwin_pipeline_worker_arg *wa;
@@ -1256,7 +1247,19 @@ typedef struct {
     str_vec rm;
     int rc;
     size_t accepted;
+    bool donor_scanned;
 } harvest_cb_ctx;
+
+static bool recheck_donor_entry_cb(const bulk_entry *be, void *vctx) {
+    harvest_cb_ctx *c = vctx;
+    const darwin_common_ctx *ctx = &c->wa->pool->c;
+    source_target_entry *te = find_dir_entry(ctx->plan, c->d, true, be->name);
+    if (te != NULL && te->donor_entry != NULL) {
+        te->donor_stat_matches = be->has_file_stat &&
+            source_index_entry_matches_stat(te->donor_entry, &be->st, true, ctx->cfg->file_mode);
+    }
+    return true;
+}
 
 static bool harvest_entry_cb(const bulk_entry *be, void *vctx) {
     harvest_cb_ctx *c = vctx;
@@ -1279,7 +1282,7 @@ static bool harvest_entry_cb(const bulk_entry *be, void *vctx) {
             bool reg = te->action == SOURCE_ACT_CLONE_PATH;
             bool sym = te->action == SOURCE_ACT_SYMLINK && te->donor_entry != NULL;
             if (((reg && be->objtype == VREG) || (sym && be->objtype == VLNK)) &&
-                harvest_donor_matches(wa->pool, te, reg) &&
+                (ctx->verify_hash || (reg && te->verify_donor) || (c->donor_scanned && te->donor_stat_matches)) &&
                 verify_and_finalize_cloned(ctx, wa->path_buf, c->dirfd, be->name, te, (unsigned)reg, be)) {
                 c->accepted++;
                 if (reg) {
@@ -1299,6 +1302,13 @@ static bool harvest_entry_cb(const bulk_entry *be, void *vctx) {
 static int harvest_dir_entries(darwin_pipeline_worker_arg *wa, int fd, const apfs_dir *d) {
     const darwin_common_ctx *ctx = &wa->pool->c;
     harvest_cb_ctx c = {.dirfd = fd, .wa = wa, .d = d, .rc = SOURCE_OK};
+    if (!ctx->verify_hash && d->file_count != 0) {
+        int donor_fd = open_dir_nofollow(wa->pool->donor_root_fd, d->rel_path);
+        if (donor_fd >= 0) {
+            c.donor_scanned = bulk_dir_walk(donor_fd, false, wa->bulk_buf, &wa->be, -1, recheck_donor_entry_cb, &c);
+            close(donor_fd);
+        }
+    }
     if (!bulk_dir_walk(fd, false, wa->bulk_buf, &wa->be, -1, harvest_entry_cb, &c) && c.rc == SOURCE_OK) {
         c.rc = SOURCE_ERR_IO;
     }
