@@ -166,6 +166,7 @@ jobs:
                   sys.exit(f"{binary} requires GLIBC > 2.36: {bad}")
           PY
           docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12 \
-            make test-unit
+            make tests/test_unit
+          ./tests/test_unit
           bash tests/test_parity.sh ./bin/src
           bash tests/test_gc.sh ./bin/src
