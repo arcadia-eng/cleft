@@ -1162,12 +1162,21 @@ SOURCE_UTIL_COLD bool source_next_line(const uint8_t *raw, size_t len, size_t *p
     return true;
 }
 
+SOURCE_UTIL_COLD int source_word_index_ci(const char *s, const char *words) {
+    size_t len = strlen(s);
+    for (int i = 0; *words; i++, words += strlen(words) + 1) {
+        if (source_str_eq_ci_n(s, len, words)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 SOURCE_UTIL_COLD int source_parse_git_bool(const char *v, bool allow_unit_suffix) {
     if (v == NULL || *v == '\0') {
         return v == NULL;
     }
-    static const char *const k_words[6] = {"false", "no", "off", "true", "yes", "on"};
-    int idx = source_str_index(v, k_words, 6, true);
+    int idx = source_word_index_ci(v, "false\0no\0off\0true\0yes\0on\0");
     if (idx >= 0) {
         return idx >= 3 ? 1 : 0;
     }

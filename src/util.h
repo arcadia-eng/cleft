@@ -73,6 +73,7 @@ bool source_str_prefix_ci(const char *s, const char *pref);
 bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz, size_t init_cap);
 char *source_strdup_n(const char *s, size_t len);
 bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io, const uint8_t **line_out, size_t *line_len_out);
+int source_word_index_ci(const char *s, const char *words);
 int source_parse_git_bool(const char *v, bool allow_unit_suffix);
 bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz);
 bool source_repo_env(void);
