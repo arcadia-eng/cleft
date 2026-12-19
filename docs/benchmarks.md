@@ -56,15 +56,36 @@ All tools completed 24 of 24 checkouts at `HEAD`. Each sample covers a batch of 
 
 Follow the [React protocol](../bench/README.md#run-the-comparison-on-react) for the historical binary, volume setup, pinned competitors and commands. The [Next.js results](../bench/README.md) used `vercel/next.js` at `f9e8eefcd32d` and Source 0.1.0.
 
+## Monorepo status, diff, switch and worktrees
+
+A macOS 27.3 arm64 APFS run measured Source revision `b56db15a9b3e` against Apple Git 2.54.0 on a shallow copy of an internal 19,382-file monorepo at commit `39a41d18bcd3`. The stripped binaries measured 139,872 bytes for `bin/src` and 124,248 bytes for `bin/src-sync`.
+
+Each row ran five interleaved trials using `bench/bench_arcadia.py` helpers on the local APFS volume under active workstation load. The four SSH fetch rows checked `git@github.com:arcadia-eng/source.git` at `b56db15a9b3e`. `git fsck --full --strict` passed after the run.
+
+| Operation | Git median in ms | Git p95 in ms | Source median in ms | Source p95 in ms | Git/Source |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `add HEAD x1` | 1735.9 | 1904.4 | 574.1 | 800.8 | 3.02x |
+| `add HEAD x10` | 11902.3 | 13998.5 | 6440.8 | 7665.7 | 1.85x |
+| `status --porcelain` (clean) | 104.1 | 152.4 | 30.5 | 427.3 | 3.41x |
+| `status --porcelain` (dirty) | 90.3 | 98.9 | 12.1 | 23.2 | 7.44x |
+| `diff` (clean) | 36.0 | 38.8 | 13.6 | 18.4 | 2.65x |
+| `diff` (dirty) | 43.0 | 99.7 | 16.1 | 95.7 | 2.68x |
+| `diff --name-only` (clean) | 35.8 | 43.1 | 11.9 | 21.1 | 3.00x |
+| `diff --name-only` (dirty) | 44.1 | 130.5 | 19.0 | 78.4 | 2.32x |
+| `switch` (20 files) | 57.8 | 58.9 | 25.0 | 33.1 | 2.32x |
+| `switch` (200 files) | 104.5 | 167.1 | 65.5 | 69.8 | 1.60x |
+| `fetch main x1` (cold SSH) | 1908.1 | 1945.4 | 1774.4 | 2053.0 | 1.08x |
+| `fetch main x1` (warm SSH) | 1856.8 | 1990.4 | 566.6 | 578.6 | 3.28x |
+| `fetch main x10` (cold SSH, 45/50 shared) | 1957.7 | 2036.5 | 1751.2 | 1811.8 | 1.12x |
+| `fetch main x10` (warm SSH, 45/50 shared) | 1975.4 | 2033.2 | 527.3 | 560.4 | 3.75x |
+
 ## Live GitHub fetch
 
-A macOS arm64 benchmark measured fresh checks of `main` against `https://github.com/arcadia-eng/source.git`. The run used Source revision `f8cc9f7aa86f`. The change landed as `b756eb54899d`. The tip check and request sharing logic remained the same at `8a7a9e8f57db`.
+A macOS 27.3 arm64 run on Source revision `b56db15a9b3e` measured five interleaved trials of fresh `main` tip checks against `arcadia-eng/source` over persistent HTTPS (`https://github.com/arcadia-eng/source.git`), compared against both cold SSH and HTTPS `git fetch`.
 
-The tests used HTTPS for both tools. The global `~/.gitconfig` had `fetch.prune=true`. The run included `git fsck --full --strict` to verify the repository.
+| Check | `src fetch` warm HTTPS median | `git fetch` HTTPS median | `git fetch` cold SSH median | vs HTTPS Git | vs cold SSH Git |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One fresh tip check | 214.6 ms | 616.9 ms | 2273.0 ms | 2.87x | 10.59x |
+| Ten concurrent worktrees (44/50 shared) | 237.5 ms | 745.7 ms | 2411.0 ms | 3.14x | 10.15x |
 
-| Check | Trials | `src fetch` median | `git fetch` median | Git time divided by Source time |
-| --- | ---: | ---: | ---: | ---: |
-| One fresh tip check | 5 interleaved | 213.1 ms | 554.5 ms | 2.60x |
-| Ten concurrent worktrees | 3 | 203.0 ms | 622.4 ms | 3.07x |
-
-In the shared case, one network request served all ten worktrees. Source reported a shared result for 9/10 callers. The measurement covers a tip check, not a pack download or a React checkout. See [how to share a branch check](multi-agent-workflows.md#share-a-branch-check).
+In the shared case, one network request served all ten worktrees while callers waited on the shared fetch lock. The measurement covers a tip check, not a pack download or a React checkout. See [how to share a branch check](multi-agent-workflows.md#share-a-branch-check).
