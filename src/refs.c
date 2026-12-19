@@ -49,7 +49,8 @@ static SOURCE_REF_COLD int resolve_ref_depth(
     const char *refname,
     source_oid *oid_out,
     char *symref_out,
-    size_t symref_sz
+    size_t symref_sz,
+    bool holder
 ) {
     char *owned = NULL;
     const char *ref = refname;
@@ -61,7 +62,11 @@ static SOURCE_REF_COLD int resolve_ref_depth(
         if (raw != NULL) {
             const char *target = source_strip_key_prefix(raw, "ref:");
             if (target != NULL) {
-                if (depth == 0 && symref_out != NULL) {
+                if (!*target || (holder && strlen(target) >= symref_sz)) {
+                    free(raw);
+                    break;
+                }
+                if ((holder || depth == 0) && symref_out != NULL) {
                     source_copy_cstr(symref_out, symref_sz, target);
                 }
                 free(owned);
@@ -69,12 +74,16 @@ static SOURCE_REF_COLD int resolve_ref_depth(
                 ref = target;
                 continue;
             }
-            rc = source_oid_from_hex(raw, strlen(raw), alg, oid_out);
+            size_t len = !strcmp(ref, "FETCH_HEAD") ? strcspn(raw, " \t\n") : strlen(raw);
+            if (holder) alg = len == 64 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
+            rc = source_oid_from_hex(raw, len, alg, oid_out);
             free(raw);
             break;
         }
         int err = errno;
-        if (err != ENOENT && err != ENOTDIR && err != EISDIR) {
+        if (holder) {
+            rc = err == ENOENT && (!per_wt || !depth) ? SOURCE_OK : SOURCE_ERR_IO;
+        } else if (err != ENOENT && err != ENOTDIR && err != EISDIR) {
             rc = err == ENOMEM ? SOURCE_ERR_NOMEM : SOURCE_ERR_IO;
         } else if (per_wt) {
             rc = SOURCE_ERR_NOTFOUND;
@@ -94,11 +103,11 @@ SOURCE_REF_COLD int source_refs_read_head(const char *git_dir, const char *commo
     if (symref_out != NULL && symref_sz > 0) {
         symref_out[0] = '\0';
     }
-    return resolve_ref_depth(git_dir, common_dir, alg, "HEAD", oid_out, symref_out, symref_sz);
+    return resolve_ref_depth(git_dir, common_dir, alg, "HEAD", oid_out, symref_out, symref_sz, false);
 }
 
 SOURCE_REF_COLD int source_refs_resolve_ref(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *refname, source_oid *oid_out) {
-    return resolve_ref_depth(git_dir, common_dir, alg, refname, oid_out, NULL, 0);
+    return resolve_ref_depth(git_dir, common_dir, alg, refname, oid_out, NULL, 0, false);
 }
 
 static SOURCE_REF_COLD __attribute__((noinline)) int parse_oid_hdr(
@@ -225,7 +234,7 @@ static SOURCE_REF_COLD int scan_ref_cands(
         if (sym != NULL) {
             sym[0] = '\0';
         }
-        int rrc = resolve_ref_depth(git_dir, common_dir, alg, cand, oid_out, sym, SOURCE_PATH_MAX);
+        int rrc = resolve_ref_depth(git_dir, common_dir, alg, cand, oid_out, sym, SOURCE_PATH_MAX, false);
         if (rrc == SOURCE_OK) {
             if (check_ambig) {
                 if (++found > 1) {
@@ -411,20 +420,20 @@ static SOURCE_REF_COLD bool same_ref(const char *dir, const char *held, const ch
     if (strcmp(held, requested) == 0) {
         return true;
     }
-    struct stat a, b;
     if (source_str_eq_ci(held, requested)) {
-        return source_joined_stat(dir, "head", &a, false) &&
-               source_joined_stat(dir, "HEAD", &b, false) &&
-               a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-    }
-    for (const unsigned char *p = (const unsigned char *)requested; *p; p++) {
-        if (*p >= 128) {
-            return source_joined_stat(dir, requested, &a, false) &&
-                   source_joined_stat(dir, held, &b, false) &&
-                   a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+        if (!source_refs_branch_exists(dir, requested)) {
+            held = "HEAD";
+            requested = "head";
         }
+    } else {
+        const unsigned char *p = (const unsigned char *)requested;
+        while (*p && *p < 128) p++;
+        if (!*p) return false;
     }
-    return false;
+    struct stat a, b;
+    return source_joined_stat(dir, requested, &a, false) &&
+           source_joined_stat(dir, held, &b, false) &&
+           a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
 static SOURCE_REF_COLD int admin_read_status(void) {
@@ -452,21 +461,10 @@ static SOURCE_REF_COLD bool ref_file_matches(const char *common_dir, const char 
 }
 
 static SOURCE_REF_COLD int check_gitdir_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref, char *cur) {
-    if (source_read_symref_joined(wt_gitdir, "HEAD", cur, SOURCE_PATH_MAX)) {
-        for (int depth = 0; depth < 16; depth++) {
-            if (!source_read_symref_joined(common_dir, cur, cur, SOURCE_PATH_MAX)) {
-                if (admin_read_status() != SOURCE_OK) {
-                    return SOURCE_ERR_IO;
-                }
-                break;
-            }
-        }
-        if (same_ref(common_dir, cur, full_ref)) {
-            return SOURCE_ERR_EXISTS;
-        }
-    } else if (admin_read_status() != SOURCE_OK) {
-        return SOURCE_ERR_IO;
-    }
+    cur[0] = 0;
+    int rc = resolve_ref_depth(wt_gitdir, common_dir, 0, "HEAD", NULL, cur, SOURCE_PATH_MAX, true);
+    if (rc != SOURCE_OK) return rc;
+    if (same_ref(common_dir, cur, full_ref)) return SOURCE_ERR_EXISTS;
     if (ref_file_matches(common_dir, wt_gitdir, "rebase-merge/head-name", full_ref, false) ||
         ref_file_matches(common_dir, wt_gitdir, "rebase-apply/head-name", full_ref, false) ||
         ref_file_matches(common_dir, wt_gitdir, "BISECT_START", full_ref, true)) {
