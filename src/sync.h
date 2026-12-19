@@ -1,7 +1,7 @@
 #ifndef SOURCE_SYNC_H
 #define SOURCE_SYNC_H
 
-#include "source.h"
+#include "index.h"
 
 typedef void source_service(int listener, const char *dir, const char *path);
 
@@ -10,6 +10,8 @@ int source_service_connect(const char *dir, const char *name, source_service *se
 bool source_peer_ok(int fd);
 int source_cmd_switch(int argc, char **argv);
 int source_fetch_main(int argc, char **argv);
+bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg,
+                       const source_index_entry *const *entries, size_t count);
 int monitor_start(const char *root, const char *runtime);
 int monitor_flush(void);
 void monitor_stop(void);

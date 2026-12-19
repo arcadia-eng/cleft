@@ -34,7 +34,7 @@ A status check without a file monitor can visit every tracked path and search di
 
 At the worktree root, `src status` combines a Git status snapshot with filesystem events. The initial scan still costs time. A later call can check the changed paths instead. A change to ignore rules can require a new snapshot.
 
-`src diff` can pass just the modified paths to Git. Git still computes the patch. An empty set needs no patch process. See [Live status and diff](live-status-and-diff.md).
+`src diff` can write small text patches to a pipe or file without starting Git again. Otherwise it can pass just the modified paths to Git. See [Live status and diff](live-status-and-diff.md).
 
 ## Unpacking content during a branch switch
 

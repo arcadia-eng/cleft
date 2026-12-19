@@ -84,6 +84,7 @@ The helper's `main` in `src/status.c` applies repeated `-C` options and handles 
 - `bool source_private_dir(const char *dir, uid_t owner)` Create the directory with mode 0700. Reject symlinks, other owners and any group or other access.
 - `bool source_peer_ok(int fd)` Set close-on-exec and verify that the peer has the caller's effective user ID.
 - `int source_service_connect(const char *dir, const char *name, source_service *serve)` Connect to a verified socket or start the service under the directory lock. Return the connected descriptor or -1.
+- `bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg, const source_index_entry *const *entries, size_t count)` Append a unified patch for sorted index entries. On false, discard the whole buffer and use Git.
 - `int monitor_start(const char *root, const char *runtime)` Start the platform monitor. Return 0 on success or -1 on failure. Keep the root string alive until shutdown.
 - `int monitor_flush(void)` Deliver pending events or report a lost or unreliable stream with -1. Zero means the flush completed.
 - `void monitor_stop(void)` Stop the monitor and release platform resources.
@@ -141,14 +142,14 @@ SSH uses a separate connection control path with a 120-second persistence settin
 `query` requires the checkout root. It uses `/tmp/source-status-%u`, where `%u` is the effective user ID.
 The root, device, inode and selected environment settings determine the socket name.
 `launch` starts `serve_status` with only the listener and standard streams open.
-The client sends one mode byte. The server replies with a native `size_t` length and NUL-delimited records.
+The client sends one mode byte. The server replies with a native `size_t` length and the payload. Status and path records end in NUL. Mode `u` returns an empty reply, a patch ending in a newline or the same NUL-delimited paths for Git.
 The client accepts replies smaller than 64 MiB. The server exits after five idle minutes or an unreliable snapshot.
 
 1. `snapshot` loads the index and seeds paths with `git --no-optional-locks status --porcelain=v1 -z -uall`.
 2. `metadata` and `remember` store file identities and timestamps. `current` checks them before reuse.
 3. `status_event` ignores paths under `.git/`. Directory, ignore and attribute events request a new snapshot. Ordinary file events enter the pending buffer.
 4. `reconcile` rechecks hard links, flushes events and calls `refresh` for changed paths. `mark` updates the two status characters and the list of unstaged changes.
-5. `render` emits status records or changed paths. `show_status` formats text or JSON. `run_diff` passes literal paths to Git.
+5. `render` emits status records, a patch or changed paths. `show_status` formats text or JSON. `run_diff` passes literal paths to Git.
 
 A failed query lets the client ask Git directly. See [status](cli-sync-and-storage.md#status) and [diff](cli-sync-and-storage.md#diff) for supported options.
 
