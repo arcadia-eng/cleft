@@ -50,9 +50,7 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
         dispatch_semaphore_signal(observed);
 }
 
-int monitor_start(const char *root, const char *runtime) {
-    if (!realpath(runtime, runtime_dir))
-        return -1;
+static int start_stream(const char *root) {
     CFStringRef path = CFStringCreateWithFileSystemRepresentation(NULL, root);
     if (!path)
         return -1;
@@ -74,7 +72,9 @@ int monitor_start(const char *root, const char *runtime) {
     CFRelease(paths);
     if (!stream)
         return -1;
-    queue = dispatch_queue_create("source.status", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    queue = dispatch_queue_create("source.status", attr);
     observed = dispatch_semaphore_create(0);
     FSEventStreamSetDispatchQueue(stream, queue);
     if (FSEventStreamStart(stream))
@@ -84,6 +84,17 @@ int monitor_start(const char *root, const char *runtime) {
     stream = NULL;
     dispatch_release(queue);
     dispatch_release(observed);
+    return -1;
+}
+
+int monitor_start(const char *root, const char *runtime) {
+    if (!realpath(runtime, runtime_dir) ||
+        strlcat(runtime_dir, "/m-XXXXXX", sizeof(runtime_dir)) >= sizeof(runtime_dir) ||
+        !mkdtemp(runtime_dir))
+        return -1;
+    if (!start_stream(root))
+        return 0;
+    rmdir(runtime_dir);
     return -1;
 }
 
@@ -98,7 +109,7 @@ static bool touch_marker(const char *path) {
 int monitor_flush(void) {
     static unsigned long long sequence;
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/barrier.%d-%llu", runtime_dir, (int)getpid(), ++sequence);
+    int n = snprintf(path, sizeof(path), "%s/barrier.%llu", runtime_dir, ++sequence);
     if (n < 0 || (size_t)n >= sizeof(path))
         return -1;
     dispatch_sync_f(queue, path, set_marker);
@@ -123,4 +134,5 @@ void monitor_stop(void) {
     dispatch_release(queue);
     dispatch_release(observed);
     stream = NULL;
+    rmdir(runtime_dir);
 }
