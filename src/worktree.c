@@ -1533,11 +1533,31 @@ static SOURCE_WT_NOINLINE int check_registration(add_ctx *a, const source_add_op
     return rc;
 }
 
+static SOURCE_WT_COLD long read_wt_holder(int fd, long long *started) {
+    char info[128] = {0};
+    if (pread(fd, info, sizeof(info) - 1, 0) <= 0 || strncmp(info, "pid=", 4) != 0) {
+        return 0;
+    }
+    char *end;
+    errno = 0;
+    long pid = strtol(info + 4, &end, 10);
+    if (pid <= 0 || pid > INT_MAX || errno != 0 ||
+        (*end != '\0' && *end != ' ' && *end != '\n' && *end != '\r' && *end != '\t')) {
+        return 0;
+    }
+    (void)sscanf(end, " started=%10lld", started);
+    return pid;
+}
+
 static SOURCE_WT_COLD int acquire_wt_lock(add_ctx *a, bool json) {
     source_buf error = {0};
     int fd = open_wt_lock(a->common_dir, a->scratch, false);
     const char *path = a->scratch[0] ? a->scratch : a->common_dir;
     double start = source_now_ms();
+    double progress = start;
+    long holder = 0;
+    long long holder_started = 0;
+    int delay = 2;
     while (fd >= 0 && !g_source_cancel) {
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
             if (!record_wt_lock(fd, a->scratch2, a->dest_abs)) {
@@ -1548,23 +1568,24 @@ static SOURCE_WT_COLD int acquire_wt_lock(add_ctx *a, bool json) {
         if (errno != EWOULDBLOCK && errno != EINTR) {
             break;
         }
-        double waited = source_now_ms() - start;
-        if (waited >= 5000) {
-            (void)source_buf_appendf(&error, "cannot lock worktree registration at %s after %.0f ms", path, waited);
-            char info[128] = {0};
-            char *end = info;
-            long pid = 0;
-            if (pread(fd, info, sizeof(info) - 1, 0) > 0 && strncmp(info, "pid=", 4) == 0) {
-                errno = 0;
-                pid = strtol(info + 4, &end, 10);
+        long long started = 0;
+        long pid = read_wt_holder(fd, &started);
+        double observed = source_now_ms();
+        if (pid != 0) {
+            if (holder != 0 && (pid != holder || started != holder_started)) {
+                progress = observed;
             }
-            if (pid > 0 && pid <= INT_MAX && errno == 0 &&
-                (*end == '\0' || *end == ' ' || *end == '\n' || *end == '\r' || *end == '\t')) {
+            holder = pid;
+            holder_started = started;
+        }
+        double waited = observed - start;
+        if (observed - progress >= 5000 || waited >= 30000) {
+            (void)source_buf_appendf(&error, "cannot lock worktree registration at %s after %.0f ms", path, waited);
+            if (pid != 0) {
                 bool alive = kill((pid_t)pid, 0) == 0 || errno == EPERM;
                 (void)source_buf_appendf(&error, "; holder pid=%ld (%s)", pid, alive ? "alive" : "stale");
                 long long now = (long long)time(NULL);
-                long long started;
-                if (sscanf(end, " started=%10lld", &started) == 1 && started > 0 && started <= now) {
+                if (started > 0 && started <= now) {
                     (void)source_buf_appendf(&error, " age=%llds", now - started);
                 }
             } else {
@@ -1572,7 +1593,10 @@ static SOURCE_WT_COLD int acquire_wt_lock(add_ctx *a, bool json) {
             }
             break;
         }
-        (void)poll(NULL, 0, 2);
+        (void)poll(NULL, 0, delay);
+        if (delay < 8) {
+            delay *= 2;
+        }
     }
     if (!g_source_cancel) {
         if (error.len == 0) {
@@ -1707,9 +1731,7 @@ static SOURCE_WT_COLD int register_worktree_native(add_ctx *a, const source_add_
     }
     a->dest_created = true;
 
-    if (write_joined_fmt(a->admin_dir, "gitdir", "%s/.git\n", a->dest_abs) != SOURCE_OK ||
-        write_joined_file(a->admin_dir, "commondir", "../..\n", 6) != SOURCE_OK ||
-        write_joined_fmt(a->dest_abs, ".git", "gitdir: %s\n", a->admin_dir) != SOURCE_OK) {
+    if (write_joined_fmt(a->admin_dir, "gitdir", "%s/.git\n", a->dest_abs) != SOURCE_OK) {
         return SOURCE_ERR_IO;
     }
 
@@ -1749,11 +1771,16 @@ static SOURCE_WT_COLD int register_worktree_native(add_ctx *a, const source_add_
         }
     }
 
-    if (write_joined_fmt(
-            a->admin_dir,
-            "HEAD",
-            a->detach ? "%s\n" : "ref: %s\n",
-            a->detach ? a->target_hex : a->target_full_ref) != SOURCE_OK) {
+    return write_joined_fmt(
+        a->admin_dir,
+        "HEAD",
+        a->detach ? "%s\n" : "ref: %s\n",
+        a->detach ? a->target_hex : a->target_full_ref);
+}
+
+static SOURCE_WT_COLD int initialize_worktree_native(add_ctx *a) {
+    if (write_joined_file(a->admin_dir, "commondir", "../..\n", 6) != SOURCE_OK ||
+        write_joined_fmt(a->dest_abs, ".git", "gitdir: %s\n", a->admin_dir) != SOURCE_OK) {
         return SOURCE_ERR_IO;
     }
 
@@ -2173,6 +2200,10 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
     if (lock_fd >= 0) {
         close(lock_fd);
         lock_fd = -1;
+        rc = initialize_worktree_native(a);
+        if (rc != SOURCE_OK || g_source_cancel) {
+            goto cleanup_fail;
+        }
     }
 
     (void)write_joined_fmt(a->admin_dir, "ORIG_HEAD", "%s\n", a->target_hex);
@@ -2271,16 +2302,16 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
     goto out;
 
 cleanup_fail:
+    bool branch_delete_failed = false;
+    if (a->branch_created && a->target_full_ref[0] != '\0') {
+        const char *argv[] = {"update-ref", "--no-deref", "-d", a->target_full_ref, a->target_hex, NULL};
+        branch_delete_failed = source_run_git_capture(a->repo_cwd, argv, true, NULL) != 0;
+    }
     if (a->dest_created) {
         (void)source_rm_rf(a->dest_abs);
     }
     if (a->admin_created && a->admin_dir[0] != '\0') {
         (void)source_rm_rf(a->admin_dir);
-    }
-    bool branch_delete_failed = false;
-    if (a->branch_created && a->target_full_ref[0] != '\0') {
-        const char *argv[] = {"update-ref", "--no-deref", "-d", a->target_full_ref, a->target_hex, NULL};
-        branch_delete_failed = source_run_git_capture(a->repo_cwd, argv, true, NULL) != 0;
     }
     if (lock_fd >= 0) {
         close(lock_fd);

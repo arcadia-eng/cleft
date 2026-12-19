@@ -194,7 +194,7 @@ def benchmark(args, source, root):
     paths = [root / f"worker-{i}" for i in range(SWARM)]
     fmt = git(source, "rev-parse", "--show-object-format").decode().strip()
     git(root, "init", "-q", "--template=", f"--object-format={fmt}", repo)
-    git(repo, "fetch", "-q", "--no-tags", source, head)
+    git(repo, "fetch", "-q", "--no-tags", "--depth=1", source, head)
     git(repo, "switch", "-q", "--detach", head)
     for count in (1, SWARM):
         rows[f"add HEAD x{count}"] = measure(
