@@ -33,6 +33,7 @@ typedef struct {
     uint16_t donor_wt_idx;
     const source_index_entry *donor_entry;
     bool verify_donor;
+    bool donor_stat_matches;
     bool case_collision;
     bool has_stat;
     bool materialized;

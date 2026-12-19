@@ -909,7 +909,11 @@ static SOURCE_WT_NOINLINE void emit_json_result(
     if (algorithm != NULL) {
         (void)source_buf_appendf(&j, ",\"checkout\":{\"head\":\"%s\",\"algorithm\":\"%s\"}", head, algorithm);
     } else if (commit_hex == NULL) {
-        source_oid_zero_hex(SOURCE_HASH_SHA1, head);
+        static const char *const argv[] = {"--git-dir=.git", "rev-parse", "--show-object-format", NULL};
+        source_buf format = {0};
+        bool sha256 = source_run_git_trimmed(dest_abs, argv, true, &format) && strcmp(format.data, "sha256") == 0;
+        source_buf_free(&format);
+        source_oid_zero_hex(sha256 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1, head);
     }
     source_json_append_kv(&j, ",\"commit\":", commit_hex != NULL ? commit_hex : head);
     source_json_append_kv(&j, ",\"branch\":", (detached || branch_name[0] == '\0') ? NULL : branch_name);
@@ -1731,7 +1735,8 @@ static SOURCE_WT_COLD int register_worktree_native(add_ctx *a, const source_add_
     }
     a->dest_created = true;
 
-    if (write_joined_fmt(a->admin_dir, "gitdir", "%s/.git\n", a->dest_abs) != SOURCE_OK) {
+    if (write_joined_file(a->admin_dir, "commondir", "../..\n", 6) != SOURCE_OK ||
+        write_joined_fmt(a->dest_abs, ".git", "gitdir: %s\n", a->admin_dir) != SOURCE_OK) {
         return SOURCE_ERR_IO;
     }
 
@@ -1771,19 +1776,15 @@ static SOURCE_WT_COLD int register_worktree_native(add_ctx *a, const source_add_
         }
     }
 
-    return write_joined_fmt(
+    rc = write_joined_fmt(
         a->admin_dir,
         "HEAD",
         a->detach ? "%s\n" : "ref: %s\n",
         a->detach ? a->target_hex : a->target_full_ref);
+    return rc == SOURCE_OK ? write_joined_fmt(a->admin_dir, "gitdir", "%s/.git\n", a->dest_abs) : rc;
 }
 
 static SOURCE_WT_COLD int initialize_worktree_native(add_ctx *a) {
-    if (write_joined_file(a->admin_dir, "commondir", "../..\n", 6) != SOURCE_OK ||
-        write_joined_fmt(a->dest_abs, ".git", "gitdir: %s\n", a->admin_dir) != SOURCE_OK) {
-        return SOURCE_ERR_IO;
-    }
-
     if (branch_moved_fallback(a)) {
         return SOURCE_ERR_FALLBACK;
     }
