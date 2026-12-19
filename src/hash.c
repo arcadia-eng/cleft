@@ -17,7 +17,7 @@
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
 #define SOURCE_ARM_RUNTIME 1
-#define SOURCE_SHA_TARGET __attribute__((target("+sha2")))
+#define SOURCE_SHA_TARGET __attribute__((target("+crypto")))
 #else
 #define SOURCE_ARM_RUNTIME 0
 #define SOURCE_SHA_TARGET
