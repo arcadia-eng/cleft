@@ -25,7 +25,7 @@ def main():
 
         def compare(*args):
             actual = run(src, *args)
-            expected = run("git", *args)
+            expected = run("git", "--no-optional-locks", *args)
             assert actual == expected, (args, actual, expected)
 
         run("git", "init", "-q")
@@ -152,8 +152,9 @@ def main():
         fifo = root / "test.fifo"
         fifo.touch()
         compare("status", "--porcelain", "-uall")
-        events = [json.loads(line) for line in trace.read_text().splitlines()]
-        assert sum(e.get("event") == "cmd_name" and e.get("name") == "check-ignore" for e in events) == 1
+        events = map(json.loads, trace.read_text().splitlines())
+        commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+        assert commands.count("check-ignore") == 1, commands
         fifo.unlink()
         os.mkfifo(fifo)
         compare("status", "--porcelain", "-uall")
