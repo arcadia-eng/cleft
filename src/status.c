@@ -51,7 +51,7 @@ static size_t buckets, count, capacity, transient;
 static unsigned pass;
 static source_arena arena = {.default_block_size = 65536};
 
-static Path *lookup_n(const char *name, size_t len, bool create) {
+static Path **path_bucket(const char *name, size_t len) {
     size_t h = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned c = (unsigned char)name[i];
@@ -59,7 +59,11 @@ static Path *lookup_n(const char *name, size_t len, bool create) {
             c += 'a' - 'A';
         h = h * 131 + c;
     }
-    Path **head = &table[h % buckets];
+    return &table[h % buckets];
+}
+
+static Path *lookup_n(const char *name, size_t len, bool create) {
+    Path **head = path_bucket(name, len);
     for (Path *p = *head; p; p = p->next)
         if ((!strncmp(p->name, name, len) && !p->name[len]) ||
             (cfg.ignore_case && (p->entry || p->directory) && source_str_eq_ci_n(name, len, p->name)))
@@ -399,10 +403,11 @@ static bool lost, rebuild;
 void status_event(const char *path, int directory) {
     if (path && !strncmp(path, ".git/", 5))
         return;
+    const char *base = path ? strrchr(path, '/') : NULL;
     pthread_mutex_lock(&lock);
     if (!path || pending.len > 8388608)
         lost = true;
-    else if (directory || !strcmp(path, ".git") || strstr(path, ".gitignore") ||
+    else if (directory || !strcmp(base ? base + 1 : path, ".git") || strstr(path, ".gitignore") ||
              strstr(path, ".gitattributes"))
         rebuild = true;
     else if (!rebuild && source_buf_append(&pending, path, strlen(path) + 1))
@@ -456,13 +461,23 @@ static bool refresh(Path *p, source_buf *unknown) {
     return mark(p, p->x, changed ? 'M' : ' ');
 }
 
-static bool refresh_event(const char *name, source_buf *unknown) {
+static bool refresh_event(const char *name, source_buf *unknown, bool *reset) {
     for (const char *s = strchr(name, '/'); s; s = strchr(s + 1, '/')) {
         Path *parent = lookup_n(name, (size_t)(s + 1 - name), false);
         if (parent && parent->x == '?')
             return true;
     }
-    return refresh(lookup(name), unknown);
+    Path *p = lookup(name);
+    if (cfg.ignore_case && p && !p->entry) {
+        size_t len = strlen(name);
+        for (Path *q = *path_bucket(name, len); q; q = q->next) {
+            if (q != p && q->x == '?' && source_str_eq_ci_n(name, len, q->name)) {
+                *reset = true;
+                return true;
+            }
+        }
+    }
+    return refresh(p, unknown);
 }
 
 static bool check_ignored(const source_buf *unknown) {
@@ -494,9 +509,10 @@ static bool reconcile(void) {
         for (Path *p = links; ok && p; p = p->recheck)
             ok = refresh(p, &unknown);
         enum { MAX_TRANSIENT = 4096 };
-        for (size_t i = 0; ok && transient < MAX_TRANSIENT && i < events.len; i += strlen(events.data + i) + 1)
-            ok = refresh_event(events.data + i, &unknown);
-        if (ok && transient >= MAX_TRANSIENT)
+        for (size_t i = 0; ok && !reset && transient < MAX_TRANSIENT && i < events.len;
+             i += strlen(events.data + i) + 1)
+            ok = refresh_event(events.data + i, &unknown, &reset);
+        if (ok && (reset || transient >= MAX_TRANSIENT))
             ok = snapshot();
         else if (ok && unknown.len)
             ok = check_ignored(&unknown);
