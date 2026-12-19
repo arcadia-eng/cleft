@@ -201,12 +201,12 @@ static SOURCE_CFG_COLD void apply_config_kv(
         cfg->has_content_filter = true;
         return;
     }
-    static const char *const k_secs[12] = {
+    static const char *const k_secs[] = {
         "include", "includeif", "hook", "remote",
         "core", "extensions", "worktree", "index",
-        "source", "branch", "checkout", "attr"
+        "source", "branch", "checkout", "attr", "user", "committer"
     };
-    int sec = source_str_index(section, k_secs, 12, true);
+    int sec = source_str_index(section, k_secs, sizeof(k_secs) / sizeof(*k_secs), true);
     if (sec < 0 || (sec >= 4 && *subsection != '\0')) {
         return;
     }
@@ -323,7 +323,11 @@ static SOURCE_CFG_COLD void apply_config_kv(
         {"version", "", 0, 7, 7},
         {"autosetupmerge", "", 0, 9, 0x88},
         {"defaultremote", "", 0, 10, 0x89},
-        {"tree", "", (uint16_t)offsetof(source_config_extra, has_attr_tree), 11, 0x8a}
+        {"tree", "", (uint16_t)offsetof(source_config_extra, has_attr_tree), 11, 0x8a},
+        {"name", "", (uint16_t)offsetof(source_config_extra, user_name), 12, 0x8c},
+        {"email", "", (uint16_t)offsetof(source_config_extra, user_email), 12, 0x8c},
+        {"name", "", (uint16_t)offsetof(source_config_extra, needs_git_ident), 13, 0x85},
+        {"email", "", (uint16_t)offsetof(source_config_extra, needs_git_ident), 13, 0x85}
     };
     const cfg_key_ent *e = NULL;
     for (size_t i = 0; i < sizeof(k_keys) / sizeof(*k_keys); i++) {
@@ -382,6 +386,9 @@ static SOURCE_CFG_COLD void apply_config_kv(
     } else if (kind == 11) {
         cfg->autocrlf_input = cfg_val_eq_ci(val, e->lit);
         cfg->autocrlf = !cfg->autocrlf_input && parse_cfg_bool(val, false, extra);
+    } else if (kind == 12) {
+        if (!val || !*val || strlen(val) >= sizeof(extra->user_name)) extra->needs_git_ident = true;
+        else strcpy(dst, val);
     }
 }
 
