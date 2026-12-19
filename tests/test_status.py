@@ -36,6 +36,37 @@ def main():
         (root / "second").write_text("keep\n")
         run("git", "add", ".")
         run("git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+        lane = root / "linked"
+        run("git", "worktree", "add", "-q", "--detach", lane)
+        base = run("git", "rev-parse", "HEAD").decode().strip()
+
+        def snapshot():
+            return json.loads(subprocess.check_output(
+                [src, "-C", lane, "lane", "snapshot", "--base", base, "--json"], env=env))
+
+        assert snapshot() == dict(state="known", head=base, base=base, paths=[])
+        for name in ("delete", "edit", "copy"):
+            (lane / name).write_text(name)
+        run("git", "-C", lane, "add", ".")
+        run("git", "-C", lane, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-qm", "seed")
+        base = run("git", "-C", lane, "rev-parse", "HEAD").decode().strip()
+        (lane / "duplicate").write_text("copy")
+        run("git", "-C", lane, "add", "duplicate")
+        run("git", "-C", lane, "mv", "tracked", "committed")
+        run("git", "-C", lane, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-qm", "move")
+        head = run("git", "-C", lane, "rev-parse", "HEAD").decode().strip()
+        run("git", "-C", lane, "mv", "second", "staged")
+        (lane / "delete").unlink()
+        (lane / "edit").write_text("unstaged\n")
+        (lane / "dir").mkdir()
+        for name in ("z", "a\nb"):
+            (lane / "dir" / name).touch()
+        assert snapshot() == dict(state="known", head=head, base=base,
+                                  paths=["committed", "copy", "delete", "dir/a\nb", "dir/z",
+                                         "duplicate", "edit", "second", "staged", "tracked"])
+        run("git", "worktree", "remove", "--force", lane)
         included = root / ".git" / "status.conf"
         included.write_text("[status]\nshowUntrackedFiles = normal\n")
         run("git", "config", f"includeIf.gitdir:{included.parent.resolve()}.path", included.name)
