@@ -29,8 +29,6 @@ else ifeq ($(UNAME_S),Darwin)
   ifneq ($(filter arm64-%,$(shell $(CC) $(ARCH_FLAGS) -dumpmachine)),)
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__cstring,__DATA_CONST,__cstring
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__const,__DATA_CONST,__const,-no_function_starts
-    REL_GC_LDFLAGS += -Wl,-mllvm,-inline-threshold=-30,-mllvm,-enable-merge-functions
-    DARWIN_COMPILE_FLAGS := -mllvm -inline-threshold=-30 -mllvm -enable-merge-functions
   else
     REL_GC_LDFLAGS += -Wl,-no_data_const,-no_function_starts
   endif
@@ -43,7 +41,6 @@ ifneq ($(strip $(SOURCE_USE_SYS_ZLIB)),)
 endif
 
 CORE_SRCS := \
-  src/lane.c \
   src/util.c \
   src/hash.c \
   src/inflate.c \
@@ -63,7 +60,7 @@ SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
-SYNC_OBJS := src/sync.o src/switch.o src/status.o src/diff.o src/monitor_$(DIST_OS).o
+SYNC_OBJS := src/sync.o src/switch.o src/status.o src/diff.o src/lane.o src/monitor_$(DIST_OS).o
 
 TARGET := bin/src
 SYNC_TARGET := bin/src-sync
@@ -100,7 +97,7 @@ ifeq ($(STRIP_BINARY),yes)
 endif
 
 %.o: %.c $(HDRS)
-	$(CC) $(CFLAGS) $(if $(GC_CFLAGS),$(DARWIN_COMPILE_FLAGS)) -c -o $@ $<
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 debug:
 	$(MAKE) clean
