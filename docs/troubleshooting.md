@@ -48,7 +48,7 @@ For a `source` result, compare `cloned_files`, `materialized_files` and `attr_fa
 
 ## Resolve a registration timeout
 
-Native registration takes an exclusive `flock` on `source-worktree.lock` in the common Git directory. After about 5,000 ms of contention, `add` reports the path and elapsed time. It exits with status 128.
+Native registration takes an exclusive `flock` on `source-worktree.lock` in the common Git directory. `add` waits up to 5,000 ms without a change of holder. Each change restarts that timer. The total timeout is 30,000 ms. On timeout, `add` reports the path and elapsed time and exits with status 128.
 
 ```sh
 common=$(git rev-parse --git-common-dir)
