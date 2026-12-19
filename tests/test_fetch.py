@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import contextmanager
 import http.server
 import json
 import os
@@ -42,6 +43,8 @@ class Upload(http.server.BaseHTTPRequestHandler):
         if b"command=ls-refs" in data:
             requests += 1
             if broken:
+                stalled.set()
+                assert gate.wait(10)
                 self.reply(b"zzzz", "result")
                 return
             assert gate.wait(10)
@@ -68,7 +71,30 @@ def check(repo):
     git(repo, "fsck", "--full", "--strict")
 
 
-with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server:
+@contextmanager
+def brokers(server):
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        try:
+            yield tmp
+        finally:
+            runtime = Path(tmp, f"source-{os.getuid()}")
+            for path in runtime.glob("*"):
+                if path.is_socket():
+                    path.unlink(missing_ok=True)
+            endpoint = f"http://127.0.0.1:{server.server_port}/source.git"
+            deadline = time.monotonic() + 3
+            while True:
+                processes = subprocess.check_output(["ps", "-axww", "-o", "pid=,command="], text=True)
+                left = [line for line in processes.splitlines()
+                        if (tmp + "/" in line and " fetch " in line) or
+                        (endpoint in line and "remote-http" in line)]
+                if not left or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            assert not left, left
+
+
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, brokers(server) as tmp:
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                       XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="qa", GIT_COMMITTER_NAME="qa",
                       GIT_AUTHOR_EMAIL="qa@example.org", GIT_COMMITTER_EMAIL="qa@example.org")
@@ -192,8 +218,19 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert fetch(trees[0])["outcome"] == "unchanged"
     broken = True
     args = [src, "-C", repo, "fetch", "-q", "origin", "main"]
-    assert subprocess.run(args, timeout=20).returncode == 1
-    assert head.read_bytes() == b""
+    gate.clear()
+    stalled = threading.Event()
+    with subprocess.Popen(args) as pending:
+        try:
+            assert stalled.wait(10)
+            assert head.read_bytes() == b""
+            subprocess.check_call([src, "-C", repo, "fetch", "-q", "--prune", source, "main"], timeout=10)
+            published = head.read_bytes()
+            assert published.startswith(git(source, "rev-parse", "main").encode() + b"\t")
+        finally:
+            gate.set()
+        assert pending.wait(timeout=20) == 1
+    assert head.read_bytes() == published
     broken = False
     git(source, "tag", "published")
     git(repo, "config", "remote.origin.tagOpt", "--tags")
@@ -210,4 +247,5 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert failure.returncode == 128
     assert json.loads(failure.stdout) == {"outcome": "delegated", "exit_code": 128}
     server.shutdown()
-    print("Fetch interoperability and single-flight walls passed")
+
+print("Fetch interoperability and single-flight walls passed")

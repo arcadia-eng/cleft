@@ -16,6 +16,9 @@
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <sys/event.h>
+#else
+#include <sys/inotify.h>
 #endif
 #include <signal.h>
 #include <stdio.h>
@@ -628,14 +631,58 @@ bool source_peer_ok(int fd) {
 #endif
 }
 
-static void serve_status(int listener, const char *runtime, const char *socket_path) {
+static volatile sig_atomic_t stopping;
+
+static void stop_service(int sig) {
+    stopping = sig;
+}
+
+static bool bound_socket(const char *path, const struct stat *bound) {
+    struct stat st;
+    return !lstat(path, &st) && st.st_dev == bound->st_dev && st.st_ino == bound->st_ino;
+}
+
+static int source_service_wait(int listener, const char *path, const struct stat *bound,
+                               const char *watch_dir, int idle_ms, int extra_fd) {
+    struct pollfd fds[] = {{listener, POLLIN, 0}, {extra_fd, POLLIN, 0}};
+    double deadline = source_now_ms() + idle_ms;
+    while (!stopping) {
+        double left = deadline - source_now_ms();
+        int tick = left >= 200 ? 200 : left > 0 ? (int)left : 0;
+        int n = poll(fds, extra_fd < 0 ? 1 : 2, tick);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 || stopping || !bound_socket(path, bound) || (watch_dir && access(watch_dir, F_OK)))
+            break;
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+            return -1;
+        if (fds[0].revents & POLLIN)
+            return 1;
+        if (n || source_now_ms() >= deadline)
+            break;
+    }
+    return 0;
+}
+
+static void serve_status(int listener, const char *runtime, const char *socket_path,
+                         const struct stat *bound, source_wait *wait_ready) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     signal(SIGPIPE, SIG_IGN);
-    bool ready = !monitor_start(root, runtime) && snapshot();
-    struct pollfd poller = {.fd = listener, .events = POLLIN};
-    while (poll(&poller, 1, 300000) > 0) {
+#ifdef __APPLE__
+    int git = open(".git", O_EVTONLY | O_CLOEXEC);
+    int removed = kqueue();
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)git, EVFILT_VNODE, EV_ADD, NOTE_DELETE | NOTE_RENAME, 0, NULL);
+    bool watching = git >= 0 && removed >= 0 && !fcntl(removed, F_SETFD, FD_CLOEXEC) &&
+                    !kevent(removed, &event, 1, NULL, 0, NULL);
+#else
+    int removed = inotify_init1(IN_CLOEXEC);
+    bool watching = removed >= 0 && inotify_add_watch(removed, ".git", IN_DELETE_SELF | IN_MOVE_SELF) >= 0;
+#endif
+    bool ready = watching && !monitor_start(root, runtime) && snapshot();
+    while (ready && wait_ready(listener, socket_path, bound, root, 300000, removed) > 0) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0)
             break;
@@ -646,17 +693,20 @@ static void serve_status(int listener, const char *runtime, const char *socket_p
         timeout.tv_sec = 5;
         if (timed && !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) &&
             source_peer_ok(fd) && read(fd, &mode, 1) == 1) {
-            ready = ready && reconcile();
+            ready = reconcile();
             if (ready && render(mode, &out) && !source_write_all(fd, &out.len, sizeof(out.len)))
                 source_write_all(fd, out.data, out.len);
         }
         source_buf_free(&out);
         close(fd);
-        if (!ready)
-            break;
     }
-    unlink(socket_path);
+    if (bound_socket(socket_path, bound))
+        unlink(socket_path);
     close(listener);
+    close(removed);
+#ifdef __APPLE__
+    close(git);
+#endif
     monitor_stop();
     source_buf_free(&pending);
     clear_snapshot();
@@ -689,7 +739,9 @@ static int launch(const struct sockaddr_un *addr, const char *runtime, source_se
     if (listener < 0)
         return -1;
     unlink(addr->sun_path);
-    if (bind(listener, (const struct sockaddr *)addr, sizeof(*addr)) || listen(listener, 64)) {
+    struct stat bound;
+    if (bind(listener, (const struct sockaddr *)addr, sizeof(*addr)) ||
+        lstat(addr->sun_path, &bound) || listen(listener, 64)) {
         close(listener);
         return -1;
     }
@@ -704,7 +756,11 @@ static int launch(const struct sockaddr_un *addr, const char *runtime, source_se
                 _exit(1);
         if (null > 3)
             close(null);
-        serve(3, runtime, addr->sun_path);
+        struct sigaction action = {.sa_handler = stop_service};
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL))
+            _exit(1);
+        serve(3, runtime, addr->sun_path, &bound, source_service_wait);
         _exit(0);
     }
     close(listener);

@@ -3,7 +3,10 @@
 
 #include "index.h"
 
-typedef void source_service(int listener, const char *dir, const char *path);
+typedef int source_wait(int listener, const char *path, const struct stat *bound,
+                        const char *watch_dir, int idle_ms, int extra_fd);
+typedef void source_service(int listener, const char *dir, const char *path,
+                            const struct stat *bound, source_wait *wait_ready);
 
 bool source_private_dir(const char *dir, uid_t owner);
 int source_service_connect(const char *dir, const char *name, source_service *serve);
