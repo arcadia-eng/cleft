@@ -37,6 +37,7 @@ struct Path {
     Path *next, *modified, **link, *recheck;
     const source_index_entry *entry;
     size_t slot;
+    unsigned refreshed;
     char x, y;
     bool directory, linked;
     char name[];
@@ -46,17 +47,25 @@ static Path **table, **dirty, *modified;
 static Path *links;
 static char untracked;
 static bool ordered, default_order, native_diff;
-static size_t buckets, count, capacity;
+static size_t buckets, count, capacity, transient;
+static unsigned pass;
 static source_arena arena = {.default_block_size = 65536};
 
-static Path *lookup_n(const char *name, size_t len) {
+static Path *lookup_n(const char *name, size_t len, bool create) {
     size_t h = 0;
-    for (size_t i = 0; i < len; i++)
-        h = h * 131 + (unsigned char)name[i];
+    for (size_t i = 0; i < len; i++) {
+        unsigned c = (unsigned char)name[i];
+        if (cfg.ignore_case && c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+        h = h * 131 + c;
+    }
     Path **head = &table[h % buckets];
     for (Path *p = *head; p; p = p->next)
-        if (!strncmp(p->name, name, len) && !p->name[len])
+        if ((!strncmp(p->name, name, len) && !p->name[len]) ||
+            (cfg.ignore_case && (p->entry || p->directory) && source_str_eq_ci_n(name, len, p->name)))
             return p;
+    if (!create)
+        return NULL;
     Path *p = source_arena_alloc(&arena, sizeof(*p) + len + 1, _Alignof(Path));
     if (!p)
         return NULL;
@@ -67,7 +76,7 @@ static Path *lookup_n(const char *name, size_t len) {
     return p;
 }
 
-static Path *lookup(const char *name) { return lookup_n(name, strlen(name)); }
+static Path *lookup(const char *name) { return lookup_n(name, strlen(name), true); }
 
 static bool mark(Path *p, char x, char y) {
     if (!p)
@@ -216,6 +225,8 @@ static bool default_patch_option(const char *key, const char *value) {
     if (!strcmp(key, "color.ui") || !strcmp(key, "color.diff"))
         return value && (source_str_eq_ci(value, "auto") || source_str_eq_ci(value, "never") ||
                          !source_parse_git_bool(value, false));
+    if (!strcmp(key, "core.bigfilethreshold"))
+        return false;
     if (!strcmp(key, "core.abbrev"))
         return value && source_str_eq_ci(value, "auto");
     if (!strcmp(key, "core.quotepath"))
@@ -239,6 +250,8 @@ static bool parse_config(source_buf *list) {
             native_diff = false;
         if (!strcmp(key, "core.filemode"))
             cfg.file_mode = source_config_parse_bool(value, true);
+        else if (!strcmp(key, "core.ignorecase"))
+            cfg.ignore_case = source_config_parse_bool(value, true);
         else if (!strcmp(key, "core.sparsecheckout"))
             cfg.sparse_checkout = source_config_parse_bool(value, true);
         else if (!strcmp(key, "core.autocrlf"))
@@ -295,7 +308,14 @@ static bool metadata(void) {
             (!remember(root, file) || (i == 1 && !raw_attributes(file))))
             return false;
     source_buf list = {0};
+    Stamp *before = stamps;
+    bool patch_allowed = native_diff;
     bool ok = source_config_list(&list) && parse_config(&list);
+    if (ok && stamps != before) {
+        before = stamps;
+        native_diff = patch_allowed;
+        ok = source_config_list(&list) && parse_config(&list) && stamps == before && current();
+    }
     source_buf_free(&list);
     return ok;
 }
@@ -327,7 +347,7 @@ static bool snapshot(void) {
         if (e->mode == 0160000 || e->ext_flags || (e->flags & SOURCE_CE_VALID))
             return false;
         Path *p = lookup(e->path);
-        if (!p)
+        if (!p || p->entry)
             return false;
         p->entry = e;
         struct stat st;
@@ -339,7 +359,7 @@ static bool snapshot(void) {
                 return false;
         }
         for (const char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
-            Path *parent = lookup_n(p->name, (size_t)(s + 1 - p->name));
+            Path *parent = lookup_n(p->name, (size_t)(s + 1 - p->name), true);
             if (!parent)
                 return false;
             if (!parent->directory) {
@@ -363,8 +383,11 @@ static bool snapshot(void) {
         }
         Path *p = lookup(r + 3);
         ok = p && !p->slot && mark(p, r[0], r[1]);
+        if (ok && r[0] == '?' && r[n - 1] == '/')
+            ok = remember(p->name, ".git") != NULL;
         i += n + 1;
     }
+    transient = pass = 0;
     source_buf_free(&b);
     return ok;
 }
@@ -387,11 +410,16 @@ void status_event(const char *path, int directory) {
     pthread_mutex_unlock(&lock);
 }
 
-static bool refresh(const char *name) {
-    Path *p = lookup(name);
-    struct stat st;
+static bool refresh(Path *p, source_buf *unknown) {
     if (!p)
         return false;
+    if (p->refreshed == pass)
+        return true;
+    if (!p->refreshed && !p->entry && p->x == ' ')
+        transient++;
+    p->refreshed = pass;
+    const char *name = p->name;
+    struct stat st;
     if (!p->entry && p->x != ' ' && p->x != '?')
         return false;
     if (lstat(name, &st)) {
@@ -400,13 +428,11 @@ static bool refresh(const char *name) {
         return mark(p, p->entry ? p->x : ' ', p->entry ? 'D' : ' ');
     }
     if (!p->entry) {
-        if (*name == ':')
-            return false;
         if (S_ISDIR(st.st_mode))
             return false;
-        const char *args[] = {"check-ignore", "--no-index", "-q", "--", name, NULL};
-        int rc = source_run_git_capture(NULL, args, true, NULL);
-        return rc == 0 ? mark(p, ' ', ' ') : rc == 1 && mark(p, '?', '?');
+        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
+            return mark(p, ' ', ' ');
+        return *name != ':' && !source_buf_append(unknown, name, strlen(name) + 1) && mark(p, '?', '?');
     }
     const source_index_entry *e = p->entry;
     if (!S_ISREG(st.st_mode) || (e->mode & 0170000) != 0100000)
@@ -430,6 +456,26 @@ static bool refresh(const char *name) {
     return mark(p, p->x, changed ? 'M' : ' ');
 }
 
+static bool refresh_event(const char *name, source_buf *unknown) {
+    for (const char *s = strchr(name, '/'); s; s = strchr(s + 1, '/')) {
+        Path *parent = lookup_n(name, (size_t)(s + 1 - name), false);
+        if (parent && parent->x == '?')
+            return true;
+    }
+    return refresh(lookup(name), unknown);
+}
+
+static bool check_ignored(const source_buf *unknown) {
+    const char *args[] = {"check-ignore", "--no-index", "--stdin", "-z", NULL};
+    source_buf ignored = {0};
+    int rc = source_run_git(NULL, args, &ignored, NULL, unknown->data, unknown->len);
+    bool ok = (rc == 0 || rc == 1) && (!ignored.len || !ignored.data[ignored.len - 1]);
+    for (size_t i = 0; ok && i < ignored.len; i += strlen(ignored.data + i) + 1)
+        ok = mark(lookup(ignored.data + i), ' ', ' ');
+    source_buf_free(&ignored);
+    return ok;
+}
+
 static bool reconcile(void) {
     if (monitor_flush())
         return false;
@@ -440,13 +486,21 @@ static bool reconcile(void) {
     rebuild = false;
     pthread_mutex_unlock(&lock);
     bool ok = !failed;
-    if (ok && (reset || !current())) {
+    pass++;
+    if (ok && (reset || !pass || !current())) {
         ok = snapshot() && current();
     } else if (ok) {
+        source_buf unknown = {0};
         for (Path *p = links; ok && p; p = p->recheck)
-            ok = refresh(p->name);
-        for (size_t i = 0; ok && i < events.len; i += strlen(events.data + i) + 1)
-            ok = refresh(events.data + i);
+            ok = refresh(p, &unknown);
+        enum { MAX_TRANSIENT = 4096 };
+        for (size_t i = 0; ok && transient < MAX_TRANSIENT && i < events.len; i += strlen(events.data + i) + 1)
+            ok = refresh_event(events.data + i, &unknown);
+        if (ok && transient >= MAX_TRANSIENT)
+            ok = snapshot();
+        else if (ok && unknown.len)
+            ok = check_ignored(&unknown);
+        source_buf_free(&unknown);
         if (ok && (events.len || links))
             ok = current();
     }
@@ -514,7 +568,7 @@ static bool render(char mode, source_buf *out) {
                 continue;
             if (mode != 'a') {
                 for (const char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
-                    Path *dir = lookup_n(p->name, (size_t)(s + 1 - p->name));
+                    Path *dir = lookup_n(p->name, (size_t)(s + 1 - p->name), true);
                     if (!dir)
                         return false;
                     if (!dir->directory) {

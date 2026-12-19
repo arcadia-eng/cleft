@@ -25,10 +25,12 @@ def main():
 
         def compare(*args):
             actual = run(src, *args)
-            expected = run("git", *args)
+            expected = run("git", "--no-optional-locks", *args)
             assert actual == expected, (args, actual, expected)
 
         run("git", "init", "-q")
+        trace = root / ".git" / "trace.json"
+        env["GIT_TRACE2_EVENT"] = str(trace)
         tracked = root / "tracked"
         tracked.write_text("before\n")
         (root / "second").write_text("keep\n")
@@ -53,9 +55,22 @@ def main():
                 assert run(src, "diff", "--name-only", no_git=True) == run("git", "diff", "--name-only")
             assert actual == expected, (actual, expected)
 
+        upper = root / "TRACKED"
+        if upper.exists() and run("git", "config", "--bool", "core.ignorecase").strip() == b"true":
+            tracked.rename(upper)
+            upper.write_text("changed case\n")
+            assert run(src, "status", "--porcelain", no_git=True) == b" M tracked\n"
+            patch()
+            upper.rename(tracked)
+
         for data in (b"before\nappend\n", b"edit\n", b"before"):
             tracked.write_bytes(data)
             patch()
+        run("git", "config", "core.bigFileThreshold", "1k")
+        tracked.write_bytes(b"x" * 1100 + b"\n")
+        patch(native=False)
+        run("git", "config", "--unset", "core.bigFileThreshold")
+        tracked.write_bytes(b"before")
         run("git", "add", "tracked")
         for data in (b"after", b"before\n"):
             tracked.write_bytes(data)
@@ -129,8 +144,21 @@ def main():
         compare("status", "--porcelain", "-uall")
         run("git", "config", "status.showUntrackedFiles", "normal")
         assert run(src, "status", "--porcelain", no_git=True) == b" M tracked\n?? new\n"
-        (root / ".gitignore").write_text("new\n")
+        (root / ".gitignore").write_text("new\n*.ignored\n")
         compare("status", "--porcelain")
+        trace.write_text("")
+        for i in range(10):
+            (root / f"{i}.ignored").touch()
+        fifo = root / "test.fifo"
+        fifo.touch()
+        compare("status", "--porcelain", "-uall")
+        events = map(json.loads, trace.read_text().splitlines())
+        commands = [event["name"] for event in events if event["event"] == "cmd_name"]
+        assert commands.count("check-ignore") == 1, commands
+        fifo.unlink()
+        os.mkfifo(fifo)
+        compare("status", "--porcelain", "-uall")
+        fifo.unlink()
         (root / "dir").mkdir()
         (root / "dir/file").touch()
         compare("status", "-s")
@@ -145,6 +173,14 @@ def main():
         compare("diff", "--cached")
         compare("diff")
         assert any(row.get("from") == "second" for row in json.loads(run(src, "status", "--json")))
+
+        run("git", "reset", "-q", "HEAD")
+        run("git", "init", "-q", "inner")
+        nested = root / "inner/file"
+        nested.touch()
+        compare("status", "--porcelain", "-uall")
+        nested.write_text("inside\n")
+        compare("status", "--porcelain", "-uall")
 
 
 if __name__ == "__main__":
