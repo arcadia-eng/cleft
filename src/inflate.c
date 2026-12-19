@@ -355,7 +355,7 @@ static int inf_block_stored(inf_state *s) {
     uint16_t len = (uint16_t)((uint16_t)s->src[s->pos] | ((uint16_t)s->src[s->pos + 1] << 8));
     uint16_t nlen = (uint16_t)((uint16_t)s->src[s->pos + 2] | ((uint16_t)s->src[s->pos + 3] << 8));
     s->pos += 4;
-    if ((uint16_t)(len ^ 0xffffu) != nlen) {
+    if (((uint32_t)len ^ (uint32_t)nlen) != 0xffffu) {
         return SOURCE_ERR_FORMAT;
     }
     size_t take = len;
