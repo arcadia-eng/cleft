@@ -533,7 +533,7 @@ static bool cacheable = true;
 static char *worktree_config;
 
 static void remember(const char *path) {
-    if (!cacheable || !path)
+    if (!cacheable || !path || eq(path, "/dev/null"))
         return;
     if (*path != '/') {
         cacheable = false;
