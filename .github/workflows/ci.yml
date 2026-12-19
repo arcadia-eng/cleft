@@ -139,3 +139,33 @@ jobs:
           ./tests/test_unit
           bash tests/test_parity.sh ./bin/src
           bash tests/test_gc.sh ./bin/src
+
+  linux-debian12:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build in Debian 12 and verify glibc <= 2.36 ABI
+        run: |
+          docker build -t source-debian12 - <<'EOF'
+          FROM debian:bookworm-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12 \
+            make dist
+          python3 - <<'PY'
+          import re, subprocess, sys
+          for binary in ("bin/src", "bin/src-sync"):
+              out = subprocess.check_output(["objdump", "-T", binary], text=True)
+              vers = sorted(set(re.findall(r"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", out)),
+                            key=lambda s: tuple(int(x) for x in s.split(".")))
+              print(f"{binary}: {vers}")
+              bad = [v for v in vers if tuple(int(x) for x in v.split(".")) > (2, 36)]
+              if bad:
+                  sys.exit(f"{binary} requires GLIBC > 2.36: {bad}")
+          PY
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12 \
+            make test-unit
+          bash tests/test_parity.sh ./bin/src
+          bash tests/test_gc.sh ./bin/src

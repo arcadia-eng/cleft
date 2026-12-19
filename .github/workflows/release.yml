@@ -26,16 +26,45 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tests/check_hygiene.py
-      - run: make test
-      - name: Build and verify archive
+      - name: Build and verify archive (macOS)
+        if: startsWith(matrix.platform, 'darwin-')
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
+          make test
           make dist
           version=$(./bin/src --version)
           test "$GITHUB_REF_NAME" = "v${version#src }"
           test -s "dist/source-${version#src }-$PLATFORM.tar.gz"
           (cd dist && shasum -a 256 -c SHA256SUMS)
+      - name: Build and verify archive (Linux Debian 12 ABI)
+        if: startsWith(matrix.platform, 'linux-')
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker build -t source-debian12 - <<'EOF'
+          FROM debian:bookworm-slim
+          RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12             make dist
+          python3 - <<'PY'
+          import re, subprocess, sys
+          for binary in ("bin/src", "bin/src-sync"):
+              out = subprocess.check_output(["objdump", "-T", binary], text=True)
+              vers = sorted(set(re.findall(r"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", out)),
+                            key=lambda s: tuple(int(x) for x in s.split(".")))
+              print(f"{binary}: {vers}")
+              bad = [v for v in vers if tuple(int(x) for x in v.split(".")) > (2, 36)]
+              if bad:
+                  sys.exit(f"{binary} requires GLIBC > 2.36: {bad}")
+          PY
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12             make test-unit
+          bash tests/test_parity.sh ./bin/src
+          bash tests/test_gc.sh ./bin/src
+          version=$(./bin/src --version)
+          test "$GITHUB_REF_NAME" = "v${version#src }"
+          test -s "dist/source-${version#src }-$PLATFORM.tar.gz"
+          (cd dist && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.platform }}
