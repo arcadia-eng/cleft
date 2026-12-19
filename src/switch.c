@@ -11,11 +11,20 @@
 #include "worktree.h"
 
 #include <errno.h>
+#include <stdalign.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/mman.h>
 #include <time.h>
+
+typedef struct directory directory;
+struct directory {
+    directory *parent, *previous;
+    const char *path, *name;
+    size_t len;
+    int fd;
+    bool created, prune;
+};
 
 typedef struct {
     const source_repo *repo;
@@ -27,15 +36,35 @@ typedef struct {
     int index_fd;
     source_config_extra extra;
     source_oid head, target;
-    bool ignore_case, published;
+    directory *dirs;
+    bool ignore_case;
 } switch_state;
 
-static int compare_paths(const void *a, const void *b) {
-    return strcasecmp(*(const char *const *)a, *(const char *const *)b);
+static int path_byte(unsigned char c) {
+    if (!c) return 0;
+    if (c == '/') return 1;
+    return (c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c) + 1;
 }
 
-static bool distinct_targets(const source_diff *diff) {
-    if (diff->count < 2) return true;
+static int path_order(const void *a, const void *b, bool overlap) {
+    const char *x = *(const char *const *)a, *y = *(const char *const *)b;
+    for (;;) {
+        int l = path_byte((unsigned char)*x++), r = path_byte((unsigned char)*y++);
+        if (overlap && l <= 1 && r <= 1 && (!l || !r)) return 0;
+        if (l != r || !l) return l - r;
+    }
+}
+
+static int compare_paths(const void *a, const void *b) {
+    return path_order(a, b, false);
+}
+
+static int compare_targets(const void *a, const void *b) {
+    return path_order(a, b, true);
+}
+
+static bool distinct_targets(const source_diff *diff, const source_index *idx) {
+    if (!diff->count) return true;
     const char **paths = calloc(diff->count, sizeof(*paths));
     if (!paths) return false;
     size_t n = 0;
@@ -43,40 +72,39 @@ static bool distinct_targets(const source_diff *diff) {
         if (diff->items[i].kind != SOURCE_DELETE) paths[n++] = diff->items[i].after.path;
     qsort(paths, n, sizeof(*paths), compare_paths);
     bool ok = true;
-    for (size_t i = 0; ok && i < n; i++) {
-        if (i && !strcasecmp(paths[i - 1], paths[i])) ok = false;
-        char buf[SOURCE_PATH_MAX];
-        strcpy(buf, paths[i]);
-        const char *prefix = buf;
-        char *slash;
-        while ((slash = strrchr(buf, '/'))) {
-            *slash = 0;
-            if (bsearch(&prefix, paths, n, sizeof(*paths), compare_paths)) ok = false;
-        }
+    for (size_t i = 1; ok && i < n; i++)
+        ok = compare_targets(paths + i - 1, paths + i) != 0;
+    for (size_t i = 0, j = 0; ok && n && i < idx->count; i++) {
+        const char *path = idx->entries[i].path;
+        while (j < diff->count && strcmp(diff->items[j].after.path, path) < 0) j++;
+        if (j < diff->count && !strcmp(diff->items[j].after.path, path)) continue;
+        ok = !bsearch(&path, paths, n, sizeof(*paths), compare_targets);
     }
     free(paths);
     return ok;
 }
 
 typedef struct {
-    char *temp;
+    char temp[64];
+    const char *leaf;
+    int fd, status;
     struct stat original;
 } replacement;
 
-static bool matches(const char *path, const source_index_entry *entry, source_hash_alg alg,
+static bool matches(int parent, const char *path, const source_index_entry *entry, source_hash_alg alg,
                     struct stat *st, const source_index *idx) {
     source_oid oid;
-    if (lstat(path, st)) return false;
+    if (fstatat(parent, path, st, AT_SYMLINK_NOFOLLOW)) return false;
     if (S_ISLNK(entry->mode)) {
         char target[SOURCE_PATH_MAX];
-        ssize_t n = readlink(path, target, sizeof(target));
+        ssize_t n = readlinkat(parent, path, target, sizeof(target));
         return n > 0 && (size_t)n < sizeof(target) &&
                !source_hash_git_object(alg, "blob", target, (size_t)n, true, &oid) && source_oid_eq(&oid, &entry->oid);
     }
     if (!S_ISREG(st->st_mode) || ((st->st_mode ^ entry->mode) & 0100)) return false;
-    if (idx && entry->file_size && st->st_mtime < idx->index_mtime.tv_sec &&
+    if (idx && source_index_entry_is_certifiable(entry, &idx->index_mtime) &&
         source_index_entry_matches_stat(entry, st, true, true)) return true;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    int fd = openat(parent, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     int rc = source_hash_file_as_blob(alg, fd, (uint64_t)st->st_size, true, &oid);
     close(fd);
@@ -126,7 +154,83 @@ static bool attributes_safe(const char *path, const source_index *idx) {
     return true;
 }
 
-static bool parents_safe(const char *path, const source_index *idx, bool create) {
+static int open_parent(switch_state *state, const source_index *idx, source_diff *diff,
+                       const source_change *change, replacement *file) {
+    const char *path = change->after.path;
+    if (!source_path_is_safe(path, strlen(path))) return SOURCE_ERR_FALLBACK;
+    directory *dir = state->dirs;
+    while (dir && (strncmp(path, dir->path, dir->len) || path[dir->len] != '/')) dir = dir->parent;
+    file->fd = dir ? dir->fd : AT_FDCWD;
+    file->leaf = path + (dir ? dir->len + 1 : 0);
+    for (const char *p = file->leaf; *p; p++) {
+#ifdef __APPLE__
+        if ((unsigned char)*p >= 128) return SOURCE_ERR_FALLBACK;
+#endif
+        if (*p != '/') continue;
+        size_t len = (size_t)(p - path);
+        size_t pos = source_index_lower_bound(idx, path, len);
+        if (pos < idx->count && idx->entries[pos].path_len == len &&
+            !memcmp(path, idx->entries[pos].path, len)) return SOURCE_ERR_FALLBACK;
+        directory *next = source_arena_alloc(&diff->paths, sizeof(*next), alignof(directory));
+        char *name = source_arena_strndup(&diff->paths, file->leaf, (size_t)(p - file->leaf));
+        if (!next || !name) return SOURCE_ERR_NOMEM;
+        int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        int fd = openat(file->fd, name, flags);
+        bool created = false;
+        if (fd < 0 && errno == ENOENT && !mkdirat(file->fd, name, 0777)) {
+            created = true;
+            fd = openat(file->fd, name, flags);
+        }
+        if (fd < 0) {
+            struct stat st;
+            if (created) unlinkat(file->fd, name, AT_REMOVEDIR);
+            if (!fstatat(file->fd, name, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) {
+                fprintf(stderr, "refusing to switch through symlink: %.*s\n", (int)len, path);
+                return SOURCE_ERR_EXISTS;
+            }
+            return SOURCE_ERR_FALLBACK;
+        }
+        *next = (directory){dir, state->dirs, path, name, len, fd, created, false};
+        state->dirs = dir = next;
+        file->fd = fd;
+        file->leaf = p + 1;
+        char attrs[SOURCE_PATH_MAX];
+        if (snprintf(attrs, sizeof(attrs), "%.*s/.gitattributes", (int)len, path) >= SOURCE_PATH_MAX ||
+            !attributes_safe(attrs, idx)) return SOURCE_ERR_FALLBACK;
+    }
+    if (dir && change->kind == SOURCE_DELETE) dir->prune = true;
+    return SOURCE_OK;
+}
+
+static int prepare(const source_index *idx, source_hash_alg alg, source_change *c, replacement *file) {
+    const char *path = c->after.path;
+    if (!supported(c->kind == SOURCE_DELETE ? &c->before : &c->after)) return SOURCE_ERR_FALLBACK;
+    size_t i = source_index_lower_bound(idx, path, c->after.path_len);
+    c->index_pos = i;
+    const source_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
+    if (c->kind == SOURCE_ADD) {
+        struct stat st;
+        if ((e && !strcmp(e->path, path)) || !fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
+            errno != ENOENT) return SOURCE_ERR_FALLBACK;
+        char prefix[SOURCE_PATH_MAX];
+        size_t len = c->after.path_len;
+        memcpy(prefix, path, len);
+        prefix[len++] = '/';
+        size_t lo = source_index_lower_bound(idx, prefix, len);
+        if (lo < idx->count && !strncmp(idx->entries[lo].path, prefix, len)) return SOURCE_ERR_FALLBACK;
+        return SOURCE_OK;
+    }
+    if (!e || strcmp(e->path, path) || e->mode != c->before.mode ||
+        !source_oid_eq(&e->oid, &c->before.oid) || (e->flags & SOURCE_CE_VALID) ||
+        e->ext_flags) return SOURCE_ERR_FALLBACK;
+    if (!matches(file->fd, file->leaf, e, alg, &file->original, idx)) {
+        fprintf(stderr, "local changes would be overwritten by switch: %s\n", path);
+        return SOURCE_ERR_EXISTS;
+    }
+    return SOURCE_OK;
+}
+
+static bool donor_safe(const char *path) {
     char buf[SOURCE_PATH_MAX];
     if (!source_path_is_safe(path, strlen(path))) return false;
     strcpy(buf, path);
@@ -137,72 +241,28 @@ static bool parents_safe(const char *path, const source_index *idx, bool create)
         if (*p != '/') continue;
         *p = 0;
         struct stat st;
-        if (idx) {
-            size_t pos = source_index_lower_bound(idx, buf, (size_t)(p - buf));
-            if (pos < idx->count && !strcmp(buf, idx->entries[pos].path)) return false;
-        }
-        if (lstat(buf, &st)) {
-            if (errno != ENOENT) return false;
-            if (create && mkdir(buf, 0777) &&
-                (errno != EEXIST || lstat(buf, &st) || !S_ISDIR(st.st_mode))) return false;
-        } else if (!S_ISDIR(st.st_mode)) return false;
-        if (idx) {
-            char attrs[SOURCE_PATH_MAX];
-            if (source_path_join(attrs, sizeof(attrs), buf, ".gitattributes") || !attributes_safe(attrs, idx)) return false;
-        }
+        if (lstat(buf, &st) || !S_ISDIR(st.st_mode)) return false;
         *p = '/';
     }
     return true;
 }
 
-static bool prepare(const source_index *idx, source_hash_alg alg, const source_diff *diff, size_t j, replacement *file) {
-    source_change *c = &diff->items[j];
-    const char *path = c->after.path;
-    if ((j && strcmp(diff->items[j - 1].after.path, path) >= 0) || !parents_safe(path, idx, false)) return false;
-    if (!supported(c->kind == SOURCE_DELETE ? &c->before : &c->after)) return false;
-    size_t i = source_index_lower_bound(idx, path, c->after.path_len);
-    c->index_pos = i;
-    const source_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
-    if (c->kind == SOURCE_ADD) {
-        struct stat st;
-        if ((e && !strcmp(e->path, path)) || !lstat(path, &st) || errno != ENOENT) return false;
-        char prefix[SOURCE_PATH_MAX];
-        size_t len = c->after.path_len;
-        memcpy(prefix, path, len);
-        prefix[len++] = '/';
-        size_t lo = source_index_lower_bound(idx, prefix, len);
-        if (lo < idx->count && !strncmp(idx->entries[lo].path, prefix, len)) return false;
-    } else if (!e || strcmp(e->path, path) || e->mode != c->before.mode ||
-               !source_oid_eq(&e->oid, &c->before.oid) || (e->flags & SOURCE_CE_VALID) ||
-               e->ext_flags || !matches(path, e, alg, &file->original, idx)) return false;
-    return true;
-}
-
-static bool stage_file(source_odb *odb, source_change *c, replacement *file, size_t slot) {
+static bool stage_file(source_odb *odb, source_change *c, replacement *file) {
     source_index_entry *entry = &c->after;
-    char parent[SOURCE_PATH_MAX], name[80];
-    if (!parents_safe(entry->path, NULL, true) || source_path_dirname(entry->path, parent, sizeof(parent))) return false;
-    snprintf(name, sizeof(name), ".source-%ld-%zu", (long)getpid(), slot);
-    char *temp = source_path_join_alloc(parent, name);
-    if (!temp) return false;
+    const char *temp = file->temp;
     struct stat st;
-    if (c->donor && parents_safe(c->donor->path, NULL, false) &&
+    if (c->donor && donor_safe(c->donor->path) &&
         !lstat(c->donor->path, &st) && S_ISREG(st.st_mode) && (st.st_mode & 07777) == (entry->mode & 0777) &&
         !source_cow_clone_file_simple(c->donor->path, temp, (mode_t)(entry->mode & 0777))) {
-        if (matches(temp, entry, odb->hash_alg, &st, NULL)) {
-            file->temp = temp;
+        if (matches(AT_FDCWD, temp, entry, odb->hash_alg, &st, NULL)) {
             source_index_entry_set_stat(entry, &st);
             return true;
         }
         unlink(temp);
     }
     source_target_entry target = {.mode = entry->mode, .oid = entry->oid};
-    if (write_odb_entry_at(odb, AT_FDCWD, temp, &target, S_ISLNK(entry->mode))) {
-        free(temp);
-        return false;
-    }
-    file->temp = temp;
-    if (!target.has_stat || (S_ISREG(entry->mode) && ((target.out_stat.st_mode ^ entry->mode) & 0100))) return false;
+    if (write_odb_entry_at(odb, AT_FDCWD, temp, &target, S_ISLNK(entry->mode)) ||
+        !target.has_stat || (S_ISREG(entry->mode) && ((target.out_stat.st_mode ^ entry->mode) & 0100))) return false;
     source_index_entry_set_stat(entry, &target.out_stat);
     return true;
 }
@@ -221,9 +281,9 @@ static void *stage_batch(void *arg) {
         size_t i = work->next++;
         if (i >= work->diff->count) return NULL;
         source_change *c = &work->diff->items[i];
-        if (work->index) {
-            if (!prepare(work->index, work->odb->hash_alg, work->diff, i, &work->files[i])) return work;
-        } else if (c->kind != SOURCE_DELETE && !stage_file(work->odb, c, &work->files[i], i)) return work;
+        replacement *file = &work->files[i];
+        if (work->index) file->status = prepare(work->index, work->odb->hash_alg, c, file);
+        else if (c->kind != SOURCE_DELETE && !stage_file(work->odb, c, file)) return work;
     }
 }
 
@@ -241,40 +301,47 @@ static bool stage_files(source_odb *odb, const source_diff *diff, replacement *f
     return ok;
 }
 
-static void prune(const char *path, const char *cwd) {
-    char buf[SOURCE_PATH_MAX];
-    strcpy(buf, path);
-    char *slash;
-    while ((slash = strrchr(buf, '/'))) {
-        *slash = 0;
-        char dir[SOURCE_PATH_MAX];
-        if (source_path_realpath(buf, dir, sizeof(dir)) || source_path_is_within(dir, cwd) || rmdir(buf)) break;
+static void close_parents(switch_state *state, bool committed) {
+    for (directory *dir = state->dirs; dir; dir = dir->previous) {
+        close(dir->fd);
+        int parent = dir->parent ? dir->parent->fd : AT_FDCWD;
+        if (!committed) {
+            if (dir->created) unlinkat(parent, dir->name, AT_REMOVEDIR);
+        } else if (dir->prune) {
+            char path[SOURCE_PATH_MAX], real[SOURCE_PATH_MAX];
+            memcpy(path, dir->path, dir->len);
+            path[dir->len] = 0;
+            if (!source_path_realpath(path, real, sizeof(real)) && !source_path_is_within(real, state->cwd) &&
+                !unlinkat(parent, dir->name, AT_REMOVEDIR) && dir->parent) dir->parent->prune = true;
+        }
     }
 }
 
-static int install(const source_change *c, replacement *file, const char *cwd) {
-    const char *path = c->after.path;
-    if (!parents_safe(path, NULL, false)) return -1;
-    if (c->kind == SOURCE_ADD) {
+static int move_file(int from_fd, const char *from, int to_fd, const char *to, bool exchange) {
 #ifdef __APPLE__
-        return renamex_np(file->temp, path, RENAME_EXCL);
+    return renameatx_np(from_fd, from, to_fd, to, exchange ? RENAME_SWAP : RENAME_EXCL);
 #else
-        return renameat2(AT_FDCWD, file->temp, AT_FDCWD, path, RENAME_NOREPLACE);
+    return renameat2(from_fd, from, to_fd, to, exchange ? RENAME_EXCHANGE : RENAME_NOREPLACE);
 #endif
+}
+
+static int install(const source_change *c, const replacement *file, bool undo) {
+    if (!undo && c->kind != SOURCE_ADD) {
+        struct stat st;
+        if (fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
+            st.st_dev != file->original.st_dev || st.st_ino != file->original.st_ino ||
+            st.st_size != file->original.st_size || st.st_mode != file->original.st_mode ||
+#ifdef __APPLE__
+            st.st_ctimespec.tv_nsec != file->original.st_ctimespec.tv_nsec ||
+#else
+            st.st_ctim.tv_nsec != file->original.st_ctim.tv_nsec ||
+#endif
+            st.st_ctime != file->original.st_ctime) return -1;
     }
-    struct stat st;
-    if (lstat(path, &st) || st.st_dev != file->original.st_dev || st.st_ino != file->original.st_ino ||
-        st.st_size != file->original.st_size || st.st_mode != file->original.st_mode ||
-#ifdef __APPLE__
-        st.st_ctimespec.tv_nsec != file->original.st_ctimespec.tv_nsec ||
-#else
-        st.st_ctim.tv_nsec != file->original.st_ctim.tv_nsec ||
-#endif
-        st.st_ctime != file->original.st_ctime) return -1;
-    if (file->temp) return rename(file->temp, path);
-    if (unlink(path)) return -1;
-    prune(path, cwd);
-    return 0;
+    if (c->kind == (undo ? SOURCE_ADD : SOURCE_DELETE))
+        return move_file(file->fd, file->leaf, AT_FDCWD, file->temp, false);
+    return move_file(AT_FDCWD, file->temp, file->fd, file->leaf,
+                     c->kind != SOURCE_ADD && c->kind != SOURCE_DELETE);
 }
 
 static int rebuild_index(const switch_state *state, const source_index *idx,
@@ -366,32 +433,47 @@ static void *verify_index(void *arg) {
     return NULL;
 }
 
-static replacement *preflight(source_odb *odb, const source_oid *from, const source_oid *to,
-                              const source_index *idx, source_diff *diff) {
-    if (idx->has_split_or_sparse || idx->has_unmerged) return NULL;
+static int preflight(switch_state *state, source_odb *odb, const source_oid *from, const source_oid *to,
+                     const source_index *idx, source_diff *diff, replacement **out) {
+    if (idx->has_split_or_sparse || idx->has_unmerged) return SOURCE_ERR_FALLBACK;
     index_check check = {.index = idx, .alg = odb->hash_alg};
     pthread_t verifier;
     bool parallel = idx->mmap_len >= 262144 && !pthread_create(&verifier, NULL, verify_index, &check);
     if (!parallel) verify_index(&check);
-    replacement *files = NULL;
+    int rc = SOURCE_ERR_FALLBACK;
     if (source_tree_diff(odb, from, to, idx, diff)) goto done;
     for (size_t i = 0; i < idx->count; i++) {
         const source_index_entry *e = &idx->entries[i];
         if (!indexable(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) goto done;
     }
+    if (state->ignore_case && !distinct_targets(diff, idx)) {
+        fprintf(stderr, "case-insensitive path conflict during switch\n");
+        rc = SOURCE_ERR_EXISTS;
+        goto done;
+    }
     if (!attributes_safe(".gitattributes", idx)) goto done;
-    files = calloc(diff->count + 1, sizeof(*files));
-    if (files && !stage_files(odb, diff, files, idx)) {
-        free(files);
-        files = NULL;
+    replacement *files = calloc(diff->count + 1, sizeof(*files));
+    if (!files) goto done;
+    *out = files;
+    source_bump_nofile();
+    for (size_t i = 0; i < diff->count; i++) {
+        const char *path = diff->items[i].after.path;
+        if (i && strcmp(diff->items[i - 1].after.path, path) >= 0) goto done;
+        int err = open_parent(state, idx, diff, &diff->items[i], &files[i]);
+        if (err) {
+            rc = err;
+            goto done;
+        }
+    }
+    if (!stage_files(odb, diff, files, idx)) goto done;
+    rc = SOURCE_OK;
+    for (size_t i = 0; i < diff->count; i++) {
+        if (files[i].status) rc = files[i].status;
+        if (rc == SOURCE_ERR_EXISTS) break;
     }
 done:
     if (parallel) pthread_join(verifier, NULL);
-    if (!check.valid) {
-        free(files);
-        return NULL;
-    }
-    return files;
+    return check.valid ? rc : SOURCE_ERR_FORMAT;
 }
 
 static int checkout(source_odb *odb, const source_index *idx, const source_diff *diff,
@@ -404,8 +486,10 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     bool locked_target = false;
     source_buf ident = {0};
     source_buf line = {0};
-    if ((state->ignore_case && !distinct_targets(diff)) ||
-        source_path_join(head, sizeof(head), repo->git_dir, "HEAD") ||
+    size_t installed = 0;
+    char stage[] = ".source-XXXXXX";
+    bool staged = false;
+    if (source_path_join(head, sizeof(head), repo->git_dir, "HEAD") ||
         source_path_join(log, sizeof(log), repo->git_dir, "logs/HEAD") ||
         snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= SOURCE_PATH_MAX)
         goto done;
@@ -428,45 +512,71 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     if (source_read_symref_joined(repo->common_dir, state->ref, NULL, 0) ||
         source_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, state->ref, &current) ||
         !source_oid_eq(&current, &state->target)) goto done;
+    if (!mkdtemp(stage)) goto done;
+    staged = true;
+    for (size_t i = 0; i < diff->count; i++)
+        snprintf(files[i].temp, sizeof(files[i].temp), "%s/%zu", stage, i);
     if (!stage_files(odb, diff, files, NULL)) goto done;
-    if (update_index(state, idx, diff, odb->hash_alg)) goto done;
-    int closed = close(state->index_fd);
-    state->index_fd = -1;
-    if (closed) goto done;
     rc = 1;
-    for (size_t i = 0; i < diff->count; i++) {
-        if (install(&diff->items[i], &files[i], state->cwd)) {
-            fprintf(stderr, "cannot install %s\n", diff->items[i].after.path);
+    while (installed < diff->count) {
+        replacement *file = &files[installed];
+        source_change *c = &diff->items[installed];
+        if (install(c, file, false)) {
+            fprintf(stderr, "cannot install %s\n", c->after.path);
             goto done;
         }
-        free(files[i].temp);
-        files[i].temp = NULL;
+        installed++;
+        if (c->kind != SOURCE_DELETE) {
+            struct stat st;
+            if (fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
+                !source_index_entry_matches_stat_ex(&c->after, &st, false, true, false)) {
+                fprintf(stderr, "cannot verify installed file: %s\n", c->after.path);
+                goto done;
+            }
+            source_index_entry_set_stat(&c->after, &st);
+        }
     }
-    if (rename(state->lock, state->index)) {
+    if (update_index(state, idx, diff, odb->hash_alg)) {
+        fprintf(stderr, "cannot write index\n");
+        goto done;
+    }
+    int closed = close(state->index_fd);
+    state->index_fd = -1;
+    if (closed || move_file(AT_FDCWD, state->lock, AT_FDCWD, state->index, true)) {
         perror(state->index);
         goto done;
     }
-    state->published = true;
-    bool logged = log_fd < 0 || !source_write_all(log_fd, line.data, line.len);
-    if (!logged) perror(log);
     if (rename(state->head_lock, head)) {
         perror(head);
+        if (move_file(AT_FDCWD, state->lock, AT_FDCWD, state->index, true)) {
+            fprintf(stderr, "cannot restore index, original at %s\n", state->lock);
+            state->lock[0] = 0;
+        }
         goto done;
     }
-    state->head_lock[0] = '\0';
-    rc = logged ? 0 : 1;
+    state->head_lock[0] = 0;
+    rc = SOURCE_OK;
+    if (log_fd >= 0 && source_write_all(log_fd, line.data, line.len)) perror(log);
 done:
+    while (installed) {
+        size_t i = --installed;
+        const source_change *c = &diff->items[i];
+        if (rc && install(c, &files[i], true)) {
+            fprintf(stderr, "cannot restore %s (staging path %s)\n", c->after.path, files[i].temp);
+            files[i].temp[0] = 0;
+        }
+    }
+    if (staged) {
+        for (size_t i = 0; i < diff->count; i++) {
+            if (diff->items[i].kind == (rc ? SOURCE_DELETE : SOURCE_ADD)) continue;
+            if (files[i].temp[0]) unlink(files[i].temp);
+        }
+        if (rmdir(stage)) perror(stage);
+    }
     if (locked_target) unlink(target_lock);
     if (log_fd >= 0) close(log_fd);
     source_buf_free(&line);
     source_buf_free(&ident);
-    for (size_t i = 0; i < diff->count; i++) {
-        if (files[i].temp) {
-            unlink(files[i].temp);
-            free(files[i].temp);
-        }
-    }
-    free(files);
     return rc;
 }
 
@@ -516,9 +626,11 @@ static int switch_locked(switch_state *state, source_odb *odb, const char *branc
     source_index idx;
     if (source_index_read(state->index, alg, &idx)) return SOURCE_ERR_FALLBACK;
     source_diff diff = {0};
-    rc = SOURCE_ERR_FALLBACK;
-    replacement *files = preflight(odb, &from, &to, &idx, &diff);
-    if (files) rc = checkout(odb, &idx, &diff, state, message, files);
+    replacement *files = NULL;
+    rc = preflight(state, odb, &from, &to, &idx, &diff, &files);
+    if (!rc) rc = checkout(odb, &idx, &diff, state, message, files);
+    free(files);
+    close_parents(state, !rc);
     source_diff_free(&diff);
     source_index_free(&idx);
     return rc;
@@ -564,7 +676,7 @@ static int native_switch(const char *branch) {
     }
     if (state.head_lock[0]) unlink(state.head_lock);
     if (state.index_fd >= 0) close(state.index_fd);
-    if (!state.published) unlink(state.lock);
+    if (state.lock[0]) unlink(state.lock);
     return rc;
 }
 
