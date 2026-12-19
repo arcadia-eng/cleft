@@ -120,4 +120,25 @@ test "$(cat new/add)" = mine
 rm new/add
 git worktree add -q ../holder topic
 refused 128
+git init -qb main "$tmp/attrs"
+cd "$tmp/attrs"
+unset GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE
+git config user.name 'Switch Test'
+git config user.email switch@example.org
+mkdir sub other
+echo '* merge=union' >sub/.gitattributes
+echo '* export-ignore' >other/.gitattributes
+echo base >sub/file
+git add .
+git commit -qm base
+git switch -qc topic
+echo topic >sub/file
+git commit -qam topic
+PATH=/nonexistent "$bin" switch -q main
+test "$(cat sub/file)" = base
+test "$(git reflog -1 --format='%gn <%ge> %gs')" = 'Switch Test <switch@example.org> checkout: moving from topic to main'
+echo 'file eol=crlf' >sub/.gitattributes
+git add sub/.gitattributes
+"$bin" switch -q topic
+printf 'topic\r\n' | cmp - sub/file
 echo "Switch walls passed"

@@ -15,7 +15,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
+#include <time.h>
 
 typedef struct {
     const source_repo *repo;
@@ -25,10 +25,9 @@ typedef struct {
     char lock[SOURCE_PATH_MAX];
     char head_lock[SOURCE_PATH_MAX];
     int index_fd;
-    pid_t ident_pid;
-    int ident_fd;
+    source_config_extra extra;
     source_oid head, target;
-    bool common_bare, ignore_case, published;
+    bool ignore_case, published;
 } switch_state;
 
 static int compare_paths(const void *a, const void *b) {
@@ -64,7 +63,8 @@ typedef struct {
     struct stat original;
 } replacement;
 
-static bool matches(const char *path, const source_index_entry *entry, source_hash_alg alg, struct stat *st) {
+static bool matches(const char *path, const source_index_entry *entry, source_hash_alg alg,
+                    struct stat *st, const source_index *idx) {
     source_oid oid;
     if (lstat(path, st)) return false;
     if (S_ISLNK(entry->mode)) {
@@ -74,6 +74,8 @@ static bool matches(const char *path, const source_index_entry *entry, source_ha
                !source_hash_git_object(alg, "blob", target, (size_t)n, true, &oid) && source_oid_eq(&oid, &entry->oid);
     }
     if (!S_ISREG(st->st_mode) || ((st->st_mode ^ entry->mode) & 0100)) return false;
+    if (idx && entry->file_size && st->st_mtime < idx->index_mtime.tv_sec &&
+        source_index_entry_matches_stat(entry, st, true, true)) return true;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     int rc = source_hash_file_as_blob(alg, fd, (uint64_t)st->st_size, true, &oid);
@@ -81,12 +83,47 @@ static bool matches(const char *path, const source_index_entry *entry, source_ha
     return !rc && source_oid_eq(&oid, &entry->oid);
 }
 
+static bool indexable(const source_index_entry *e) {
+    return (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000) &&
+           !(e->ext_flags & SOURCE_CE_EXT_SKIP_WORKTREE);
+}
+
 static bool supported(const source_index_entry *e) {
     const char *leaf = strrchr(e->path, '/');
     leaf = leaf ? leaf + 1 : e->path;
-    return (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000) &&
-           !(e->ext_flags & SOURCE_CE_EXT_SKIP_WORKTREE) &&
-           !source_str_eq_ci(leaf, ".gitattributes") && !source_str_eq_ci(leaf, ".gitmodules");
+    return indexable(e) && !source_str_eq_ci(leaf, ".gitattributes") && !source_str_eq_ci(leaf, ".gitmodules");
+}
+
+static bool attributes_safe(const char *path, const source_index *idx) {
+    const source_index_entry *tracked = NULL;
+    if (idx) {
+        size_t pos = source_index_lower_bound(idx, path, strlen(path));
+        if (pos < idx->count && !strcmp(idx->entries[pos].path, path)) tracked = &idx->entries[pos];
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT && !tracked;
+    struct stat st;
+    char data[16385];
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size < sizeof(data) &&
+              read(fd, data, sizeof(data)) == st.st_size;
+    close(fd);
+    if (!ok || memchr(data, 0, (size_t)st.st_size)) return false;
+    if (tracked) {
+        source_hash_alg alg = tracked->oid.len == SOURCE_OID_SHA1_RAWSZ ? SOURCE_HASH_SHA1 : SOURCE_HASH_SHA256;
+        source_oid oid;
+        if (!S_ISREG(tracked->mode) || source_hash_git_object(alg, "blob", data, (size_t)st.st_size, true, &oid) ||
+            !source_oid_eq(&oid, &tracked->oid)) return false;
+    }
+    data[st.st_size] = 0;
+    static const char *const attrs[] = {"working-tree-encoding", "filter", "eol", "text", "crlf", "ident"};
+    const char *ws = " \t\r\n\v\f";
+    char *save;
+    for (char *p = strtok_r(data, ws, &save); p; p = strtok_r(NULL, ws, &save)) {
+        if (*p == '-' || *p == '!') p++;
+        p[strcspn(p, "=")] = 0;
+        if (source_str_index(p, attrs, sizeof(attrs) / sizeof(*attrs), true) >= 0) return false;
+    }
+    return true;
 }
 
 static bool parents_safe(const char *path, const source_index *idx, bool create) {
@@ -108,7 +145,11 @@ static bool parents_safe(const char *path, const source_index *idx, bool create)
             if (errno != ENOENT) return false;
             if (create && mkdir(buf, 0777) &&
                 (errno != EEXIST || lstat(buf, &st) || !S_ISDIR(st.st_mode))) return false;
-        } else if (!S_ISDIR(st.st_mode) || (idx && source_joined_stat(buf, ".gitattributes", NULL, false))) return false;
+        } else if (!S_ISDIR(st.st_mode)) return false;
+        if (idx) {
+            char attrs[SOURCE_PATH_MAX];
+            if (source_path_join(attrs, sizeof(attrs), buf, ".gitattributes") || !attributes_safe(attrs, idx)) return false;
+        }
         *p = '/';
     }
     return true;
@@ -118,7 +159,7 @@ static bool prepare(const source_index *idx, source_hash_alg alg, const source_d
     source_change *c = &diff->items[j];
     const char *path = c->after.path;
     if ((j && strcmp(diff->items[j - 1].after.path, path) >= 0) || !parents_safe(path, idx, false)) return false;
-    if (c->kind != SOURCE_DELETE && !supported(&c->after)) return false;
+    if (!supported(c->kind == SOURCE_DELETE ? &c->before : &c->after)) return false;
     size_t i = source_index_lower_bound(idx, path, c->after.path_len);
     c->index_pos = i;
     const source_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
@@ -133,7 +174,7 @@ static bool prepare(const source_index *idx, source_hash_alg alg, const source_d
         if (lo < idx->count && !strncmp(idx->entries[lo].path, prefix, len)) return false;
     } else if (!e || strcmp(e->path, path) || e->mode != c->before.mode ||
                !source_oid_eq(&e->oid, &c->before.oid) || (e->flags & SOURCE_CE_VALID) ||
-               e->ext_flags || !matches(path, e, alg, &file->original)) return false;
+               e->ext_flags || !matches(path, e, alg, &file->original, idx)) return false;
     return true;
 }
 
@@ -148,7 +189,7 @@ static bool stage_file(source_odb *odb, source_change *c, replacement *file, siz
     if (c->donor && parents_safe(c->donor->path, NULL, false) &&
         !lstat(c->donor->path, &st) && S_ISREG(st.st_mode) && (st.st_mode & 07777) == (entry->mode & 0777) &&
         !source_cow_clone_file_simple(c->donor->path, temp, (mode_t)(entry->mode & 0777))) {
-        if (matches(temp, entry, odb->hash_alg, &st)) {
+        if (matches(temp, entry, odb->hash_alg, &st, NULL)) {
             file->temp = temp;
             source_index_entry_set_stat(entry, &st);
             return true;
@@ -161,7 +202,7 @@ static bool stage_file(source_odb *odb, source_change *c, replacement *file, siz
         return false;
     }
     file->temp = temp;
-    if (!target.has_stat || !matches(temp, entry, odb->hash_alg, &st)) return false;
+    if (!target.has_stat || (S_ISREG(entry->mode) && ((target.out_stat.st_mode ^ entry->mode) & 0100))) return false;
     source_index_entry_set_stat(entry, &target.out_stat);
     return true;
 }
@@ -190,7 +231,7 @@ static bool stage_files(source_odb *odb, const source_diff *diff, replacement *f
     stage_work work = {.odb = odb, .diff = diff, .files = files, .index = index};
     pthread_t workers[3];
     size_t n = 0;
-    while (n < 3 && diff->count >= 32 * (n + 1) &&
+    while (n < 3 && diff->count >= 16 * (n + 1) &&
            !pthread_create(&workers[n], NULL, stage_batch, &work)) n++;
     bool ok = !stage_batch(&work);
     while (n) {
@@ -291,46 +332,22 @@ static int update_index(const switch_state *state, const source_index *idx,
     return rc;
 }
 
-static bool start_ident(switch_state *state) {
-    int fds[2];
-    if (pipe(fds)) return false;
-    pid_t pid = fork();
-    if (!pid) {
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        if (fds[1] != STDOUT_FILENO) close(fds[1]);
-        execlp("git", "git", "var", "GIT_COMMITTER_IDENT", (char *)NULL);
-        _exit(127);
+static bool committer_ident(const source_config_extra *cfg, source_buf *ident) {
+    const char *name = getenv("GIT_COMMITTER_NAME");
+    const char *email = getenv("GIT_COMMITTER_EMAIL");
+    if (!name) name = cfg->user_name;
+    if (!email) email = cfg->user_email[0] ? cfg->user_email : getenv("EMAIL");
+    time_t now;
+    struct tm local;
+    if (!cfg->needs_git_ident && !getenv("GIT_COMMITTER_DATE") && *name && email && *email &&
+        !strpbrk(name, "<>\r\n") && !strpbrk(email, "<>\r\n") &&
+        (now = time(NULL)) != (time_t)-1 && localtime_r(&now, &local)) {
+        long minutes = labs(local.tm_gmtoff) / 60;
+        return !source_buf_appendf(ident, "%s <%s> %lld %c%02ld%02ld", name, email, (long long)now,
+                                   local.tm_gmtoff < 0 ? '-' : '+', minutes / 60, minutes % 60);
     }
-    close(fds[1]);
-    if (pid < 0) {
-        close(fds[0]);
-        return false;
-    }
-    state->ident_pid = pid;
-    state->ident_fd = fds[0];
-    return true;
-}
-
-static char *finish_ident(switch_state *state) {
-    FILE *stream = fdopen(state->ident_fd, "r");
-    char *ident = NULL;
-    size_t cap = 0;
-    ssize_t n = stream ? getline(&ident, &cap, stream) : -1;
-    if (stream) fclose(stream);
-    else close(state->ident_fd);
-    int status;
-    pid_t pid;
-    do {
-        pid = waitpid(state->ident_pid, &status, 0);
-    } while (pid < 0 && errno == EINTR);
-    state->ident_pid = 0;
-    if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) || n < 2 || ident[n - 1] != '\n') {
-        free(ident);
-        return NULL;
-    }
-    ident[n - 1] = 0;
-    return ident;
+    const char *args[] = {"var", "GIT_COMMITTER_IDENT", NULL};
+    return source_run_git_trimmed(NULL, args, false, ident);
 }
 
 typedef struct {
@@ -360,8 +377,9 @@ static replacement *preflight(source_odb *odb, const source_oid *from, const sou
     if (source_tree_diff(odb, from, to, idx, diff)) goto done;
     for (size_t i = 0; i < idx->count; i++) {
         const source_index_entry *e = &idx->entries[i];
-        if (!supported(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) goto done;
+        if (!indexable(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) goto done;
     }
+    if (!attributes_safe(".gitattributes", idx)) goto done;
     files = calloc(diff->count + 1, sizeof(*files));
     if (files && !stage_files(odb, diff, files, idx)) {
         free(files);
@@ -384,7 +402,7 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     char target_lock[SOURCE_PATH_MAX];
     int log_fd = -1;
     bool locked_target = false;
-    char *ident = NULL;
+    source_buf ident = {0};
     source_buf line = {0};
     if ((state->ignore_case && !distinct_targets(diff)) ||
         source_path_join(head, sizeof(head), repo->git_dir, "HEAD") ||
@@ -398,9 +416,9 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
         struct stat st;
         source_oid_to_hex(&state->head, old);
         source_oid_to_hex(&state->target, target);
-        if (!state->ident_pid || fstat(log_fd, &st) || !S_ISREG(st.st_mode) ||
-            !(ident = finish_ident(state)) ||
-            source_buf_appendf(&line, "%s %s %s\t%s\n", old, target, ident, message)) goto done;
+        if (fstat(log_fd, &st) || !S_ISREG(st.st_mode) ||
+            !committer_ident(&state->extra, &ident) ||
+            source_buf_appendf(&line, "%s %s %s\t%s\n", old, target, ident.data, message)) goto done;
     }
     int fd = open(target_lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
     if (fd < 0) goto done;
@@ -441,7 +459,7 @@ done:
     if (locked_target) unlink(target_lock);
     if (log_fd >= 0) close(log_fd);
     source_buf_free(&line);
-    free(ident);
+    source_buf_free(&ident);
     for (size_t i = 0; i < diff->count; i++) {
         if (files[i].temp) {
             unlink(files[i].temp);
@@ -454,21 +472,20 @@ done:
 
 static bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
     char hook[SOURCE_PATH_MAX], attrs[SOURCE_PATH_MAX];
-    source_config_extra extra;
-    if (source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, &extra) ||
-        extra.has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
+    source_config_extra *extra = &state->extra;
+    if (source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, extra) ||
+        extra->has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
         cfg->has_reftable || cfg->has_promisor || cfg->has_fsmonitor || cfg->autocrlf || cfg->attributes_file[0] ||
-        !cfg->symlinks || extra.has_invalid_config || extra.has_onbranch_include || extra.has_attr_tree ||
+        !cfg->symlinks || extra->has_invalid_config || extra->has_onbranch_include || extra->has_attr_tree ||
         source_path_join(hook, sizeof(hook), repo->common_dir, "hooks/post-checkout") || !access(hook, X_OK) ||
-        (source_xdg_git_path("attributes", attrs, sizeof(attrs)) && !access(attrs, F_OK)) ||
-        !access("/etc/gitattributes", F_OK) ||
-        source_joined_stat(repo->common_dir, "info/attributes", NULL, false) ||
-        source_joined_stat(repo->top_level, ".gitattributes", NULL, false)) return false;
+        (source_xdg_git_path("attributes", attrs, sizeof(attrs)) && !attributes_safe(attrs, NULL)) ||
+        !attributes_safe("/etc/gitattributes", NULL) ||
+        source_path_join(attrs, sizeof(attrs), repo->common_dir, "info/attributes") ||
+        !attributes_safe(attrs, NULL)) return false;
     const char *states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
                             "rebase-merge", "sequencer", "BISECT_LOG"};
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
         if (source_joined_stat(repo->git_dir, states[i], NULL, false)) return false;
-    state->common_bare = extra.common_bare;
     state->ignore_case = cfg->ignore_case;
 #ifdef __APPLE__
     state->ignore_case = true;
@@ -487,7 +504,7 @@ static int switch_locked(switch_state *state, source_odb *odb, const char *branc
         source_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, ref, &state->target) ||
         source_refs_commit_tree(odb, &state->head, &from, NULL, NULL) ||
         source_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return SOURCE_ERR_FALLBACK;
-    int rc = source_refs_check_worktrees(repo->common_dir, ref, !state->common_bare, NULL, NULL, NULL);
+    int rc = source_refs_check_worktrees(repo->common_dir, ref, !state->extra.common_bare, NULL, NULL, NULL);
     if (rc == SOURCE_ERR_EXISTS) {
         fprintf(stderr, "fatal: '%s' is already checked out in another worktree\n", branch);
         return 128;
@@ -497,8 +514,6 @@ static int switch_locked(switch_state *state, source_odb *odb, const char *branc
     snprintf(message, sizeof(message), "checkout: moving from %s to %s",
              !strncmp(sym, "refs/heads/", 11) ? sym + 11 : hex, branch);
     source_index idx;
-    if (source_joined_stat(repo->git_dir, "logs/HEAD", NULL, false) && !start_ident(state))
-        return SOURCE_ERR_FALLBACK;
     if (source_index_read(state->index, alg, &idx)) return SOURCE_ERR_FALLBACK;
     source_diff diff = {0};
     rc = SOURCE_ERR_FALLBACK;
@@ -533,7 +548,7 @@ static int native_switch(const char *branch) {
         unlink(state.lock);
         return 1;
     }
-    bool ready = dprintf(fd, "ref: %s\n", ref) > 0 && !fsync(fd);
+    bool ready = dprintf(fd, "ref: %s\n", ref) > 0;
     if (close(fd) || !ready) {
         perror(state.head_lock);
         unlink(state.head_lock);
@@ -547,7 +562,6 @@ static int native_switch(const char *branch) {
         rc = switch_locked(&state, &odb, branch);
         source_odb_close(&odb);
     }
-    if (state.ident_pid) free(finish_ident(&state));
     if (state.head_lock[0]) unlink(state.head_lock);
     if (state.index_fd >= 0) close(state.index_fd);
     if (!state.published) unlink(state.lock);

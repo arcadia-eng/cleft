@@ -26,6 +26,9 @@ typedef struct {
     bool has_custom_fetch;
     bool ignore_stat;
     bool has_invalid_config;
+    bool needs_git_ident;
+    char user_name[256];
+    char user_email[256];
     char default_remote[256];
     char configured_remotes[512];
     size_t configured_remotes_len;
