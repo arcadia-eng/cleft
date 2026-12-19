@@ -171,6 +171,7 @@ Close directory streams with `closedir`. Release mapped files with `munmap` and 
 - `bool source_str_eq_ci_n(const char *a, size_t alen, const char *b)` Compare exactly `alen` bytes against the whole second string without regard to ASCII case.
 - `bool source_str_prefix_ci(const char *s, const char *pref)` Test an ASCII case-insensitive prefix.
 - `bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io, const uint8_t **line_out, size_t *line_len_out)` Advance the cursor and borrow one line without the line ending. Return false at the end.
+- `int source_word_index_ci(const char *s, const char *words)` Find the zero-based index of a word without regard to ASCII case. End the list of null-terminated words with an empty word. Return -1 for no match.
 - `int source_parse_git_bool(const char *v, bool allow_unit_suffix)` Return 1 or 0 for Git booleans or numbers and -1 for invalid text. Null means true. Empty text means false. Optionally allow a unit suffix.
 - `bool source_lines_contain(const char *buf, size_t buf_len, const char *item, size_t item_len)` Look for an exact line in a newline-separated buffer.
 - `void source_ascii_tolower_buf(char *s, size_t len)` Lowercase ASCII letters in place for the specified byte count.

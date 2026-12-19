@@ -1219,7 +1219,7 @@ static SOURCE_WT_NOINLINE int find_existing_ancestor_dir(const char *path, char 
     }
 }
 
-static SOURCE_WT_COLD __attribute__((noinline)) void emit_json_error(const char *backend, int exit_code, const char *reason, const char *err) {
+static SOURCE_WT_NOINLINE void emit_json_error(const char *backend, int exit_code, const char *reason, const char *err) {
     source_buf j = {0};
     (void)source_buf_appendf(&j, "{\"ok\":false,\"backend\":\"%s\",\"exit_code\":%d", backend, exit_code);
     source_json_append_kv(&j, ",\"fallback_reason\":", reason);
@@ -1228,14 +1228,18 @@ static SOURCE_WT_COLD __attribute__((noinline)) void emit_json_error(const char 
     source_flush_buf_stdout(&j);
 }
 
+static SOURCE_WT_NOINLINE int add_error(bool json, const char *reason, const char *msg) {
+    if (json) {
+        emit_json_error("source", 128, reason, msg);
+        return 128;
+    }
+    return source_error(false, msg != NULL ? msg : "", 128);
+}
+
 SOURCE_WT_NOINLINE int source_refuse_require_cow(bool json_out, const char *reason) {
     source_buf b = {0};
     (void)source_buf_appendf(&b, "--require-cow: refusing fallback to git worktree add (%s)", reason);
-    if (json_out) {
-        emit_json_error("source", 128, reason, b.data);
-    } else {
-        (void)fatal_err("%s", b.data != NULL ? b.data : "");
-    }
+    (void)add_error(json_out, reason, b.data);
     source_buf_free(&b);
     return 128;
 }
@@ -1606,12 +1610,7 @@ static SOURCE_WT_COLD int acquire_wt_lock(add_ctx *a, bool json) {
         if (error.len == 0) {
             (void)source_buf_appendf(&error, "cannot lock worktree registration at %s: %s", path, strerror(errno));
         }
-        if (json) {
-            emit_json_error("source", 128, NULL, error.data);
-        } else {
-            (void)fatal_err("%s", error.data);
-        }
-        a->fail_exit_code = 128;
+        a->fail_exit_code = add_error(json, NULL, error.data);
     }
     source_buf_free(&error);
     if (fd >= 0) {
@@ -2328,12 +2327,7 @@ cleanup_fail:
         goto out;
     }
     if (rc == SOURCE_ERR_NOTFOUND || rc == SOURCE_ERR_FORMAT || a->branch_reset || branch_delete_failed) {
-        if (opts->json_output) {
-            emit_json_error("source", 128, NULL, "failed to materialize worktree");
-            ret = 128;
-        } else {
-            ret = fatal_err("failed to materialize worktree");
-        }
+        ret = add_error(opts->json_output, NULL, "failed to materialize worktree");
         goto out;
     }
     del_reason = a->cleanup_del_reason;

@@ -29,11 +29,9 @@
 #include <unistd.h>
 
 #if defined(__clang__)
-#define SOURCE_GC_COLD __attribute__((minsize))
-#define SOURCE_GC_AI __attribute__((always_inline, minsize)) inline
+#define SOURCE_GC_COLD __attribute__((cold, minsize))
 #else
-#define SOURCE_GC_COLD
-#define SOURCE_GC_AI inline
+#define SOURCE_GC_COLD __attribute__((cold))
 #endif
 
 typedef struct {
@@ -280,11 +278,11 @@ enum {
     G_APPLY = 12
 };
 
-static SOURCE_GC_AI bool pjoin(char *out, const char *a, const char *b) {
+static SOURCE_GC_COLD bool pjoin(char *out, const char *a, const char *b) {
     return source_path_join(out, SOURCE_PATH_MAX, a, b) == SOURCE_OK;
 }
 
-static SOURCE_GC_AI const char *art_path(gc_ws *w, const char *dir, int idx) {
+static SOURCE_GC_COLD __attribute__((noinline)) const char *art_path(gc_ws *w, const char *dir, int idx) {
     const char *rel = idx >= 0 ? w->strings[S_ARTS + idx] : w->p[6];
     return pjoin(w->p[4], dir, rel) ? rel : NULL;
 }
@@ -295,7 +293,7 @@ static SOURCE_GC_COLD void realpath_or_copy(const char *src, char *dst) {
     }
 }
 
-static SOURCE_GC_AI bool is_dir_st(gc_ws *w, const char *path, bool follow) {
+static SOURCE_GC_COLD __attribute__((noinline)) bool is_dir_st(gc_ws *w, const char *path, bool follow) {
     return (follow ? stat(path, &w->lo.rt.st) : lstat(path, &w->lo.rt.st)) == 0 && S_ISDIR(w->lo.rt.st.st_mode);
 }
 
@@ -323,7 +321,7 @@ static SOURCE_GC_COLD const char *parse_u64(const char *s, uint64_t *val_out) {
     return p;
 }
 
-static SOURCE_GC_AI gc_ws *ws_open(bool json_out, int *rc_out) {
+static SOURCE_GC_COLD __attribute__((noinline)) gc_ws *ws_open(bool json_out, int *rc_out) {
     gc_ws *w = calloc(1, sizeof(*w));
     if (w == NULL) {
         *rc_out = source_error(json_out, "out of memory", 1);
@@ -428,7 +426,7 @@ static SOURCE_GC_COLD void append_fields_json(gc_ws *w, const void *obj, unsigne
     }
 }
 
-static SOURCE_GC_AI void append_json_arr(gc_ws *w, const void *base, size_t count, unsigned tbl) {
+static SOURCE_GC_COLD __attribute__((noinline)) void append_json_arr(gc_ws *w, const void *base, size_t count, unsigned tbl) {
     (void)source_buf_append_str(&w->lo.rt.b[0], ZS(w, tbl ? OFF_JSON_WT : OFF_JSON_SNAPS));
     size_t stride = tbl ? sizeof(gc_wt_entry) : sizeof(attic_meta);
     for (size_t i = 0; i < count; i++) {
@@ -1007,7 +1005,7 @@ static int cmp_gc_wt(const void *a, const void *b) {
     return strcmp(((const gc_wt_entry *)a)->admin_name, ((const gc_wt_entry *)b)->admin_name);
 }
 
-static SOURCE_GC_AI bool too_recent(const gc_wt_entry *e, int64_t now, const source_gc_opts *opts) {
+static SOURCE_GC_COLD __attribute__((noinline)) bool too_recent(const gc_wt_entry *e, int64_t now, const source_gc_opts *opts) {
     return opts->older_than_seconds > 0 &&
            (e->last_mtime >= now || (uint64_t)(now - e->last_mtime) < opts->older_than_seconds);
 }

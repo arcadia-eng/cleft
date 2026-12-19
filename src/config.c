@@ -181,13 +181,55 @@ static SOURCE_CFG_COLD void include_config_path(const char *base_file, const cha
     free(p);
 }
 
+#define CFG_KEYS(X) \
+    X(4, "worktree", "", offsetof(source_config_extra, has_worktree), 0x85) \
+    X(4, "bare", "", offsetof(source_config, is_bare), 2) \
+    X(4, "ignorecase", "", offsetof(source_config, ignore_case), 2) \
+    X(4, "filemode", "", offsetof(source_config, file_mode), 2) \
+    X(4, "trustctime", "", offsetof(source_config, trust_ctime), 2) \
+    X(4, "symlinks", "", offsetof(source_config, symlinks), 2) \
+    X(4, "sparsecheckout", "", offsetof(source_config, sparse_checkout), 2) \
+    X(4, "sparsecheckoutcone", "", offsetof(source_config, sparse_checkout_cone), 2) \
+    X(4, "fsmonitor", "", offsetof(source_config, has_fsmonitor), 1) \
+    X(4, "ignorestat", "", offsetof(source_config_extra, ignore_stat), 0x80) \
+    X(5, "worktreeconfig", "", offsetof(source_config, worktree_config), 0) \
+    X(6, "userelativepaths", "", offsetof(source_config, relative_worktrees), 0) \
+    X(6, "guessremote", "", offsetof(source_config_extra, guess_remote), 0x80) \
+    X(8, "autoinclude", "", offsetof(source_config, auto_include), 0x22) \
+    X(4, "hookspath", "", offsetof(source_config, hooks_path), 3) \
+    X(4, "attributesfile", "", offsetof(source_config, attributes_file), 3) \
+    X(4, "excludesfile", "", offsetof(source_config, excludes_file), 3) \
+    X(4, "autocrlf", "input", offsetof(source_config, autocrlf), 11) \
+    X(4, "eol", "crlf", offsetof(source_config, eol_crlf), 4) \
+    X(4, "logallrefupdates", "always", offsetof(source_config_extra, log_all_ref_updates), 0xc1) \
+    X(4, "sharedrepository", "umask", offsetof(source_config_extra, shared_repository), 0xa1) \
+    X(5, "partialclone", "", offsetof(source_config, has_promisor), 5) \
+    X(5, "objectformat", "sha256", 0, 6) \
+    X(5, "refstorage", "reftable", offsetof(source_config, has_reftable), 4) \
+    X(7, "version", "", 0, 7) \
+    X(9, "autosetupmerge", "", 0, 0x88) \
+    X(10, "defaultremote", "", 0, 0x89) \
+    X(11, "tree", "", offsetof(source_config_extra, has_attr_tree), 0x8a) \
+    X(12, "name", "", offsetof(source_config_extra, user_name), 0x8c) \
+    X(12, "email", "", offsetof(source_config_extra, user_email), 0x8c) \
+    X(13, "name", "", offsetof(source_config_extra, needs_git_ident), 0x85) \
+    X(13, "email", "", offsetof(source_config_extra, needs_git_ident), 0x85)
+
 typedef struct {
-    char key[sizeof("sparsecheckoutcone")];
-    char lit[sizeof("reftable")];
     uint16_t off;
     uint8_t sec;
     uint8_t kind;
+    uint8_t key_len;
+    uint8_t stride;
 } cfg_key_ent;
+
+#define CFG_NAMES(sec, key, lit, off, kind) key "\0" lit "\0"
+#define CFG_ENTRY(sec, key, lit, off, kind) {off, sec, kind, sizeof(key), sizeof(key) + sizeof(lit)},
+static const char cfg_names[] = CFG_KEYS(CFG_NAMES);
+static const cfg_key_ent cfg_keys[] = {CFG_KEYS(CFG_ENTRY)};
+#undef CFG_NAMES
+#undef CFG_ENTRY
+#undef CFG_KEYS
 
 static SOURCE_CFG_COLD void apply_config_kv(
     cfg_parse_ctx *ctx,
@@ -206,12 +248,9 @@ static SOURCE_CFG_COLD void apply_config_kv(
         cfg->has_content_filter = true;
         return;
     }
-    static const char *const k_secs[] = {
-        "include", "includeif", "hook", "remote",
-        "core", "extensions", "worktree", "index",
-        "source", "branch", "checkout", "attr", "user", "committer"
-    };
-    int sec = source_str_index(section, k_secs, sizeof(k_secs) / sizeof(*k_secs), true);
+    int sec = source_word_index_ci(section,
+        "include\0includeif\0hook\0remote\0core\0extensions\0worktree\0index\0"
+        "source\0branch\0checkout\0attr\0user\0committer\0");
     if (sec < 0 || (sec >= 4 && *subsection != '\0')) {
         return;
     }
@@ -300,50 +339,18 @@ static SOURCE_CFG_COLD void apply_config_kv(
         }
         return;
     }
-    static const cfg_key_ent k_keys[] = {
-        {"worktree", "", (uint16_t)offsetof(source_config_extra, has_worktree), 4, 0x85},
-        {"bare", "", (uint16_t)offsetof(source_config, is_bare), 4, 2},
-        {"ignorecase", "", (uint16_t)offsetof(source_config, ignore_case), 4, 2},
-        {"filemode", "", (uint16_t)offsetof(source_config, file_mode), 4, 2},
-        {"trustctime", "", (uint16_t)offsetof(source_config, trust_ctime), 4, 2},
-        {"symlinks", "", (uint16_t)offsetof(source_config, symlinks), 4, 2},
-        {"sparsecheckout", "", (uint16_t)offsetof(source_config, sparse_checkout), 4, 2},
-        {"sparsecheckoutcone", "", (uint16_t)offsetof(source_config, sparse_checkout_cone), 4, 2},
-        {"fsmonitor", "", (uint16_t)offsetof(source_config, has_fsmonitor), 4, 1},
-        {"ignorestat", "", (uint16_t)offsetof(source_config_extra, ignore_stat), 4, 0x80},
-        {"worktreeconfig", "", (uint16_t)offsetof(source_config, worktree_config), 5, 0},
-        {"userelativepaths", "", (uint16_t)offsetof(source_config, relative_worktrees), 6, 0},
-        {"guessremote", "", (uint16_t)offsetof(source_config_extra, guess_remote), 6, 0x80},
-        {"autoinclude", "", (uint16_t)offsetof(source_config, auto_include), 8, 0x22},
-        {"hookspath", "", (uint16_t)offsetof(source_config, hooks_path), 4, 3},
-        {"attributesfile", "", (uint16_t)offsetof(source_config, attributes_file), 4, 3},
-        {"excludesfile", "", (uint16_t)offsetof(source_config, excludes_file), 4, 3},
-        {"autocrlf", "input", (uint16_t)offsetof(source_config, autocrlf), 4, 11},
-        {"eol", "crlf", (uint16_t)offsetof(source_config, eol_crlf), 4, 4},
-        {"logallrefupdates", "always", (uint16_t)offsetof(source_config_extra, log_all_ref_updates), 4, 0xc1},
-        {"sharedrepository", "umask", (uint16_t)offsetof(source_config_extra, shared_repository), 4, 0xa1},
-        {"partialclone", "", (uint16_t)offsetof(source_config, has_promisor), 5, 5},
-        {"objectformat", "sha256", 0, 5, 6},
-        {"refstorage", "reftable", (uint16_t)offsetof(source_config, has_reftable), 5, 4},
-        {"version", "", 0, 7, 7},
-        {"autosetupmerge", "", 0, 9, 0x88},
-        {"defaultremote", "", 0, 10, 0x89},
-        {"tree", "", (uint16_t)offsetof(source_config_extra, has_attr_tree), 11, 0x8a},
-        {"name", "", (uint16_t)offsetof(source_config_extra, user_name), 12, 0x8c},
-        {"email", "", (uint16_t)offsetof(source_config_extra, user_email), 12, 0x8c},
-        {"name", "", (uint16_t)offsetof(source_config_extra, needs_git_ident), 13, 0x85},
-        {"email", "", (uint16_t)offsetof(source_config_extra, needs_git_ident), 13, 0x85}
-    };
-    const cfg_key_ent *e = NULL;
-    for (size_t i = 0; i < sizeof(k_keys) / sizeof(*k_keys); i++) {
-        if ((int)k_keys[i].sec == sec && source_str_eq_ci(key, k_keys[i].key)) {
-            e = &k_keys[i];
+    const char *name = cfg_names;
+    const cfg_key_ent *e = cfg_keys;
+    for (; *name; e++) {
+        if (e->sec == sec && source_str_eq_ci(key, name)) {
             break;
         }
+        name += e->stride;
     }
-    if (e == NULL) {
+    if (!*name) {
         return;
     }
+    const char *lit = name + e->key_len;
     bool to_extra = (e->kind & 0x80u) != 0u;
     if (to_extra && extra == NULL) {
         return;
@@ -353,7 +360,7 @@ static SOURCE_CFG_COLD void apply_config_kv(
     if (kind <= 2) {
         bool *bd = (bool *)dst;
         bool no_err = (e->kind & 0x20u) != 0u;
-        bool match = e->lit[0] != '\0' && cfg_val_eq_ci(val, e->lit);
+        bool match = lit[0] != '\0' && cfg_val_eq_ci(val, lit);
         if ((e->kind & 0x40u) != 0u) {
             extra->log_all_ref_updates_explicit = true;
         }
@@ -365,11 +372,11 @@ static SOURCE_CFG_COLD void apply_config_kv(
             if (dst == cfg->hooks_path) cfg->has_config_hooks = true;
         }
     } else if (kind == 4) {
-        *(bool *)dst = cfg_val_eq_ci(val, e->lit);
+        *(bool *)dst = cfg_val_eq_ci(val, lit);
     } else if (kind == 5) {
         *(bool *)dst = true;
     } else if (kind == 6) {
-        cfg->hash_alg = cfg_val_eq_ci(val, e->lit) ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
+        cfg->hash_alg = cfg_val_eq_ci(val, lit) ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
     } else if (kind == 7) {
         if (val != NULL) {
             int iv = (int)strtol(val, NULL, 10);
@@ -379,8 +386,7 @@ static SOURCE_CFG_COLD void apply_config_kv(
             }
         }
     } else if (kind == 8) {
-        static const char *const k_asm[3] = {"always", "simple", "inherit"};
-        int ai = val != NULL ? source_str_index(val, k_asm, 3, true) : -1;
+        int ai = val ? source_word_index_ci(val, "always\0simple\0inherit\0") : -1;
         extra->auto_setup_merge = ai >= 0 ? (source_auto_setup_merge)(SOURCE_ASM_ALWAYS + ai)
             : (parse_cfg_bool(val, true, extra) ? SOURCE_ASM_TRUE : SOURCE_ASM_FALSE);
     } else if (kind == 9) {
@@ -390,7 +396,7 @@ static SOURCE_CFG_COLD void apply_config_kv(
     } else if (kind == 10) {
         *(bool *)dst = val != NULL && val[0] != '\0';
     } else if (kind == 11) {
-        cfg->autocrlf_input = cfg_val_eq_ci(val, e->lit);
+        cfg->autocrlf_input = cfg_val_eq_ci(val, lit);
         cfg->autocrlf = !cfg->autocrlf_input && parse_cfg_bool(val, false, extra);
     } else if (kind == 12) {
         if (!val || !*val || strlen(val) >= sizeof(extra->user_name)) extra->needs_git_ident = true;
