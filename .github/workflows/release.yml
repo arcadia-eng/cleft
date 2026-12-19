@@ -46,7 +46,7 @@ jobs:
           FROM debian:bookworm-slim
           RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
           EOF
-          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12             make dist
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12 make dist
           python3 - <<'PY'
           import re, subprocess, sys
           for binary in ("bin/src", "bin/src-sync"):
@@ -58,7 +58,8 @@ jobs:
               if bad:
                   sys.exit(f"{binary} requires GLIBC > 2.36: {bad}")
           PY
-          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12             make test-unit
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12 make tests/test_unit
+          ./tests/test_unit
           bash tests/test_parity.sh ./bin/src
           bash tests/test_gc.sh ./bin/src
           version=$(./bin/src --version)
