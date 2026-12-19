@@ -61,7 +61,7 @@ int source_write_all(int fd, const void *data, size_t len);
 
 int source_error(bool json_output, const char *err_msg, int code);
 int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len);
-[[noreturn]] void source_exec_git_worktree(int argc, char **argv);
+_Noreturn void source_exec_git_worktree(int argc, char **argv);
 void source_json_append_escaped(source_buf *out, const char *s);
 void source_json_append_kv(source_buf *out, const char *prefix, const char *val);
 void source_copy_cstr(char *dst, size_t dst_sz, const char *src);
