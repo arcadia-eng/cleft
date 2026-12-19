@@ -13,6 +13,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,22 +48,25 @@ static bool ordered, default_order;
 static size_t buckets, count, capacity;
 static source_arena arena = {.default_block_size = 65536};
 
-static Path *lookup(const char *name) {
+static Path *lookup_n(const char *name, size_t len) {
     size_t h = 0;
-    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
-        h = h * 131 + *p;
+    for (size_t i = 0; i < len; i++)
+        h = h * 131 + (unsigned char)name[i];
     Path **head = &table[h % buckets];
     for (Path *p = *head; p; p = p->next)
-        if (!strcmp(p->name, name))
+        if (!strncmp(p->name, name, len) && !p->name[len])
             return p;
-    Path *p = source_arena_alloc(&arena, sizeof(*p) + strlen(name) + 1, _Alignof(Path));
+    Path *p = source_arena_alloc(&arena, sizeof(*p) + len + 1, _Alignof(Path));
     if (!p)
         return NULL;
     *p = (Path){.next = *head, .x = ' ', .y = ' '};
-    strcpy(p->name, name);
+    memcpy(p->name, name, len);
+    p->name[len] = 0;
     *head = p;
     return p;
 }
+
+static Path *lookup(const char *name) { return lookup_n(name, strlen(name)); }
 
 static bool mark(Path *p, char x, char y) {
     if (!p)
@@ -308,11 +314,8 @@ static bool snapshot(void) {
             if (errno != ENOENT || !strcmp(base ? base + 1 : e->path, ".gitattributes"))
                 return false;
         }
-        for (char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
-            char c = s[1];
-            s[1] = 0;
-            Path *parent = lookup(p->name);
-            s[1] = c;
+        for (const char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
+            Path *parent = lookup_n(p->name, (size_t)(s + 1 - p->name));
             if (!parent)
                 return false;
             if (!parent->directory) {
@@ -385,6 +388,9 @@ static bool refresh(const char *name) {
     if (!S_ISREG(st.st_mode) || (e->mode & 0170000) != 0100000)
         return false;
     track_links(p, &st);
+    if (st.st_mtime < idx.index_mtime.tv_sec && source_index_entry_matches_stat(e, &st, true, true) &&
+        (e->file_size || source_oid_is_empty_blob(&e->oid)))
+        return mark(p, p->x, ' ');
     bool changed = cfg.file_mode && ((e->mode ^ st.st_mode) & 0100);
     if (!changed) {
         int fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -461,11 +467,8 @@ static bool render(char mode, source_buf *out) {
             if (mode == 'n')
                 continue;
             if (mode != 'a') {
-                for (char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
-                    char c = s[1];
-                    s[1] = 0;
-                    Path *dir = lookup(p->name);
-                    s[1] = c;
+                for (const char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
+                    Path *dir = lookup_n(p->name, (size_t)(s + 1 - p->name));
                     if (!dir)
                         return false;
                     if (!dir->directory) {
@@ -510,6 +513,9 @@ bool source_peer_ok(int fd) {
 }
 
 static void serve_status(int listener, const char *runtime, const char *socket_path) {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     signal(SIGPIPE, SIG_IGN);
     bool ready = !monitor_start(root, runtime) && snapshot();
     struct pollfd poller = {.fd = listener, .events = POLLIN};
@@ -706,13 +712,14 @@ static int run_diff(char **args, source_buf *out) {
                 out->data[i] = '\n';
         return source_write_all(STDOUT_FILENO, out->data, out->len) ? 1 : 0;
     }
-    char **v = calloc(n + 6, sizeof(*v));
+    char **v = calloc(n + 7, sizeof(*v));
     if (!v)
         return -1;
     v[0] = "git";
-    v[1] = "--literal-pathspecs";
-    v[2] = "diff";
-    size_t j = 3;
+    v[1] = "--no-optional-locks";
+    v[2] = "--literal-pathspecs";
+    v[3] = "diff";
+    size_t j = 4;
     if (args[1])
         v[j++] = args[1];
     v[j++] = "--";
