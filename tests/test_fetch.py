@@ -94,6 +94,12 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     git(source, "commit", "--allow-empty", "-qm", "advance")
     assert fetch(repo)["outcome"] == "fetched"
     check(repo)
+    delegated = {"outcome": "delegated", "exit_code": 0}
+    git(repo, "replace", "origin/main", "HEAD")
+    head.unlink()
+    assert fetch(repo) == delegated
+    check(repo)
+    git(repo, "replace", "-d", "origin/main")
     git(source, "reset", "--hard", "HEAD^")
     assert fetch(repo)["outcome"] == "fetched"
     check(repo)
@@ -103,9 +109,16 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     trace = Path(tmp, "trace")
     os.environ["GIT_TRACE2_EVENT"] = str(trace)
     assert fetch(repo)["outcome"] == "unchanged"
-    assert trace.stat().st_size
+
+    def config_starts():
+        return sum(event["event"] == "cmd_name" and event["name"] == "config"
+                   for event in map(json.loads, trace.read_text().splitlines()))
+
+    assert config_starts() > 0
     trace.write_bytes(b"")
+    os.environ.update(OLDPWD=str(source), _="src")
     warm = fetch(repo)
+    assert config_starts() == 0
     assert warm["outcome"] == "unchanged"
     requests = 0
     gate.clear()
@@ -127,7 +140,8 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     for tree in trees:
         check(tree)
     ssh = Path(tmp, "ssh")
-    ssh.write_text('#!/bin/sh\nexec git upload-pack "$SOURCE"\n')
+    ssh.write_text('#!/bin/sh\ncase "$*" in *custom-upload-pack*) exec git upload-pack "$SOURCE/view";; esac\n'
+                   'exec git upload-pack "$SOURCE"\n')
     ssh.chmod(0o700)
     os.environ.update(PATH=tmp + os.pathsep + os.environ["PATH"], SOURCE=str(source),
                       GIT_TERMINAL_PROMPT="0")
@@ -140,13 +154,20 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127
     assert git(repo, "rev-parse", "origin/main") == git(source, "rev-parse", "HEAD")
     git(source, "reset", "--hard", "HEAD^")
     assert fetch(repo)["outcome"] == "fetched"
+    view = source / "view"
+    git(tmp, "clone", "-q", source, view)
+    git(view, "commit", "--allow-empty", "-qm", "custom view")
+    git(repo, "config", "remote.origin.uploadpack", "custom-upload-pack")
+    assert fetch(repo) == delegated
+    assert git(repo, "rev-parse", "origin/main") == git(view, "rev-parse", "main")
+    git(repo, "config", "--unset", "remote.origin.uploadpack")
     git(repo, "remote", "set-url", "origin", url)
+    assert fetch(repo)["outcome"] == "fetched"
     global_config = Path(tmp, "global")
     os.environ["GIT_CONFIG_GLOBAL"] = str(global_config)
     git(tmp, "config", "--global", "remote.origin.tagOpt", "--no-tags")
     assert fetch(repo)["outcome"] == "unchanged"
     git(tmp, "config", "--global", "remote.origin.tagOpt", "--tags")
-    delegated = {"outcome": "delegated", "exit_code": 0}
     assert fetch(repo) == delegated
     global_config.unlink()
     assert fetch(repo)["outcome"] == "unchanged"

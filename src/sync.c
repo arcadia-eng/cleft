@@ -41,7 +41,7 @@ static char *remote, *url, *tracking, *head, *result_path;
 static char **fetch_args;
 static bool no_write, no_tags, json;
 static char *host, *port, *command, *control;
-static int lock_fd = -1;
+static int lock_fd = -1, head_fd = -1;
 static uint64_t start;
 
 static source_arena arena = {.default_block_size = 4096};
@@ -71,11 +71,16 @@ static void digest(char *out, const char *s) {
     if (source_sha256_hex(s, strlen(s), out))
         exit(1);
 }
-static bool receive(int fd, void *data, size_t size) {
+enum { ATTEMPT_MS = 30000, ATTEMPTS = 2, REPLY_MS = ATTEMPTS * ATTEMPT_MS + 5000 };
+static uint64_t attempt_deadline;
+
+static uint64_t deadline_ms(unsigned ms) { return now() + (uint64_t)ms * 1000000; }
+static bool receive(int fd, void *data, size_t size, uint64_t deadline) {
     char *p = data;
     while (size) {
         struct pollfd f = {fd, POLLIN, 0};
-        if (poll(&f, 1, 30000) <= 0)
+        uint64_t t = now();
+        if (t >= deadline || poll(&f, 1, (int)((deadline - t + 999999) / 1000000)) <= 0)
             return false;
         ssize_t n = read(fd, p, size);
         if (n <= 0)
@@ -97,7 +102,7 @@ static bool packet(int fd, const char *s) {
 static char line[65521];
 static int read_packet(int fd, bool advertisement) {
     char h[5] = {0};
-    if (!receive(fd, h, 4))
+    if (!receive(fd, h, 4, attempt_deadline))
         return -1;
     if (strspn(h, "0123456789abcdefABCDEF") != 4)
         return -2;
@@ -107,7 +112,7 @@ static int read_packet(int fd, bool advertisement) {
     if (n <= 4 || n > 65520)
         return -2;
     n -= 4;
-    if (!receive(fd, line, (size_t)n))
+    if (!receive(fd, line, (size_t)n, attempt_deadline))
         return -1;
     if (!advertisement && memchr(line, 0, (size_t)n))
         return -2;
@@ -118,7 +123,7 @@ static int read_packet(int fd, bool advertisement) {
 }
 static bool helper_line(int fd) {
     for (size_t i = 0; i < sizeof(line); i++) {
-        if (!receive(fd, line + i, 1))
+        if (!receive(fd, line + i, 1, attempt_deadline))
             return false;
         if (line[i] == '\n') {
             line[i] = 0;
@@ -159,7 +164,7 @@ static int connect_helper(void) {
     }
     close(pair[1]);
     stream = pair[0];
-    if (child < 0)
+    if (child < 0 || fcntl(stream, F_SETFL, O_NONBLOCK))
         return -1;
     if (!host) {
         bool supported = false;
@@ -270,13 +275,15 @@ static void disconnect_helper(void) {
         close(stream);
     stream = -1;
     if (child > 0) {
-        kill(child, SIGTERM);
-        waitpid(child, NULL, 0);
+        kill(child, SIGKILL);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
+            continue;
         child = 0;
     }
 }
 static int check_tip(const Query *q, char *oid) {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < ATTEMPTS; i++) {
+        attempt_deadline = deadline_ms(ATTEMPT_MS);
         int rc = lookup(q, oid);
         if (host || rc != UNCHANGED)
             disconnect_helper();
@@ -309,7 +316,8 @@ static void serve(int listener, const char *dir, const char *path) {
             continue;
         }
         Query q;
-        if (receive(fd, &q, sizeof(q)) && !q.branch[sizeof(q.branch) - 1] && !strpbrk(q.branch, "\r\n")) {
+        if (receive(fd, &q, sizeof(q), deadline_ms(ATTEMPT_MS)) && !q.branch[sizeof(q.branch) - 1] &&
+            !strpbrk(q.branch, "\r\n")) {
             char reply[66] = {0};
             reply[0] = (char)check_tip(&q, reply + 1);
             source_write_all(fd, reply, sizeof(reply));
@@ -342,7 +350,8 @@ static int broker(const char *key, char *oid) {
     if (fd < 0)
         return ERROR;
     char reply[66];
-    bool ok = !source_write_all(fd, &query, sizeof(query)) && receive(fd, reply, sizeof(reply));
+    bool ok = !source_write_all(fd, &query, sizeof(query)) &&
+              receive(fd, reply, sizeof(reply), deadline_ms(REPLY_MS));
     close(fd);
     if (!ok || reply[65])
         return ERROR;
@@ -389,18 +398,29 @@ static bool transport(const char *policy, bool custom_ssh) {
     command = str("git-upload-pack '%s'", path);
     return true;
 }
+static bool lock_head(void) {
+    if (no_write)
+        return true;
+    head_fd = open(repo.git_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    return head_fd >= 0 && !flock(head_fd, LOCK_EX);
+}
 static int delegate(void) {
+    if (head && !lock_head())
+        return 1;
     signal(SIGPIPE, SIG_DFL);
-    if (!json) {
+    if (!json && head_fd < 0) {
         execvp("git", fetch_args);
         return 1;
     }
     source_buf output = {0};
-    int rc = source_run_git_capture(NULL, (const char *const *)(fetch_args + 1), false, &output);
+    const char *const *args = (const char *const *)(fetch_args + 1);
+    int rc = json ? source_run_git_capture(NULL, args, false, &output)
+                  : source_run_git(NULL, args, NULL, NULL, NULL, 0);
     source_buf_free(&output);
     if (rc < 0)
         rc = 1;
-    printf("{\"outcome\":\"delegated\",\"exit_code\":%d}\n", rc);
+    if (json)
+        printf("{\"outcome\":\"delegated\",\"exit_code\":%d}\n", rc);
     return rc;
 }
 enum tracking_mode { IGNORE_TRACKING, CHECK_TRACKING, READ_TRACKING };
@@ -440,12 +460,17 @@ static bool fetched_oid(char *oid) {
 }
 static int update(Result *r, const char *key) {
     r->outcome = broker(key, r->oid);
-    if (r->outcome == ERROR)
+    if (r->outcome == ERROR) {
+        if (!no_write && lock_head() && source_write_file_atomic(head, "", 0, 0666))
+            perror(head);
         return 1;
+    }
     if (r->outcome == DELEGATE)
         return 0;
     if (present(r->oid, CHECK_TRACKING))
         return 0;
+    if (!lock_head())
+        return 1;
     r->outcome = FETCHED;
     int rc = source_run_git(NULL, (const char *const *)(fetch_args + 1), NULL, NULL, NULL, 0);
     if (rc)
@@ -483,11 +508,9 @@ static int finish(Result r, bool shared) {
         if (len >= 4 && eq(url + len - 4, ".git"))
             url[len - 4] = 0;
         char *data = str("%s\t\tbranch '%s' of %s\n", r.oid, query.branch, url);
-        if (source_write_file_atomic(head, data, strlen(data), 0666))
+        if (!lock_head() || source_write_file_atomic(head, data, strlen(data), 0666))
             rc = 1;
     }
-    if (rc && !no_write && source_write_file_atomic(head, "", 0, 0666))
-        perror(head);
     if (lock_fd >= 0)
         close(lock_fd);
     if (rc && !json)
@@ -621,7 +644,7 @@ static bool configure(source_buf *config, source_hash_ctx ctx) {
                 mapped = true;
             } else if (eq(name, "tagopt"))
                 tagopt = value;
-            else if (eq(name, "insteadof"))
+            else if (eq(name, "insteadof") || eq(name, "uploadpack"))
                 return false;
         } else if (!strncmp(key, "url.", 4) && eq(strrchr(key, '.'), ".insteadof"))
             return false;
@@ -707,9 +730,8 @@ static bool auth_context(void) {
     if (agent && !stamp(&env, agent))
         return false;
     source_hash_ctx ctx = env;
-    for (char **e = environ; *e; e++)
-        if (shell_entry(*e))
-            hash_text(&ctx, *e);
+    const char *pwd = getenv("PWD");
+    hash_text(&ctx, pwd ? pwd : "");
     hash_text(&ctx, repo.common_dir);
     hash_text(&ctx, remote);
     hash_text(&ctx, no_tags ? "no-tags" : "tags");
@@ -719,7 +741,7 @@ static bool auth_context(void) {
     worktree_config = str("%s/config.worktree", repo.git_dir);
     struct stat st;
     bool separate = !stat(worktree_config, &st) || errno != ENOENT ||
-                    (!eq(repo.git_dir, repo.common_dir) && eq(getenv("PWD"), repo.top_level));
+                    (!eq(repo.git_dir, repo.common_dir) && eq(pwd, repo.top_level));
     char id[65], tree[65];
     digest(id, str("%s/%s/%d", repo.common_dir, remote, no_tags));
     digest(tree, repo.git_dir);
@@ -746,6 +768,13 @@ static int coordinate(const char *common) {
     char key[65], request[65];
     if (!auth_context())
         return delegate();
+    source_odb odb;
+    int rc = source_odb_open(&odb, common, alg);
+    if (rc == SOURCE_ERR_UNSUPPORTED)
+        return delegate();
+    if (rc)
+        return finish((Result){.status = 1}, false);
+    source_odb_close(&odb);
     digest(key, str("%s\n%s\n%s\n%s\n%s", common, remote, url, source_hash_name(alg), snapshot.auth));
     digest(request, str("%s:%d:%d:%d:%s", key, query.short_name, no_tags, no_write, query.branch));
     char *dir = str("%s/source/fetch", common);
@@ -834,6 +863,8 @@ static int run(int argc, char **argv) {
 
 int source_fetch_main(int argc, char **argv) {
     int status = run(argc, argv);
+    if (head_fd >= 0)
+        close(head_fd);
     source_arena_free(&arena);
     return status;
 }
