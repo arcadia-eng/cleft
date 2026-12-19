@@ -809,7 +809,7 @@ fail_pipes:
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-[[noreturn]] SOURCE_UTIL_COLD void source_exec_git_worktree(int argc, char **argv) {
+_Noreturn SOURCE_UTIL_COLD void source_exec_git_worktree(int argc, char **argv) {
     exec_git_argv("worktree", (const char *const *)(argv + (argc > 0)));
     fprintf(stderr, "execvp git: %s\n", strerror(errno));
     _exit(127);
