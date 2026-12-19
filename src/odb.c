@@ -48,6 +48,31 @@ static SOURCE_ODB_COLD size_t find_pack_by_idx_path(const source_odb *odb, const
     return SIZE_MAX;
 }
 
+static SOURCE_ODB_COLD bool read_fanout(const uint8_t *table, uint32_t *count) {
+    uint32_t prev = 0;
+    for (size_t i = 0; i < 256; i++) {
+        uint32_t cur = source_get_be32(table + i * 4);
+        if (cur < prev) {
+            return false;
+        }
+        prev = cur;
+    }
+    *count = prev;
+    return true;
+}
+
+static SOURCE_ODB_COLD bool valid_offsets(const uint8_t *offsets, size_t stride, size_t count, size_t large_len) {
+    if (large_len % 8 != 0 || large_len / 8 > count) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (source_get_be32(offsets + i * stride) >= 0x80000000u + large_len / 8) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static SOURCE_ODB_COLD int add_pack_from_dir(source_odb *odb, const char *pack_dir, const char *idx_name, size_t name_len) {
     if (!has_suffix(idx_name, name_len, ".idx", 4)) {
         return SOURCE_OK;
@@ -69,33 +94,35 @@ static SOURCE_ODB_COLD int add_pack_from_dir(source_odb *odb, const char *pack_d
         goto done;
     }
     rc = SOURCE_ERR_UNSUPPORTED;
-    if (cand->idx_len >= 8 + 256 * 4 && source_get_be32(cand->idx_map) == 0xff744f63u) {
-        if (source_get_be32(cand->idx_map + 4) != 2u) {
-            goto done;
-        }
-        cand->idx_version = 2;
-        cand->obj_count = source_get_be32(cand->idx_map + 8 + 255 * 4);
-    } else if (odb->hash_alg == SOURCE_HASH_SHA1 && cand->idx_len >= 256u * 4u + 40u) {
-        uint32_t prev = 0;
-        for (size_t i = 0; i < 256; i++) {
-            uint32_t cur = source_get_be32(cand->idx_map + i * 4);
-            if (cur < prev) {
-                goto done;
-            }
-            prev = cur;
-        }
-        if (cand->idx_len != 256u * 4u + (size_t)prev * 24u + 40u) {
-            goto done;
-        }
-        cand->idx_version = 1;
-        cand->obj_count = prev;
-    } else {
+    size_t rawsz = source_oid_rawsz(odb->hash_alg);
+    if (cand->idx_len < 256 * 4 + 2 * rawsz) {
         goto done;
     }
-    rc = SOURCE_OK;
+    bool v2 = source_get_be32(cand->idx_map) == 0xff744f63u;
+    size_t header = v2 ? 8 : 0;
+    if ((v2 ? source_get_be32(cand->idx_map + 4) != 2 : odb->hash_alg != SOURCE_HASH_SHA1) ||
+        !read_fanout(cand->idx_map + header, &cand->obj_count)) {
+        goto done;
+    }
+    cand->idx_version = v2 ? 2 : 1;
+    size_t count = cand->obj_count;
+    size_t fixed = header + 256 * 4 + count * (rawsz + (v2 ? 8u : 4u));
+    size_t end = cand->idx_len - 2 * rawsz;
+    if (fixed > end || (v2 ? !valid_offsets(cand->idx_map + fixed - count * 4, 4, count, end - fixed) : fixed != end)) {
+        goto done;
+    }
     memcpy(cand->idx_path + ilen - 4, ".pack", 6);
-    if (source_mmap_readonly(cand->idx_path, 12, &cand->pack_map, &cand->pack_len, NULL) != SOURCE_OK ||
-        source_get_be32(cand->pack_map) != 0x5041434bu) {
+    int mapped = source_mmap_readonly(cand->idx_path, 12 + rawsz, &cand->pack_map, &cand->pack_len, NULL);
+    if (mapped != SOURCE_OK) {
+        if (mapped != SOURCE_ERR_FORMAT) {
+            rc = SOURCE_OK;
+        }
+        goto done;
+    }
+    uint32_t version = source_get_be32(cand->pack_map + 4);
+    if (source_get_be32(cand->pack_map) != 0x5041434bu || (version != 2 && version != 3) ||
+        source_get_be32(cand->pack_map + 8) != count ||
+        memcmp(cand->pack_map + cand->pack_len - rawsz, cand->idx_map + end, rawsz) != 0) {
         goto done;
     }
     memcpy(cand->idx_path + ilen - 4, ".idx", 5);
@@ -156,10 +183,12 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
         return;
     }
     source_midx *mx = NULL;
+    size_t rawsz = source_oid_rawsz(odb->hash_alg);
     uint8_t want_ver = odb->hash_alg == SOURCE_HASH_SHA256 ? 2 : 1;
     uint8_t chunk_count = map[6];
+    size_t table_end = 12u + ((size_t)chunk_count + 1u) * 12u;
     if (source_get_be32(map) != 0x4d494458u || map[4] != 1 ||
-        map[5] != want_ver || 12u + ((size_t)chunk_count + 1u) * 12u > len) {
+        map[5] != want_ver || table_end + rawsz > len) {
         goto fail;
     }
     mx = calloc(1, sizeof(*mx));
@@ -170,12 +199,12 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
     mx->len = len;
     mx->pack_count = source_get_be32(map + 8);
     const uint8_t *pnam = NULL;
-    size_t pnam_len = 0;
+    size_t pnam_len = 0, oidl_len = 0, ooff_len = 0;
     for (uint8_t i = 0; i < chunk_count; i++) {
         const uint8_t *ce = map + 12 + (size_t)i * 12;
         uint64_t off = source_get_be64(ce + 4);
         uint64_t next_off = source_get_be64(ce + 16);
-        if (off > len || next_off > len || next_off < off) {
+        if (off < table_end || next_off > len - rawsz || next_off < off) {
             goto fail;
         }
         size_t clen = (size_t)(next_off - off);
@@ -188,14 +217,19 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
             mx->oidf = ptr;
         } else if (tag == 0x4f49444cu) {
             mx->oidl = ptr;
+            oidl_len = clen;
         } else if (tag == 0x4f4f4646u) {
             mx->ooff = ptr;
+            ooff_len = clen;
         } else if (tag == 0x4c4f4646u) {
             mx->loff = ptr;
             mx->loff_len = clen;
         }
     }
-    if (pnam == NULL || mx->oidf == NULL || mx->oidl == NULL || mx->ooff == NULL) {
+    uint32_t count;
+    if (pnam == NULL || mx->oidf == NULL || mx->oidl == NULL || mx->ooff == NULL ||
+        !read_fanout(mx->oidf, &count) || oidl_len != count * rawsz || ooff_len != (size_t)count * 8 ||
+        (mx->loff != NULL && !valid_offsets(mx->ooff + 4, 8, count, mx->loff_len))) {
         goto fail;
     }
     mx->pack_map_idx = malloc((size_t)mx->pack_count * sizeof(size_t));
@@ -211,6 +245,9 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
         }
         const char *idx_name = (const char *)(pnam + pos);
         pos += strnlen(idx_name, pnam_len - pos) + 1;
+        if (pos > pnam_len) {
+            goto fail;
+        }
         source_copy_cstr(base, rem_sz, idx_name);
         size_t found = find_pack_by_idx_path(odb, path_buf);
         if (found == SIZE_MAX) {
@@ -477,17 +514,9 @@ static bool fanout_bsearch(const uint8_t *fanout, const uint8_t *table, size_t s
     return false;
 }
 
-static bool decode_pack_off(uint32_t off32, const uint8_t *off64, size_t off64_len, uint64_t *offset_out) {
-    if ((off32 & 0x80000000u) == 0u) {
-        *offset_out = (uint64_t)off32;
-        return true;
-    }
-    uint32_t lidx = off32 & 0x7fffffffu;
-    if (off64 == NULL || ((size_t)lidx + 1) * 8 > off64_len) {
-        return false;
-    }
-    *offset_out = source_get_be64(off64 + (size_t)lidx * 8);
-    return true;
+static uint64_t decode_pack_off(uint32_t off, const uint8_t *large) {
+    return large != NULL && (off & 0x80000000u) != 0
+        ? source_get_be64(large + (size_t)(off & 0x7fffffffu) * 8) : off;
 }
 
 static bool lookup_in_idx(const source_pack *p, const source_oid *oid, uint64_t *offset_out) {
@@ -507,9 +536,8 @@ static bool lookup_in_idx(const source_pack *p, const source_oid *oid, uint64_t 
     }
     const uint8_t *off32 = oids + (size_t)p->obj_count * (rawsz + 4);
     const uint8_t *off64 = off32 + (size_t)p->obj_count * 4;
-    size_t off64_base = (size_t)(off64 - p->idx_map);
-    size_t off64_len = off64_base <= p->idx_len ? p->idx_len - off64_base : 0;
-    return decode_pack_off(source_get_be32(off32 + (size_t)mid * 4), off64, off64_len, offset_out);
+    *offset_out = decode_pack_off(source_get_be32(off32 + (size_t)mid * 4), off64);
+    return true;
 }
 
 static bool lookup_in_midx(const source_odb *odb, const source_oid *oid, size_t *pack_idx_out, uint64_t *offset_out) {
@@ -524,7 +552,8 @@ static bool lookup_in_midx(const source_odb *odb, const source_oid *oid, size_t 
         return false;
     }
     *pack_idx_out = mx->pack_map_idx[pid];
-    return decode_pack_off(source_get_be32(ent + 4), mx->loff, mx->loff_len, offset_out);
+    *offset_out = decode_pack_off(source_get_be32(ent + 4), mx->loff);
+    return true;
 }
 
 static source_delta_cache_entry *cache_find(source_odb *odb, uint32_t pack_idx, uint64_t offset, size_t *free_out) {
@@ -614,7 +643,7 @@ static int decode_delta_hdr(const uint8_t *d, size_t dlen, size_t *pos, uint64_t
         }
         *(k == 0 ? base_sz : res_sz) = v;
     }
-    return SOURCE_OK;
+    return *res_sz >= SIZE_MAX ? SOURCE_ERR_FORMAT : SOURCE_OK;
 }
 
 static int apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delta, size_t delta_len, uint8_t **out_buf, size_t *out_len) {
@@ -622,8 +651,7 @@ static int apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delt
     uint64_t expect_base = 0;
     uint64_t result_len_u64 = 0;
     if (decode_delta_hdr(delta, delta_len, &pos, &expect_base, &result_len_u64) != SOURCE_OK ||
-        expect_base != (uint64_t)base_len ||
-        result_len_u64 > (uint64_t)SIZE_MAX) {
+        expect_base != (uint64_t)base_len) {
         return SOURCE_ERR_FORMAT;
     }
     size_t result_len = (size_t)result_len_u64;
@@ -655,7 +683,7 @@ static int apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delt
             src = base + pair[0];
             n = (size_t)pair[1];
         } else if (cmd != 0) {
-            if (pos + cmd > delta_len) {
+            if (cmd > delta_len - pos) {
                 goto bad;
             }
             src = delta + pos;
@@ -664,7 +692,7 @@ static int apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delt
         } else {
             goto bad;
         }
-        if (out_pos + n > result_len) {
+        if (n > result_len - out_pos) {
             goto bad;
         }
         memcpy(out + out_pos, src, n);
@@ -673,7 +701,6 @@ static int apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delt
     if (out_pos != result_len) {
         goto bad;
     }
-    out[result_len] = 0;
     *out_buf = out;
     *out_len = result_len;
     return SOURCE_OK;
@@ -682,8 +709,8 @@ bad:
     return SOURCE_ERR_FORMAT;
 }
 
-static int parse_pack_entry_hdr(const source_pack *p, uint64_t offset, source_obj_type *type_out, uint64_t *size_out, size_t *pos_out) {
-    if (offset >= p->pack_len) {
+static int parse_pack_entry_hdr(const source_pack *p, size_t end, uint64_t offset, source_obj_type *type_out, uint64_t *size_out, size_t *pos_out) {
+    if (offset < 12 || offset >= end) {
         return SOURCE_ERR_FORMAT;
     }
     size_t pos = (size_t)offset;
@@ -692,10 +719,13 @@ static int parse_pack_entry_hdr(const source_pack *p, uint64_t offset, source_ob
     uint64_t size = (uint64_t)(b & 0x0fu);
     unsigned shift = 4;
     while ((b & 0x80u) != 0u) {
-        if (pos >= p->pack_len || shift >= 63) {
+        if (pos >= end) {
             return SOURCE_ERR_FORMAT;
         }
         b = p->pack_map[pos++];
+        if (shift == 60 && b > 15) {
+            return SOURCE_ERR_FORMAT;
+        }
         size |= (uint64_t)(b & 0x7fu) << shift;
         shift += 7;
     }
@@ -717,7 +747,8 @@ static int odb_query_by_oid(
 
 static int parse_pack_delta_base(
     const source_pack *p,
-    source_hash_alg alg,
+    size_t rawsz,
+    size_t end,
     source_obj_type otype,
     uint64_t offset,
     size_t *pos_io,
@@ -726,13 +757,13 @@ static int parse_pack_delta_base(
 ) {
     size_t pos = *pos_io;
     if (otype == SOURCE_OBJ_OFS_DELTA) {
-        if (pos >= p->pack_len) {
+        if (pos >= end) {
             return SOURCE_ERR_FORMAT;
         }
         uint8_t b = p->pack_map[pos++];
         uint64_t neg = (uint64_t)(b & 0x7fu);
         while ((b & 0x80u) != 0u) {
-            if (pos >= p->pack_len) {
+            if (pos >= end) {
                 return SOURCE_ERR_FORMAT;
             }
             b = p->pack_map[pos++];
@@ -743,8 +774,7 @@ static int parse_pack_delta_base(
         }
         *base_offset_out = offset - neg;
     } else if (otype == SOURCE_OBJ_REF_DELTA) {
-        size_t rawsz = source_oid_rawsz(alg);
-        if (pos + rawsz > p->pack_len) {
+        if (rawsz > end - pos) {
             return SOURCE_ERR_FORMAT;
         }
         base_oid_out->len = (uint8_t)rawsz;
@@ -768,7 +798,9 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
     source_obj_type otype = SOURCE_OBJ_NONE;
     uint64_t size = 0;
     size_t pos = 0;
-    if (parse_pack_entry_hdr(p, offset, &otype, &size, &pos) != SOURCE_OK) {
+    size_t rawsz = source_oid_rawsz(odb->hash_alg);
+    size_t end = p->pack_len - rawsz;
+    if (parse_pack_entry_hdr(p, end, offset, &otype, &size, &pos) != SOURCE_OK) {
         return SOURCE_ERR_FORMAT;
     }
     bool is_base = (otype >= SOURCE_OBJ_COMMIT && otype <= SOURCE_OBJ_TAG);
@@ -783,7 +815,7 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
     }
     uint64_t base_offset = 0;
     source_oid base_oid = {0};
-    if (!is_base && parse_pack_delta_base(p, odb->hash_alg, otype, offset, &pos, &base_offset, &base_oid) != SOURCE_OK) {
+    if (!is_base && parse_pack_delta_base(p, rawsz, end, otype, offset, &pos, &base_offset, &base_oid) != SOURCE_OK) {
         return SOURCE_ERR_FORMAT;
     }
     if (size_out != NULL && type_out != NULL) {
@@ -793,29 +825,30 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
     }
     if (size_out != NULL) {
         uint8_t hdr[32];
-        size_t hdr_len = 0;
-        int irc = source_zlib_inflate_prefix(p->pack_map + pos, p->pack_len - pos, hdr, sizeof(hdr), &hdr_len);
-        if (irc != SOURCE_OK) {
-            return irc;
+        size_t hdr_len = (size_t)size;
+        int irc = size <= sizeof(hdr)
+            ? source_zlib_inflate_into(p->pack_map + pos, end - pos, hdr, hdr_len)
+            : source_zlib_inflate_prefix(p->pack_map + pos, end - pos, hdr, sizeof(hdr), &hdr_len);
+        if (irc != SOURCE_OK || (size > sizeof(hdr) && hdr_len < sizeof(hdr))) {
+            return SOURCE_ERR_FORMAT;
         }
         size_t dpos = 0;
         uint64_t base_sz = 0;
         return decode_delta_hdr(hdr, hdr_len, &dpos, &base_sz, size_out);
     }
-    uint8_t *buf = NULL;
-    size_t blen = 0;
-    int rc = source_zlib_inflate(p->pack_map + pos, p->pack_len - pos, &buf, &blen, (size_t)size, NULL);
-    if (rc != SOURCE_OK) {
-        return rc;
+    if (size >= SIZE_MAX) {
+        return SOURCE_ERR_FORMAT;
     }
+    size_t blen = (size_t)size;
+    uint8_t *buf = malloc(blen + 1);
+    if (buf == NULL) {
+        return SOURCE_ERR_NOMEM;
+    }
+    int rc = source_zlib_inflate_into(p->pack_map + pos, end - pos, buf, blen);
     uint8_t *res = buf;
     size_t res_len = blen;
     source_obj_type res_type = otype;
-    if (is_base) {
-        if (blen != (size_t)size) {
-            rc = SOURCE_ERR_FORMAT;
-        }
-    } else {
+    if (rc == SOURCE_OK && !is_base) {
         uint8_t *base = NULL;
         size_t base_len = 0;
         rc = otype == SOURCE_OBJ_OFS_DELTA
@@ -832,6 +865,7 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
     if (rc != SOURCE_OK) {
         return rc;
     }
+    res[res_len] = 0;
     if (depth > 0) {
         cache_put(odb, (uint32_t)pack_idx, offset, res_type, res, res_len);
     }
@@ -866,7 +900,7 @@ static SOURCE_ODB_COLD int parse_loose_header(
         }
         tp += klen + 1;
     }
-    if (otype == SOURCE_OBJ_NONE) {
+    if (otype == SOURCE_OBJ_NONE || (buf[pos] == '0' && pos + 1 < hdr_len)) {
         return SOURCE_ERR_FORMAT;
     }
     uint64_t sz = 0;
@@ -1027,6 +1061,9 @@ static int odb_query_with_rescan(
     size_t *len_out,
     uint64_t *size_out
 ) {
+    if (oid->len != source_oid_rawsz(odb->hash_alg)) {
+        return SOURCE_ERR_FORMAT;
+    }
     bool rescanned = false;
     for (int attempt = 0; attempt < 3; attempt++) {
         pthread_rwlock_rdlock(&odb->packs_lock);

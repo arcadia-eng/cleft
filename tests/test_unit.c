@@ -901,6 +901,84 @@ static void test_inflate_zero_byte(void) {
     free(out);
 }
 
+static void test_odb_corruption(void) {
+    char dir[] = "source-unit-odb-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char path[SOURCE_PATH_MAX];
+    assert(source_path_join(path, sizeof(path), dir, "objects/01") == SOURCE_OK);
+    assert(source_mkdir_p(path, 0755) == SOURCE_OK);
+    assert(source_path_join(path, sizeof(path), dir, "objects/01/00000000000000000000000000000000000000") == SOURCE_OK);
+    static const uint8_t zero[] = {0x78, 0x9c, 0x4b, 0xca, 0xc9, 0x4f, 0x52, 0x30, 0x60, 0, 0, 9, 0xb0, 1, 0xf0};
+    static const uint8_t padded[] = {0x78, 0x9c, 0x4b, 0xca, 0xc9, 0x4f, 0x52, 0x30, 0x30, 0x62, 0xc8, 0xc8, 4, 0, 0x11, 0x81, 2, 0xf3};
+    source_odb odb;
+    source_oid oid = {.len = 20, .bytes = {1}};
+    uint64_t size;
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_OK);
+    assert(source_write_file_atomic(path, zero, sizeof(zero), 0644) == SOURCE_OK);
+    assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_OK && size == 0);
+    assert(source_write_file_atomic(path, padded, sizeof(padded), 0644) == SOURCE_OK);
+    assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_ERR_FORMAT);
+    source_odb_close(&odb);
+
+    assert(source_path_join(path, sizeof(path), dir, "objects/pack") == SOURCE_OK);
+    assert(source_mkdir_p(path, 0755) == SOURCE_OK);
+    static const uint8_t insert[] = {0x78, 0x9c, 0x63, 0x60, 0x64, 0xac, 0, 0, 0, 0x81, 0, 0x7b};
+    static const uint8_t overflow[] = {0x78, 0x9c, 0x63, 0xf8, 0x0f, 3, 0x8c, 0, 0x35, 0xd6, 8, 0xf9};
+    enum { count = 5, oids = 8 + 256 * 4, offsets = oids + count * 24, trailer = offsets + count * 4 };
+    uint8_t idx[trailer + 40] = {0xff, 0x74, 0x4f, 0x63, 0, 0, 0, 2};
+    for (size_t i = 8; i < oids; i += 4) {
+        source_put_be32(idx + i, count);
+    }
+    uint8_t pack[21 + 4 * (2 + sizeof(insert)) + 20] = {
+        'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, count, 0x30, 0x78, 0x9c, 3, 0, 0, 0, 0, 1
+    };
+    source_put_be32(idx + offsets, 12);
+    static const uint8_t declared[] = {0, 4, 3, 5, 11};
+    size_t pos = 21;
+    for (uint8_t i = 1; i < count; i++) {
+        idx[oids + i * 20 + 19] = i;
+        source_put_be32(idx + offsets + i * 4, (uint32_t)pos);
+        pack[pos] = (uint8_t)(0x60 + declared[i]);
+        pack[pos + 1] = (uint8_t)(pos - 12);
+        memcpy(pack + pos + 2, i == 4 ? overflow : insert, sizeof(insert));
+        pos += 2 + sizeof(insert);
+    }
+    assert(source_path_join(path, sizeof(path), dir, "objects/pack/test.pack") == SOURCE_OK);
+    assert(source_write_file_atomic(path, pack, sizeof(pack), 0644) == SOURCE_OK);
+    assert(source_path_join(path, sizeof(path), dir, "objects/pack/test.idx") == SOURCE_OK);
+    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_OK);
+    source_obj_type type;
+    uint8_t *data;
+    size_t len;
+    oid.bytes[0] = 0;
+    oid.bytes[19] = 1;
+    assert(source_odb_read(&odb, &oid, &type, &data, &len) == SOURCE_OK);
+    assert(type == SOURCE_OBJ_BLOB && len == 1 && data[0] == 'x');
+    free(data);
+    for (oid.bytes[19] = 2; oid.bytes[19] < count; oid.bytes[19]++) {
+        assert(source_odb_read(&odb, &oid, &type, &data, &len) == SOURCE_ERR_FORMAT);
+    }
+    oid.bytes[19] = 4;
+    assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_ERR_FORMAT);
+    source_odb_close(&odb);
+
+    idx[trailer] = 1;
+    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
+    idx[trailer] = 0;
+    assert(source_write_file_atomic(path, idx, sizeof(idx) - 1, 0644) == SOURCE_OK);
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
+    source_put_be32(idx + offsets, 0x80000000u);
+    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
+    source_put_be32(idx + offsets, 12);
+    source_put_be32(idx + 12, 0);
+    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
+    (void)source_rm_rf(dir);
+}
+
 static void test_odb_replace_alternates_v1_idx(void) {
     char tmpl[] = "/tmp/source-unit-odb-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -1221,6 +1299,7 @@ int main(void) {
     test_sparse_rules();
     test_attr_blob_rules();
     test_system_attr_prefix();
+    test_odb_corruption();
     test_odb_replace_alternates_v1_idx();
     test_gitignore_match();
     test_symlink_containment();

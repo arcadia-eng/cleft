@@ -20,6 +20,7 @@ static int inflate_fixed(const uint8_t *src, size_t src_len, uint8_t *dst, size_
     }
     size_t in_pos = 0;
     size_t out_pos = 0;
+    strm.next_out = dst;
     for (;;) {
         if (strm.avail_in == 0 && in_pos < src_len) {
             uInt chunk = zlib_chunk(src_len - in_pos);
@@ -60,7 +61,9 @@ static int inflate_fixed(const uint8_t *src, size_t src_len, uint8_t *dst, size_
 }
 
 int source_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
-    return inflate_fixed(src, src_len, dst, dst_cap, false, NULL);
+    size_t len;
+    int rc = inflate_fixed(src, src_len, dst, dst_cap, false, &len);
+    return rc == SOURCE_OK && len != dst_cap ? SOURCE_ERR_FORMAT : rc;
 }
 
 int source_zlib_inflate(
@@ -609,7 +612,9 @@ static int inf_run_entry(
 }
 
 int source_zlib_inflate_into(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
-    return inf_run_entry(src, src_len, &dst, dst_cap, false, false, NULL, NULL);
+    size_t len;
+    int rc = inf_run_entry(src, src_len, &dst, dst_cap, false, false, &len, NULL);
+    return rc == SOURCE_OK && len != dst_cap ? SOURCE_ERR_FORMAT : rc;
 }
 
 int source_zlib_inflate(
