@@ -28,6 +28,11 @@ else ifeq ($(UNAME_S),Darwin)
   REL_GC_LDFLAGS := -flto -Wl,-dead_strip
   ifneq ($(filter arm64-%,$(shell $(CC) $(ARCH_FLAGS) -dumpmachine)),)
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__cstring,__DATA_CONST,__cstring
+    REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__const,__DATA_CONST,__const,-no_function_starts
+    REL_GC_LDFLAGS += -Wl,-mllvm,-inline-threshold=-30,-mllvm,-enable-merge-functions
+    DARWIN_COMPILE_FLAGS := -mllvm -inline-threshold=-30 -mllvm -enable-merge-functions
+  else
+    REL_GC_LDFLAGS += -Wl,-no_data_const,-no_function_starts
   endif
   COLD_OPT_FLAGS := -Oz
 endif
@@ -38,6 +43,7 @@ ifneq ($(strip $(SOURCE_USE_SYS_ZLIB)),)
 endif
 
 CORE_SRCS := \
+  src/lane.c \
   src/util.c \
   src/hash.c \
   src/inflate.c \
@@ -94,7 +100,7 @@ ifeq ($(STRIP_BINARY),yes)
 endif
 
 %.o: %.c $(HDRS)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) $(if $(GC_CFLAGS),$(DARWIN_COMPILE_FLAGS)) -c -o $@ $<
 
 debug:
 	$(MAKE) clean
@@ -117,6 +123,7 @@ test-gc: $(TARGET)
 	bash tests/test_gc.sh ./$(TARGET)
 
 test: test-unit test-parity test-gc
+	python3 -B tests/test_lane_privacy.py ./$(TARGET)
 
 bench: $(TARGET)
 	python3 bench/bench.py --src ./$(TARGET)
