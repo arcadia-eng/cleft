@@ -5,7 +5,7 @@ if [ "$(uname -s)" = Linux ]; then
     export LSAN_OPTIONS="${LSAN_OPTIONS:+$LSAN_OPTIONS:}exitcode=23"
 fi
 bin="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "$PWD/switch.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.org
@@ -33,7 +33,70 @@ git add -A
 git commit -qm target
 git ls-files -s >../expected
 git switch -q main
+git config core.trustctime false
+touch -t 202001010000 edit
+git add edit
+echo mine >edit
+touch -t 202001010000 edit
+if "$bin" switch -q topic 2>/dev/null; then exit 1; fi
+test "$(cat edit)" = mine
+test "$(git symbolic-ref HEAD)" = refs/heads/main
+echo base >edit
+git config --unset core.trustctime
+
+ln -s old new
+echo /new >.git/info/exclude
+if "$bin" switch -q topic 2>/dev/null; then exit 1; fi
+test "$(readlink new)" = old
+test ! -e old/add
+rm new
+: >.git/info/exclude
+
+cp .git/index ../index
+cp .git/logs/HEAD ../log
+if [ "$(uname -s)" = Darwin ]; then
+    chflags uchg .git/HEAD
+else
+    mkdir .git/index.lock.lock
+fi
+rc=0
+"$bin" switch -q topic 2>/dev/null || rc=$?
+if [ "$(uname -s)" = Darwin ]; then
+    chflags nouchg .git/HEAD
+else
+    rmdir .git/index.lock.lock
+fi
+test "$rc" = 1
+cmp .git/index ../index
+cmp .git/logs/HEAD ../log
+test "$(git symbolic-ref HEAD)" = refs/heads/main
+test "$(cat edit)" = base
+test "$(cat old/delete)" = old
+test ! -x mode
+test ! -L type
+test "$(cat type)" = file
+test ! -e new
+test ! -e .git/index.lock
+test ! -e .git/HEAD.lock
+
+git config core.ignorecase true
+GIT_INDEX_FILE="$tmp/index" git -c core.ignorecase=false update-index --add --cacheinfo "100644,$(git rev-parse topic:edit),EDIT"
+git branch collision "$(git commit-tree "$(GIT_INDEX_FILE="$tmp/index" git write-tree)" -p HEAD -m collision)"
+if "$bin" switch -q collision 2>/dev/null; then exit 1; fi
+test "$(git symbolic-ref HEAD)" = refs/heads/main
+test "$(cat edit)" = base
+git config --unset core.ignorecase
+
 test "$("$bin" -C "$PWD" switch --json topic)" = '{"branch":"topic"}'
+python3 -B - <<'PY'
+import os
+import subprocess
+
+for path in ("edit", "new/add", "mode", "type"):
+    data = subprocess.check_output(["git", "ls-files", "--debug", "--", path], text=True)
+    sec, ns = map(int, data.splitlines()[1].split()[1].split(":"))
+    assert sec * 10**9 + ns == os.lstat(path).st_ctime_ns, path
+PY
 test "$(git symbolic-ref HEAD)" = refs/heads/topic
 test "$(git reflog -1 --format=%gs)" = 'checkout: moving from main to topic'
 git ls-files -s | diff ../expected -
@@ -117,7 +180,10 @@ mkdir new
 echo mine >new/add
 refused 1
 test "$(cat new/add)" = mine
-rm new/add
+echo /new/add >.git/info/exclude
+"$bin" switch -q topic
+test "$(cat new/add)" = added
+git switch -q main
 git worktree add -q ../holder topic
 refused 128
 git init -qb main "$tmp/attrs"
