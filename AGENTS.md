@@ -21,3 +21,7 @@ Run `make` to build the C23 executables `bin/src` and `bin/src-sync`. Use `src` 
 - Run parity checks on both a reflink-capable volume (APFS, XFS with `reflink=1`, or Btrfs) and a fallback volume (e.g. ext4).
 - Keep `contrib/git-wrapper` and any other Git wrappers off `PATH` when testing or measuring Git baselines.
 - Benchmark only on a quiet, dedicated APFS, XFS or Btrfs volume. Keep other volumes in the same APFS container quiet. Never use ext4 results as reflink evidence.
+
+## Arcadia skills
+
+Load matching skills from `~/projects/skills` before work: `arcadia-anti-bureaucracy`, `arcadia-do-it-now`, `arcadia-e2e`, `arcadia-fan-out`, `arcadia-harden`, `arcadia-hill-climb`, `arcadia-landing`, `arcadia-lean-out`, `arcadia-no-comments`, `arcadia-prove-it`, `arcadia-root-causes`, `arcadia-team-chat`, `arcadia-tests`, `arcadia-writing`.
